@@ -1,0 +1,97 @@
+# NEC AI phone attendant
+
+[![CI](https://github.com/olliemaller/nec-ai-attendant/actions/workflows/ci.yml/badge.svg)](https://github.com/olliemaller/nec-ai-attendant/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/olliemaller/nec-ai-attendant)](https://github.com/olliemaller/nec-ai-attendant/releases)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+
+A local AI receptionist for a home NEC SL2100 phone system. Outside calls are forwarded to
+Asterisk/FreePBX, which hands the audio to this service. It greets the caller, works out who
+they want, puts them through to the right house phone or takes a message, and fires Home
+Assistant events so you can announce calls on speakers or get a notification.
+
+Everything runs on your own hardware. Speech-to-text (faster-whisper), the language model
+(any OpenAI-compatible server, such as llama.cpp) and the voice (Kokoro or Piper) are local, and
+the service never contacts the internet while it runs. The only network check is the
+"Check for updates" button in the dashboard.
+
+- **Answers on the first ring** and streams its reply, so callers hear it start talking in
+  1.5 to 2.5 seconds.
+- **Puts people through** only to house extensions in your directory, and asks unknown callers
+  their name first.
+- **Takes messages** with a callback number, stored in SQLite and sent to Home Assistant.
+- **Quiet hours:** messages only overnight, except for numbers you always put through.
+- **Call recording** through Asterisk MixMonitor, with automatic deletion after 90 days.
+- **Ignores tones, TV and its own echo**, and can be interrupted mid-sentence.
+- **HTTP API** for the [dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard)
+  and the [ha-nec-pbx](https://github.com/olliemaller/ha-nec-pbx) Home Assistant integration.
+
+The write-up of how it was built is at
+[nec-ai-attendant-writeup](https://github.com/olliemaller/nec-ai-attendant-writeup).
+
+## How a call flows
+
+```
+Outside line -> SL2100 (forward to 990 over its SIP trunk) -> Asterisk 990
+  -> AGI start (is the attendant ready? should this call be recorded?)
+  -> AudioSocket: caller audio in, attendant voice out
+  -> AGI result: transfer to an extension, message taken, or fall back to ringing the house
+```
+
+If the attendant is down or answering is turned off, the dialplan rings every house phone, so
+no call is lost.
+
+## Requirements
+
+- A Linux host or container with Python 3.12, ideally with an NVIDIA GPU for Whisper.
+- An OpenAI-compatible chat server with tool calling (tested with llama.cpp and
+  Qwen3-30B-A3B-Instruct).
+- Asterisk 20 or later (FreePBX 17 works) with `app_audiosocket` and `app_mixmonitor`.
+- An NEC SL2100 forwarding outside calls to Asterisk. Add `#` to the end of the forward number,
+  or the SL2100 waits its 10-second inter-digit time before it sends the call.
+
+## Install
+
+```bash
+git clone https://github.com/olliemaller/nec-ai-attendant.git
+cd nec-ai-attendant
+sudo ./install.sh
+sudo nano /etc/nec-ai-attendant.json
+sudo systemctl restart nec-ai-attendant
+```
+
+`install.sh` creates the `nec-ai-attendant` user, a virtual environment in `/opt/nec-ai-attendant`,
+downloads the Whisper and voice models once, installs the systemd unit and runs a self-test with a
+simulated call. Then add the dialplan from
+[`asterisk/extensions_custom.conf.example`](asterisk/extensions_custom.conf.example), changing the
+addresses to your own.
+
+## Configure
+
+Start from [`config.example.json`](config.example.json). The main keys:
+
+| Key | What it does |
+|---|---|
+| `household` | How the attendant names the house ("the Example household"). |
+| `directory` | Extension to person or room, for example `"103": "Alex"`. Only these can be dialled. |
+| `llm_url`, `llm_model` | Your OpenAI-compatible server and model name. |
+| `tts_engine`, `kokoro_voice` | `kokoro` (voices such as `af_heart`) or `piper`. |
+| `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. |
+| `record_calls`, `retention_days` | Recording on or off, and how long recordings are kept. |
+| `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
+| `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
+
+The API and the Home Assistant events are described in [docs/API.md](docs/API.md).
+
+## Develop
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-test.txt
+python -m pytest -q tests
+```
+
+The tests use fake speech engines and a fake LLM, so they need no models or GPU.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

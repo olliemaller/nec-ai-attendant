@@ -1,0 +1,75 @@
+; NEC AI attendant dialplan for FreePBX / Asterisk (extensions_custom.conf).
+;   900 from a house phone -> attendant, internal mode
+;   990 from the SL2100 (outside calls forwarded to it) -> attendant, outside mode
+; Replace 192.0.2.x with your own addresses: 127.0.0.1 here is the host running the attendant.
+; @REC_HOUSEHOLD@: 1 records the household's own conversation after a transfer, 0 doesn't.
+
+; ---- nec-ai-attendant begin ----
+[from-internal-custom]
+exten => 900,1,Set(ATT_MODE=internal)
+ same => n,Goto(nec-ai-attendant,s,1)
+
+[sl2100-cid]
+exten => s,1,Set(ATT_PAI=${PJSIP_HEADER(read,P-Asserted-Identity)})
+ same => n,Log(NOTICE,SL2100 caller: From=${PJSIP_HEADER(read,From)} PAI=${ATT_PAI} RPID=${PJSIP_HEADER(read,Remote-Party-ID)})
+ same => n,ExecIf($["${ATT_PAI}" != ""]?Set(CALLERID(num)=${CUT(CUT(ATT_PAI,@,1),:,2)}))
+ same => n,ExecIf($["${ATT_PAI}" = "" & ${REGEX("^[+]?[0-9]{3,15}$" ${CALLERID(name)})}]?Set(CALLERID(num)=${CALLERID(name)}))
+ same => n,Log(NOTICE,SL2100 caller number used: ${CALLERID(num)})
+ same => n,Return()
+
+[nec-ai-attendant]
+exten => s,1,NoOp(NEC AI attendant for ${CALLERID(num)} mode ${ATT_MODE})
+ ; Digits only from here on: nothing in the caller ID can reach the AGI arguments.
+ same => n,Set(CALLERID(num)=${FILTER(0-9+,${CALLERID(num)})})
+ same => n,Answer()
+ same => n,Set(ATT_NOTE=)
+ same => n,Set(ATT_LOOPS=0)
+ same => n,Set(ATT_RECORDING=0)
+ same => n(start),Set(ATT_LOOPS=$[${ATT_LOOPS} + 1])
+ same => n,GotoIf($[${ATT_LOOPS} > 3]?bye)
+ same => n,Set(ATT_UUID=${SHELL(cat /proc/sys/kernel/random/uuid):0:36})
+ same => n,Set(ATT_ALLOW=${DB_EXISTS(allowlist/${CALLERID(num)})})
+ same => n,Set(ATT_READY=)
+ same => n,Set(ATT_RECORD=0)
+ ; The 6th argument is the call id for the call log and the recording's file name (the same across loops).
+ same => n,AGI(agi://127.0.0.1:4573/start,${ATT_UUID},${CALLERID(num)},${ATT_ALLOW},${ATT_NOTE},${ATT_MODE},${UNIQUEID})
+ same => n,GotoIf($["${ATT_READY}" != "1"]?down)
+ ; Record when the attendant asks for it (outside calls with recording on), once, from the first pass.
+ ; Never put CALLERID into MixMonitor's arguments: UNIQUEID is Asterisk's own and safe in a file name.
+ same => n,GotoIf($[${ATT_LOOPS} > 1 | "${ATT_RECORD}" != "1"]?talk)
+ same => n,MixMonitor(/var/spool/asterisk/monitor/attendant/${UNIQUEID}.wav)
+ same => n,Set(ATT_RECORDING=1)
+ same => n(talk),AudioSocket(${ATT_UUID},127.0.0.1:9092)
+ ; Clear the last loop's answer first, so a failed result call can't repeat an old transfer.
+ same => n,Set(ATT_ACTION=)
+ same => n,AGI(agi://127.0.0.1:4573/result,${ATT_UUID})
+ ; The household's own conversation after a transfer or fallback isn't recorded (REC_HOUSEHOLD=@REC_HOUSEHOLD@).
+ same => n,GotoIf($["${ATT_RECORDING}" != "1" | "@REC_HOUSEHOLD@" = "1"]?route)
+ same => n,StopMixMonitor()
+ same => n,Set(ATT_RECORDING=0)
+ same => n(route),GotoIf($["${ATT_ACTION}" = "transfer"]?xfer)
+ ; fallback = the attendant couldn't cope; empty = it crashed or the result call failed: ring the house.
+ same => n,GotoIf($["${ATT_ACTION}" = "fallback" | "${ATT_ACTION}" = ""]?down)
+ same => n(bye),Hangup()
+ ; Only ever a 3-digit house extension, whatever the result call said. No t/T options: callers can't transfer.
+ same => n(xfer),GotoIf($[${REGEX("^PJSIP/[0-9]{3}(@nec-sl2100)?$" ${ATT_DIAL})}]?dial:bye)
+ same => n(dial),Dial(${ATT_DIAL},25)
+ same => n,GotoIf($["${DIALSTATUS}" = "ANSWER"]?bye)
+ ; Pass the old call's UUID so the attendant carries on the same conversation.
+ same => n,Set(ATT_NOTE=transfer_failed:${ATT_UUID})
+ same => n,Goto(start)
+ same => n(down),NoOp(Attendant unreachable or answering off: falling back)
+ same => n,GotoIf($["${ATT_MODE}" = "internal"]?bye)
+ same => n,Dial(PJSIP/101@nec-sl2100&PJSIP/102@nec-sl2100&PJSIP/103@nec-sl2100&PJSIP/104@nec-sl2100&PJSIP/105@nec-sl2100&PJSIP/106@nec-sl2100&PJSIP/107@nec-sl2100&PJSIP/108@nec-sl2100,60)
+ same => n,Hangup()
+; ---- nec-ai-attendant end ----
+
+[from-sl2100]
+exten => 900,1,Set(ATT_MODE=internal)
+ same => n,Gosub(sl2100-cid,s,1)
+ same => n,Goto(nec-ai-attendant,s,1)
+exten => 990,1,Set(ATT_MODE=outside)
+ same => n,Gosub(sl2100-cid,s,1)
+ same => n,Goto(nec-ai-attendant,s,1)
+exten => _X.,1,NoOp(SL2100 dialled ${EXTEN}: not allowed)
+ same => n,Hangup(21)
