@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/olliemaller/nec-ai-attendant/main/images/banner-dark.png">
+    <img src="https://raw.githubusercontent.com/olliemaller/nec-ai-attendant/main/images/banner.png" alt="NEC AI phone attendant" width="100%">
+  </picture>
+</p>
+
 # NEC AI phone attendant
 
 [![CI](https://github.com/olliemaller/nec-ai-attendant/actions/workflows/ci.yml/badge.svg)](https://github.com/olliemaller/nec-ai-attendant/actions/workflows/ci.yml)
