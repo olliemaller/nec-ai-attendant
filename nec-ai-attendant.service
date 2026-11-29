@@ -1,0 +1,22 @@
+[Unit]
+Description=NEC AI phone attendant (AudioSocket + FastAGI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nec-ai-attendant
+Group=nec-ai-attendant
+EnvironmentFile=/etc/default/nec-ai-attendant
+Environment=HF_HOME=/var/lib/nec-ai-attendant/hf
+Environment=PYTHONUNBUFFERED=1
+Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1
+WorkingDirectory=/opt/nec-ai-attendant
+ExecStart=/opt/nec-ai-attendant/venv/bin/python /opt/nec-ai-attendant/attendant.py --config /etc/nec-ai-attendant.json
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=/var/lib/nec-ai-attendant
+
+[Install]
+WantedBy=multi-user.target

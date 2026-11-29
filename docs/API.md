@@ -1,0 +1,67 @@
+# Engine HTTP API and events
+
+This is the contract the [dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard) and the
+[ha-nec-pbx](https://github.com/olliemaller/ha-nec-pbx) integration rely on.
+
+## Engine HTTP API (aiohttp, default port 8099, bearer token from config `api_token`)
+All JSON. Times ISO 8601 with offset.
+- GET  /api/status -> {"version","uptime_s","answering_outside":bool,"active_calls":int,
+        "models":{"stt","tts","llm"},"last_call_at"}
+- GET  /api/calls?limit=50&before=<id> -> [{"id","started_at","ended_at","caller","caller_name",
+        "mode":"outside|internal","outcome":"transfer|message|hangup|caller_hung_up|fallback"|null,
+        "target","target_name","extension","status":"live|done","allowlisted":bool,"flags":[str],
+        "duration_s","first_words_ms_avg","recording":bool}]  (newest first; "ended_at" null and
+        "status" "live" while the call is in progress; a transfer is written as done the moment the
+        caller is put through, and goes back to live if the transfer isn't answered and returns)
+- GET  /api/calls/{id} -> call + "turns":[{"t_ms","role":"caller|attendant|tool|system",
+        "text","stt_ms","llm_ms","first_words_ms","tool","args","result"}]
+- GET  /api/calls/{id}/recording -> audio/wav (8 kHz mono) or 404
+- GET  /api/messages?status=new|done|all -> [{"id","call_id","created_at","for_person",
+        "caller_name","callback_number","message","status"}]
+- POST /api/messages/{id} {"status":"done"|"new"}
+- GET/PUT /api/lists/{allow|block} -> ["0491570123", ...]  (PUT: strings or whole numbers only; anything
+        else in the list is ignored; returns the cleaned, sorted list)
+- GET  /api/settings -> {"answering_outside","voice","barge_rms","barge_echo_factor",
+        "max_call_seconds","record_calls","after_hours_enabled":bool,"after_hours_start":"HH:MM",
+        "after_hours_end":"HH:MM"}; PUT /api/settings (same keys, partial). 400 {"error"} for an
+        unknown key, a bad value, or a voice the engine doesn't have (the error lists the voices it has);
+        nothing is saved or applied when a PUT is refused.
+- GET  /api/stats?days=30 -> {"per_day":[{"date","calls","messages","transfers"}],
+        "avg_first_words_ms","avg_stt_ms","avg_llm_ms"}
+- WS   /api/events -> pushes {"type":"call_started|turn|call_ended|message","data":{...}}
+        (call_started/call_ended data = the call summary as in /api/calls, so ended_at and outcome
+        are there on call_ended; the engine sends no "connected" event: the dashboard's own WS does)
+- GET  /api/v1/updates -> the cached result of the last update check; NEVER contacts anything:
+        {"checked_at": ISO|null, "ok": bool|null, "any_newer": bool,
+         "components": [{"name": "engine"|"dashboard"|"whisper", "kind": "app"|"model",
+                         "source": "github:olliemaller/nec-ai-attendant" | "huggingface:<repo>",
+                         "installed": str|null, "latest": str|null, "newer": bool,
+                         "url": str, "error": str|null}]}
+        Before any check: {"checked_at": null, "ok": null, "any_newer": false, "components": []}.
+        404 {"error"} when the engine runs without update checks.
+- POST /api/v1/updates/check, body empty or {"dashboard_version": "1.2.3"} -> same shape, freshly
+        checked. The ONLY call that reaches the internet: GitHub releases/latest for
+        olliemaller/nec-ai-attendant and olliemaller/nec-ai-attendant-dashboard, plus (unless the
+        engine's update_check_models is false) Hugging Face's revision of the Whisper model, each with a
+        6 s timeout, no credentials, a generic user agent. "installed" for the dashboard is the
+        dashboard_version the dashboard sends (null if it sends none). For models "installed"/"latest"
+        are commit hashes. A component that couldn't be checked has "error" set and "newer" false;
+        "ok" is false if any component has an error. Presses wait for a running check and get its
+        result. Applying an update stays a manual deploy. 400 for a body that isn't an object or a
+        dashboard_version that isn't a version.
+
+Offline: during normal running nothing contacts Hugging Face or the internet (HF_HUB_OFFLINE,
+TRANSFORMERS_OFFLINE, HF_HUB_DISABLE_TELEMETRY, DO_NOT_TRACK are set in code and in the service
+env; models are only loaded from local files). The engine logs "offline: ok (local models: ...)"
+at start.
+
+## Home Assistant events (fired by the engine via HA REST, unchanged names)
+event_type `nec_ai_attendant_call` (configurable: ha_event_type), data {"stage":
+"answered|transfer|message|emergency|ended", "call_id","caller","caller_name","mode","target"
+(the extension),"extension","target_name"; message adds "for_person","callback_number","message";
+emergency adds "said"; ended adds "outcome"}. No "transfer" is fired after the caller has hung up.
+
+## Recording
+Asterisk MixMonitor writes /var/spool/asterisk/monitor/attendant/<call_id>.wav; the engine
+serves it via /api/calls/{id}/recording (path configurable). Greeting includes a short
+"calls may be recorded" notice when record_calls is on.

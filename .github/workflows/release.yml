@@ -1,0 +1,58 @@
+name: Release
+
+# Publishes a release whenever VERSION in attendant_store.py changes on main: tag vX.Y.Z, notes
+# from CHANGELOG.md and a tarball of the files install.sh needs.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Work out the version
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(sed -nE 's/^VERSION = "([^"]+)"/\1/p' attendant_store.py)
+          [ -n "$ver" ] || { echo "no VERSION in attendant_store.py" >&2; exit 1; }
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          if gh release view "v$ver" >/dev/null 2>&1; then
+            echo "v$ver is already released"; echo "todo=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "todo=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the tarball
+        if: steps.v.outputs.todo == 'true'
+        run: |
+          git archive --prefix=nec-ai-attendant/ -o nec-ai-attendant.tar.gz HEAD \
+            attendant.py attendant_store.py requirements.txt config.example.json \
+            nec-ai-attendant.service install.sh asterisk docs README.md LICENSE CHANGELOG.md
+      - name: Release notes from CHANGELOG.md
+        if: steps.v.outputs.todo == 'true'
+        run: |
+          v="${{ steps.v.outputs.ver }}"
+          awk -v v="$v" 'index($0, "## [" v "]")==1 {f=1; next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
+      - name: Publish
+        if: steps.v.outputs.todo == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ steps.v.outputs.ver }}"
+          git push origin "$GITHUB_SHA:refs/tags/v$v" || git ls-remote --exit-code origin "refs/tags/v$v"
+          gh release create "v$v" nec-ai-attendant.tar.gz --verify-tag --title "$v" \
+            --notes-file notes.md --latest

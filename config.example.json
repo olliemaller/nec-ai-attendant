@@ -1,0 +1,51 @@
+{
+  "household": "the Example household",
+  "directory": {
+    "101": "the kitchen",
+    "102": "the study",
+    "103": "Alex",
+    "104": "Sam",
+    "105": "the spare room",
+    "106": "Jordan",
+    "107": "the main bedroom",
+    "108": "the garage",
+    "901": "the test phone"
+  },
+  "dial_rules": [
+    [
+      "^9\\d\\d$",
+      "PJSIP/{ext}"
+    ],
+    [
+      "^\\d+$",
+      "PJSIP/{ext}@nec-sl2100"
+    ]
+  ],
+  "operator_ext": "",
+  "unknown_caller_policy": "screen",
+  "whisper_model": "large-v3-turbo",
+  "whisper_device": "auto",
+  "piper_model": "/opt/nec-ai-attendant/voices/en_GB-cori-medium.onnx",
+  "llm_url": "http://127.0.0.1:8081/v1",
+  "llm_key": "sk-local",
+  "llm_model": "qwen3-30b-a3b",
+  "notify_url": "",
+  "tts_engine": "kokoro",
+  "kokoro_voice": "af_heart",
+  "kokoro_lang": "en-us",
+  "kokoro_g2p": "misaki",
+  "pronunciations": {},
+  "ha_event_type": "nec_ai_attendant_call",
+  "after_hours": {
+    "enabled": true,
+    "start": "22:00",
+    "end": "07:00"
+  },
+  "record_calls": true,
+  "db_file": "/var/lib/nec-ai-attendant/attendant.db",
+  "recordings_dir": "/var/spool/asterisk/monitor/attendant",
+  "retention_days": 90,
+  "api_listen": "127.0.0.1",
+  "api_port": 8099,
+  "api_token_file": "/etc/nec-ai-attendant.api-token"
+}
