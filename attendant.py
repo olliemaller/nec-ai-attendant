@@ -161,6 +161,7 @@ DEFAULTS: dict[str, Any] = {
     "api_token": "",
     "api_token_file": "/etc/nec-ai-attendant.api-token",
     "update_check_models": True,  # "Check for updates" also asks Hugging Face about the Whisper model
+    "updater_dir": "/var/lib/nec-ai-attendant-updater",  # the root updater watches request.json here
     "answering_outside": True,  # off: outside calls fall straight back to ringing the house phones
     "record_calls": False,  # on: the dialplan records outside calls and the greeting says so
     "recording_notice": "Calls may be recorded.",  # spoken in the outside greeting while recording is on
@@ -423,37 +424,10 @@ def config_problems(cfg: Config) -> list[str]:
     return problems
 
 
-HOME_STAGES = {"answered", "transfer", "message", "emergency", "ended"}
-
-
 def other_home_problems(homes: Any) -> list[str]:
-    if not isinstance(homes, list):
-        return ["other_homes must be a list"]
-    problems, keys = [], set()
-    for i, home in enumerate(homes):
-        where = f"other_homes[{i}]"
-        if not isinstance(home, dict):
-            problems.append(f"{where} must be an object")
-            continue
-        key = str(home.get("key", ""))
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) or key == "here":
-            problems.append(f"{where}.key must be a short lower-case name such as beach_house (not here)")
-        elif key in keys:
-            problems.append(f"{where}.key {key!r} is used twice")
-        keys.add(key)
-        if not str(home.get("name", "")).strip():
-            problems.append(f"{where}.name is missing")
-        if not re.fullmatch(r"https?://[^\s/]+(/\S*)?", str(home.get("ha_url", ""))):
-            problems.append(f"{where}.ha_url must be an http(s) address")
-        if not str(home.get("ha_token_file", "")).startswith("/"):
-            problems.append(f"{where}.ha_token_file must be a full path")
-        script = home.get("announce_script", "")
-        if script and not re.fullmatch(r"script\.[a-z0-9_]+", str(script)):
-            problems.append(f"{where}.announce_script must be a script entity such as script.phone_attendant_announce")
-        stages = home.get("announce_stages", ["transfer", "message"])
-        if not isinstance(stages, list) or not set(map(str, stages)) <= HOME_STAGES:
-            problems.append(f"{where}.announce_stages must list stages from {', '.join(sorted(HOME_STAGES))}")
-    return problems
+    from attendant_store import other_home_problems as check
+
+    return check(homes)
 
 
 def load_config(path: str | None) -> Config:
@@ -2602,17 +2576,10 @@ class App:
         self.ha_token = token_path.read_text().strip() if token_path.exists() else ""
         if not self.ha_token:
             LOG.warning("no Home Assistant token at %s: house control and announcements are off", token_path)
-        self.homes: dict[str, dict[str, Any]] = {}
-        for home in cfg.get("other_homes") or []:
-            path = Path(str(home.get("ha_token_file", "")))
-            token = path.read_text().strip() if path.is_file() else ""
-            if not token:
-                LOG.warning("no Home Assistant token for %s at %s: that home is off", home.get("name"), path)
-                continue
-            self.homes[str(home["key"])] = {**home, "token": token}
-        if self.homes:
-            LOG.info("other homes: %s", ", ".join(f"{k} ({h['name']})" for k, h in self.homes.items()))
-        self.house_tool = house_tool_for(self.homes)
+        self.load_homes()
+        from attendant_store import RESTART_SETTINGS
+
+        self.started_cfg = {k: cfg.get(k) for k in RESTART_SETTINGS}  # what this run loaded its models with
         self.voice: VoiceControl | None = None
         if cfg.get("voice_id") and self.store is not None:
             self.voice = VoiceControl(self)
@@ -2733,6 +2700,17 @@ class App:
                     self.cfg[outer] = {**(self.cfg.get(outer) or {}), inner: value}
                 else:
                     self.cfg[cfg_key] = value
+        if "other_homes" in changes and hasattr(self, "homes"):
+            for home in self.cfg.get("other_homes") or []:
+                if str(home.get("ha_token_file", "")).startswith("/var/lib/nec-ai-attendant/homes/"):
+                    home["ha_token_file"] = str(self.home_token_dir() / f"{home['key']}.token")
+            self.load_homes()
+        if "directory" in changes and self.fixed and self.tts is not None and hasattr(self.tts, "warm"):
+            self.fixed = fixed_phrases(self.cfg)  # new names: pre-speak "Putting you through to ..." again
+            try:
+                self.spawn(self.tts.warm(self.fixed))
+            except RuntimeError:  # no running event loop (start-up, tests)
+                pass
         if "voice" in changes and self.tts is not None and hasattr(self.tts, "cache"):
             self.tts.cache.clear()  # cached phrases were spoken in the old voice
             if self.fixed and hasattr(self.tts, "warm"):
@@ -2752,7 +2730,60 @@ class App:
                        "tts": f"{getattr(self.tts, 'engine', cfg.tts_engine)} {cfg.kokoro_voice}",
                        "llm": cfg.llm_model},
             "last_call_at": self._store("status", "last_call_at"),
+            "restart_needed": self.restart_needed(),
+            "updater": self.updater_dir() is not None,
         }
+
+    # ---- restart and installing updates (asked for from the dashboard) ----
+    def restart_needed(self) -> list[str]:
+        """Settings changed since start that only take effect after a restart."""
+        from attendant_store import RESTART_SETTINGS
+
+        started = getattr(self, "started_cfg", {})
+        return sorted(k for k in RESTART_SETTINGS if k in started and self.cfg.get(k) != started[k])
+
+    def restart(self) -> None:
+        """Exits so systemd starts the engine again (Restart=always); refused while a call is in progress."""
+        if self.guard.active:
+            raise RuntimeError("a call is in progress: try again when it has finished")
+        LOG.info("restart asked for from the dashboard")
+        asyncio.get_running_loop().call_later(0.5, os._exit, 75)
+
+    def updater_dir(self) -> Path | None:
+        d = Path(str(self.cfg.get("updater_dir") or ""))
+        return d if str(d) not in ("", ".") and d.is_dir() else None
+
+    def install_status(self) -> dict[str, Any]:
+        d = self.updater_dir()
+        if d is None:
+            raise FileNotFoundError("installed without the updater")
+        try:
+            status = json.loads((d / "status.json").read_text())
+        except (OSError, ValueError):
+            status = {"state": "idle"}
+        if (d / "request.json").is_file() and status.get("state") not in ("running",):
+            status = {**status, "state": "queued"}
+        return status
+
+    def install(self, component: str, version: str) -> dict[str, Any]:
+        """Asks the root updater to install a release (it checks the checksum, backs up, installs, self-checks and
+        rolls back on failure). Only the request is written here: the engine itself never runs as root."""
+        if component not in ("engine", "dashboard"):
+            raise ValueError("component must be engine or dashboard")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ValueError("version must look like 1.2.3")
+        status = self.install_status()
+        if status.get("state") in ("queued", "running"):
+            raise RuntimeError("an update is already being installed")
+        if component == "engine" and self.guard.active:
+            raise RuntimeError("a call is in progress: try again when it has finished")
+        d = self.updater_dir()
+        tmp = d / "request.json.tmp"
+        tmp.write_text(json.dumps({"component": component, "version": version, "asked_at": time.time()}))
+        tmp.chmod(0o660)
+        tmp.replace(d / "request.json")
+        LOG.info("update asked for: %s %s", component, version)
+        return {"state": "queued", "component": component, "version": version}
 
     def model_versions(self) -> list[dict[str, str]]:
         """Models the update check may compare with Hugging Face: {name, repo, revision} (revision = the local
@@ -2783,6 +2814,51 @@ class App:
             "uuid": info.uuid, "caller": info.caller, "allowlisted": info.allowlisted,
             "action": info.action, "target": info.target, "flags": info.flags, "transcript": history,
         })
+
+    def load_homes(self) -> None:
+        """Other homes whose token file exists (a home without one stays off), and the house tool to match."""
+        self.homes: dict[str, dict[str, Any]] = {}
+        for home in self.cfg.get("other_homes") or []:
+            path = Path(str(home.get("ha_token_file") or self.home_token_dir() / f"{home['key']}.token"))
+            try:
+                token = path.read_text().strip() if path.is_file() else ""
+            except OSError:
+                token = ""
+            if not token:
+                LOG.warning("no Home Assistant token for %s at %s: that home is off", home.get("name"), path)
+                continue
+            self.homes[str(home["key"])] = {**home, "token": token}
+        if self.homes:
+            LOG.info("other homes: %s", ", ".join(f"{k} ({h['name']})" for k, h in self.homes.items()))
+        self.house_tool = house_tool_for(self.homes)
+
+    def home_token_dir(self) -> Path:
+        return Path(self.cfg.get("db_file") or "/var/lib/nec-ai-attendant/attendant.db").parent / "homes"
+
+    def set_home_token(self, key: str, token: str | None) -> None:
+        """Stores (or with None removes) another home's Home Assistant token, readable by the engine only."""
+        homes = {str(h.get("key")): h for h in self.cfg.get("other_homes") or []}
+        if key not in homes:
+            raise KeyError(key)
+        path = Path(str(homes[key].get("ha_token_file") or self.home_token_dir() / f"{key}.token"))
+        if token is None:
+            path.unlink(missing_ok=True)
+        else:
+            token = token.strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{20,1000}", token):
+                raise ValueError("that doesn't look like a Home Assistant long-lived token")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.chmod(0o700)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(token + "\n")
+            tmp.chmod(0o600)
+            tmp.replace(path)
+        self.load_homes()
+
+    def homes_status(self) -> list[dict[str, Any]]:
+        """Each other home with whether its token is in place (the token itself is never returned)."""
+        return [{**{k: v for k, v in h.items() if k != "ha_token_file"}, "token_set": str(h.get("key")) in self.homes}
+                for h in self.cfg.get("other_homes") or []]
 
     def messages_for(self, person: str) -> list[dict[str, str]]:
         """New messages for a person (or for anyone), newest first, as the model reads them out."""
@@ -3010,7 +3086,7 @@ async def serve(cfg: Config) -> None:
 
             updates = Updates(app.store, lambda: {"engine": VERSION}, app.model_versions)
             await start_api(make_api(app.store, token, app.status, app.settings, app.apply_settings, updates,
-                                     voice=app.voice), cfg.api_listen, int(cfg.api_port))
+                                     voice=app.voice, engine=app), cfg.api_listen, int(cfg.api_port))
         else:
             LOG.warning("no api_token or %s: the HTTP API is off", cfg.api_token_file)
 

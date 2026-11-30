@@ -93,6 +93,21 @@ Start from [`config.example.json`](config.example.json). The main keys:
 
 The API and the Home Assistant events are described in [docs/API.md](docs/API.md).
 
+Most of these can also be changed from the
+[dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard)'s Settings tabs. Those
+changes are kept in the engine's database and take priority over the config file, so the file only
+needs the addresses, ports and token paths.
+
+## Update
+
+From the dashboard: Health → Check for updates → Install. The engine hands the request to
+`updater.py`, which runs as root from `nec-ai-attendant-updater.path`. It checks the release against
+its `SHA256SUMS`, backs up to `/var/backups/nec-ai-attendant`, installs, restarts and waits for the
+new version to answer, and puts the old version back if anything fails. Updates are refused during
+a call.
+
+By hand: `git pull && sudo ./install.sh`.
+
 ## Develop
 
 ```bash

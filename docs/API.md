@@ -67,6 +67,26 @@ All JSON. Times ISO 8601 with offset.
         over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
         that person's checks for the hour.
 
+- GET/PUT /api/settings also carries (PUT partial, every value checked, 400 {"error"} with a sentence otherwise):
+        household, home_name, directory {"103": "Alex", ...}, operator_ext, internal_requires_directory,
+        greeting, after_hours_greeting, recording_notice, pronunciations {"Word": "phonemes"},
+        other_homes [{key, name, ha_url, agent_id?, announce_script?, announce_stages?}] (tokens are never
+        part of settings), voice_threshold, voice_max_fails, voice_enrol_minutes, voice_enrol_dial,
+        llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
+        retention_days. Saved settings live in the engine's database and override the config file.
+- GET  /api/status also has "restart_needed": [setting names that wait for a restart] and "updater": bool.
+- GET  /api/v1/homes -> [{key, name, ha_url, ..., "token_set": bool}] (tokens are never returned).
+- PUT  /api/v1/homes/{key}/token {"token": "..."} | {"token": null} -> the list above; stored in the engine's
+        data folder, mode 600. 404 for an unknown key.
+- POST /api/v1/restart -> {"ok": true, "restarting": true}; 409 while a call is in progress.
+- GET  /api/v1/updates/install -> {"state": "idle|queued|running|done|failed", "component", "version",
+        "steps": [...], "message", "rolled_back"?}; 404 when the updater isn't installed.
+- POST /api/v1/updates/install {"component": "engine"|"dashboard", "version": "1.2.3"} -> {"state": "queued"}.
+        409 while another install is queued or running, or (engine) while a call is in progress. The root
+        updater (updater.py, started by nec-ai-attendant-updater.path) downloads that GitHub release, checks
+        it against the release's SHA256SUMS, backs up, installs, restarts and checks the new version
+        answers; on any failure it puts the previous version back.
+
 Offline: during normal running nothing contacts Hugging Face or the internet (HF_HUB_OFFLINE,
 TRANSFORMERS_OFFLINE, HF_HUB_DISABLE_TELEMETRY, DO_NOT_TRACK are set in code and in the service
 env; models are only loaded from local files). The engine logs "offline: ok (local models: ...)"

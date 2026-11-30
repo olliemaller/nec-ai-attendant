@@ -12,11 +12,11 @@ Environment=PYTHONUNBUFFERED=1
 Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1
 WorkingDirectory=/opt/nec-ai-attendant
 ExecStart=/opt/nec-ai-attendant/venv/bin/python /opt/nec-ai-attendant/attendant.py --config /etc/nec-ai-attendant.json
-Restart=on-failure
+Restart=always
 RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=full
-ReadWritePaths=/var/lib/nec-ai-attendant
+ReadWritePaths=/var/lib/nec-ai-attendant /var/lib/nec-ai-attendant-updater
 
 [Install]
 WantedBy=multi-user.target

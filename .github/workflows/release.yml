@@ -39,8 +39,9 @@ jobs:
         if: steps.v.outputs.todo == 'true'
         run: |
           git archive --prefix=nec-ai-attendant/ -o nec-ai-attendant.tar.gz HEAD \
-            attendant.py attendant_store.py requirements.txt config.example.json \
-            nec-ai-attendant.service install.sh asterisk docs README.md LICENSE CHANGELOG.md
+            attendant.py attendant_store.py voiceid.py updater.py requirements.txt config.example.json \
+            nec-ai-attendant.service systemd install.sh asterisk docs README.md LICENSE CHANGELOG.md
+          sha256sum nec-ai-attendant.tar.gz > SHA256SUMS
       - name: Release notes from CHANGELOG.md
         if: steps.v.outputs.todo == 'true'
         run: |
@@ -54,5 +55,5 @@ jobs:
         run: |
           v="${{ steps.v.outputs.ver }}"
           git push origin "$GITHUB_SHA:refs/tags/v$v" || git ls-remote --exit-code origin "refs/tags/v$v"
-          gh release create "v$v" nec-ai-attendant.tar.gz --verify-tag --title "$v" \
+          gh release create "v$v" nec-ai-attendant.tar.gz SHA256SUMS --verify-tag --title "$v" \
             --notes-file notes.md --latest

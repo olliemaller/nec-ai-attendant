@@ -1,0 +1,11 @@
+[Unit]
+Description=Install an attendant or dashboard release (asked for from the dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/nec-ai-attendant/updater.py
+TimeoutStartSec=45min
+Nice=5
+PrivateTmp=yes
