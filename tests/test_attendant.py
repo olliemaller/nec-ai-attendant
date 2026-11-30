@@ -84,8 +84,8 @@ def make_app(llm_replies, texts):
     async def ha_event(info, stage, **extra):
         app.events.append((stage, info.target, extra))
 
-    async def ha_converse(info, request):
-        app.events.append(("converse", request, {}))
+    async def ha_converse(info, request, home=""):
+        app.events.append(("converse", request, {"home": home}))
         return {"ok": True, "result": "The study is 21 degrees."}
 
     app.ha_event = ha_event
@@ -208,7 +208,7 @@ def test_internal_call_gets_house_control():
         res = await run_call(app, (voiced(800) + silence(1500)) * 2, 29300, mode="internal", caller="103")
         assert res["ATT_ACTION"] == "hangup"
         assert "house_control" in app.seen_tools[0]
-        assert ("converse", "what's the temperature in the study", {}) in app.events
+        assert ("converse", "what's the temperature in the study", {"home": ""}) in app.events
         assert "inside the house" in seen[0][1]["content"]
     asyncio.run(go())
 
@@ -1678,6 +1678,9 @@ def test_offline_check_lists_the_local_models(tmp_path, monkeypatch):
     model.write_bytes(b"x")
     voices.write_bytes(b"x")
     cfg["kokoro_model"], cfg["kokoro_voices"] = str(model), str(voices)
+    voice_id = tmp_path / "campplus.onnx"
+    voice_id.write_bytes(b"x")
+    cfg["voice_model"] = str(voice_id)
 
     class S:
         path = str(tmp_path)
@@ -1686,7 +1689,8 @@ def test_offline_check_lists_the_local_models(tmp_path, monkeypatch):
         engine, g2p = "kokoro", None
 
     ok, files = at.offline_check(cfg, S(), T())
-    assert ok and files == {"whisper": str(tmp_path), "kokoro_model": str(model), "kokoro_voices": str(voices)}
+    assert ok and files == {"whisper": str(tmp_path), "kokoro_model": str(model), "kokoro_voices": str(voices),
+                            "voice_id": str(voice_id)}
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     assert not at.offline_check(cfg, S(), T())[0]
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
@@ -1836,3 +1840,107 @@ def test_clean_for_speech_drops_pet_names_laughs_and_dashes():
     assert at.clean_for_speech("Thanks mate, putting you through.") == "Thanks, putting you through."
     assert at.clean_for_speech("I love that idea.") == "I love that idea."
     assert at.clean_for_speech("Great - see you.") == "Great, see you."
+
+
+def _app_with_beach(tmp_path, monkeypatch=None):
+    tok = tmp_path / "beach.token"
+    tok.write_text("beach-token\n")
+    cfg = at.load_config(None)
+    cfg["directory"] = {"103": "Alex"}
+    cfg["db_file"] = ""
+    cfg["home_name"] = "Home"
+    cfg["other_homes"] = [{"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2",
+                           "ha_token_file": str(tok), "announce_script": "script.phone_attendant_announce"}]
+    return at.App(cfg, load_models=False)
+
+
+def test_other_home_config_is_checked():
+    cfg = at.load_config(None)
+    assert at.config_problems(cfg) == []
+    cfg["other_homes"] = [{"key": "Beach!", "name": "", "ha_url": "beach", "ha_token_file": "x",
+                           "announce_script": "light.x", "announce_stages": ["sometimes"]}]
+    problems = " | ".join(at.config_problems(cfg))
+    for part in ("key", "name is missing", "ha_url", "ha_token_file", "announce_script", "announce_stages"):
+        assert part in problems
+    cfg["other_homes"] = "beach"
+    assert "other_homes must be a list" in at.config_problems(cfg)
+
+
+def test_other_home_without_token_is_off(tmp_path):
+    cfg = at.load_config(None)
+    cfg["db_file"] = ""
+    cfg["other_homes"] = [{"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2",
+                           "ha_token_file": str(tmp_path / "missing")}]
+    app = at.App(cfg, load_models=False)
+    assert app.homes == {} and app.house_tool is at.HOUSE_TOOL
+
+
+def test_house_tool_offers_other_homes(tmp_path):
+    app = _app_with_beach(tmp_path)
+    props = app.house_tool["function"]["parameters"]["properties"]
+    assert props["home"]["enum"] == ["here", "beach"]
+    assert "home" not in at.HOUSE_TOOL["function"]["parameters"]["properties"]  # the shared tool is untouched
+    info = at.CallInfo("u1", caller="103", mode="internal")
+    assert app.house_tool in app.brain.tools_for(info)
+    policy, _ = app.brain._call_details(info)
+    assert 'home="beach" for the beach house' in policy
+
+
+def test_house_control_routes_to_the_named_home(tmp_path):
+    app = _app_with_beach(tmp_path)
+    posts = []
+
+    async def post(path, payload, home=""):
+        posts.append((path, payload, home))
+        return {"conversation_id": f"c-{home or 'here'}",
+                "response": {"response_type": "action_done", "speech": {"plain": {"speech": "Done."}}}}
+
+    app._ha_post = post
+    app.ha_token = "home-token"
+
+    async def go():
+        info = at.CallInfo("u1", caller="103", mode="internal")
+        here = await app.brain.tool(info, "house_control", {"request": "turn on the study lights"})
+        beach = await app.brain.tool(info, "house_control", {"request": "is the heater on", "home": "beach"})
+        again = await app.brain.tool(info, "house_control", {"request": "turn it off", "home": "Beach"})
+        bad = await app.brain.tool(info, "house_control", {"request": "lights on", "home": "moon"})
+        locked = await app.brain.tool(info, "house_control", {"request": "unlock the front door", "home": "beach"})
+        outside = await app.brain.tool(at.CallInfo("u2", mode="outside"), "house_control",
+                                       {"request": "is the heater on", "home": "beach"})
+        return info, here, beach, again, bad, locked, outside
+
+    info, here, beach, again, bad, locked, outside = asyncio.run(go())
+    assert here[0]["ok"] and beach[0]["ok"] and beach[0]["home"] == "the beach house"
+    assert [p[2] for p in posts] == ["", "beach", "beach"]
+    assert posts[1][1]["agent_id"] == "conversation.home_assistant"
+    assert "conversation_id" not in posts[1][1] and posts[2][1]["conversation_id"] == "c-beach"
+    assert info.ha_conversation_id == "c-here" and info.home_conversations == {"beach": "c-beach"}
+    assert bad[0]["ok"] is False and "unknown home" in bad[0]["error"]
+    assert locked[0]["ok"] is False and outside[0]["ok"] is False and len(posts) == 3
+
+
+def test_other_home_announces_chosen_stages(tmp_path):
+    app = _app_with_beach(tmp_path)
+    posts = []
+
+    async def post(path, payload, home=""):
+        posts.append((path, payload, home))
+
+    app._ha_post = post
+
+    async def go():
+        info = at.CallInfo("u1", caller="0491570110", mode="outside", caller_name="Sam", call_id="c1")
+        info.name = "Alex"
+        for stage in ("answered", "transfer", "message", "ended"):
+            await app.ha_event(info, stage, message="Call back please" if stage == "message" else "")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(go())
+    scripts = [p for p in posts if p[2] == "beach"]
+    assert [p[1]["variables"]["stage"] for p in scripts] == ["transfer", "message"]
+    assert all(p[0] == "/api/services/script/turn_on" and p[1]["entity_id"] == "script.phone_attendant_announce"
+               for p in scripts)
+    v = scripts[1][1]["variables"]
+    assert v["home"] == "Home" and v["caller_name"] == "Sam" and v["message"] == "Call back please"
+    assert len([p for p in posts if p[2] == ""]) == 4  # this home's own events are unchanged

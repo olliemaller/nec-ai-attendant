@@ -21,11 +21,13 @@ import argparse
 import asyncio
 import collections
 import datetime as dt
+import hmac
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import struct
 import time
 import uuid as uuidlib
@@ -114,6 +116,19 @@ DEFAULTS: dict[str, Any] = {
     "ha_agent_id": "conversation.extended_openai_conversation",
     "ha_event_type": "nec_ai_attendant_call",  # HA automations trigger on this name
     "ha_timeout": 8,
+    # ---- voice ID: household members enrol by phone (voiceid.py); outside calls can then verify them ----
+    "voice_id": True,
+    "voice_model": "/opt/nec-ai-attendant/voices/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+    "voice_threshold": 0.5,  # cosine similarity a challenge phrase must reach (the dashboard shows each score)
+    "voice_enrol_minutes": 3,  # how long an Enrol press in the dashboard waits for the person's call
+    "voice_enrol_dial": "900",  # what they dial from their own house phone to enrol
+    "voice_max_fails": 3,  # failed voice or PIN checks per person in an hour before checks stop for that hour
+    # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
+    "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
+    # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
+    #        "agent_id": "conversation.home_assistant", "announce_script": "script.phone_attendant_announce",
+    #        "announce_stages": ["transfer", "message"]}. The token's HA user can be a non-admin user.
+    "other_homes": [],
     "allowed_peers": ["127.0.0.1", "192.0.2.28"],  # only the PBX may start calls or stream audio
     "final_turn_on_hangup": True,
     "max_call_seconds": 300,
@@ -404,6 +419,40 @@ def config_problems(cfg: Config) -> list[str]:
     for key in ("blocklist", "allowed_peers", "blocked_words"):
         if not isinstance(cfg.get(key), list):
             problems.append(f"{key} must be a list")
+    problems += other_home_problems(cfg.get("other_homes"))
+    return problems
+
+
+HOME_STAGES = {"answered", "transfer", "message", "emergency", "ended"}
+
+
+def other_home_problems(homes: Any) -> list[str]:
+    if not isinstance(homes, list):
+        return ["other_homes must be a list"]
+    problems, keys = [], set()
+    for i, home in enumerate(homes):
+        where = f"other_homes[{i}]"
+        if not isinstance(home, dict):
+            problems.append(f"{where} must be an object")
+            continue
+        key = str(home.get("key", ""))
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) or key == "here":
+            problems.append(f"{where}.key must be a short lower-case name such as beach_house (not here)")
+        elif key in keys:
+            problems.append(f"{where}.key {key!r} is used twice")
+        keys.add(key)
+        if not str(home.get("name", "")).strip():
+            problems.append(f"{where}.name is missing")
+        if not re.fullmatch(r"https?://[^\s/]+(/\S*)?", str(home.get("ha_url", ""))):
+            problems.append(f"{where}.ha_url must be an http(s) address")
+        if not str(home.get("ha_token_file", "")).startswith("/"):
+            problems.append(f"{where}.ha_token_file must be a full path")
+        script = home.get("announce_script", "")
+        if script and not re.fullmatch(r"script\.[a-z0-9_]+", str(script)):
+            problems.append(f"{where}.announce_script must be a script entity such as script.phone_attendant_announce")
+        stages = home.get("announce_stages", ["transfer", "message"])
+        if not isinstance(stages, list) or not set(map(str, stages)) <= HOME_STAGES:
+            problems.append(f"{where}.announce_stages must list stages from {', '.join(sorted(HOME_STAGES))}")
     return problems
 
 
@@ -500,6 +549,7 @@ class CallInfo:
     mode: str = "outside"
     caller_name: str = ""
     ha_conversation_id: str | None = None
+    home_conversations: dict[str, str] = field(default_factory=dict)  # other home key -> its HA conversation id
     action: str = ""
     target: str = ""
     dial: str = ""
@@ -516,6 +566,12 @@ class CallInfo:
     flags: list[str] = field(default_factory=list)
     ended: bool = False  # the caller has hung up (only take_message still works)
     session: bool = False  # an AudioSocket session has started for this call
+    enrol: str = ""  # voice ID enrolment call for this person (armed in the dashboard)
+    enrol_code: bool = False  # an enrolment is armed but this phone's extension isn't known: ask for the code
+    voice_person: str = ""  # outside call: the household member the voice check confirmed
+    pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
+    pending: str = ""  # a scripted step to run after this turn: "verify" or "pin"
+    pending_args: dict[str, Any] = field(default_factory=dict)
 
 
 class Hangup(Exception):
@@ -843,6 +899,49 @@ HOUSE_TOOL = {
 }
 
 
+def verify_tool_for(people: list[str]) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "verify_caller",
+            "description": "Check by voice that the caller really is a member of the household. Use it before "
+                           "reading them their messages or doing anything in the house for them. The phone system "
+                           "then asks them to repeat some words and tells you the result.",
+            "parameters": {
+                "type": "object",
+                "properties": {"person": {"type": "string", "enum": people,
+                                          "description": "Who the caller says they are"}},
+                "required": ["person"],
+            },
+        },
+    }
+
+
+READ_MESSAGES_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_messages",
+        "description": "Get the new messages left for the verified caller, newest first, to read out to them.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
+def house_tool_for(homes: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """HOUSE_TOOL, plus a home choice when other homes are set up. Built once, so the tool list stays
+    byte-identical between calls (llama's prompt cache)."""
+    if not homes:
+        return HOUSE_TOOL
+    tool = json.loads(json.dumps(HOUSE_TOOL))
+    fn = tool["function"]
+    names = ", ".join(f"{k} = {h['name']}" for k, h in homes.items())
+    fn["description"] += f" It can also reach the household's other homes ({names})."
+    fn["parameters"]["properties"]["home"] = {
+        "type": "string", "enum": ["here", *homes],
+        "description": "Which home: here (this house, the default) or another home's key"}
+    return tool
+
+
 def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]]:
     """(ok, the local model files in use). ok means every no-network switch is on and every model file is here."""
     files: dict[str, str] = {}
@@ -860,6 +959,8 @@ def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]
                 files["spacy"] = "(unknown)"
     elif engine == "piper":
         files["piper"] = str(cfg.piper_model)
+    if cfg.get("voice_id") and cfg.get("db_file"):
+        files["voice_id"] = str(cfg.voice_model)
     env_ok = all(os.environ.get(k) == v for k, v in OFFLINE_ENV.items())
     files_ok = all(Path(f).exists() for f in files.values() if f != "(unknown)")
     return env_ok and files_ok, files
@@ -894,6 +995,11 @@ class Brain:
                 "then tell the caller the result in a short sentence. You can still put them through to another "
                 "room or take a message."
             )
+            if self.app.homes:
+                others = "; ".join(f"home=\"{k}\" for {h['name']}" for k, h in self.app.homes.items())
+                policy += (" The household has other homes too: when the caller asks about one of them, call "
+                           f"house_control with {others}, and name that home in your answer. Without a home "
+                           "named, house_control means this house.")
         elif info.after_hours:
             ah = cfg.get("after_hours") or {}
             policy = (
@@ -909,6 +1015,16 @@ class Brain:
                 "haven't given it, and don't say you're putting them through until you have it; once you have it, "
                 "put them through."
             )
+        voice = self.app.voice
+        if info.mode != "internal" and not info.after_hours and voice is not None:
+            if info.voice_person:
+                policy += (f" The phone system has confirmed by voice that this caller is {info.voice_person}, a "
+                           "member of the household: you may read them their messages with read_messages, and "
+                           "call house_control for anything in the house (the phone system asks for their PIN).")
+            elif people := voice.enrolled_people():
+                policy += (f" If the caller says they are {' or '.join(people)} and wants their messages or "
+                           "anything done in the house, call verify_caller first. Until the phone system confirms "
+                           "them, never read messages, describe the house or control anything.")
         return policy, f"Caller number: {caller}; the caller is {known}. Local time: {now}."
 
     def static_prompt(self) -> str:
@@ -1102,8 +1218,27 @@ class Brain:
             info.caller_name = caller_name
             self.app.spawn(self.app.ha_event(info, "transfer"))  # never hold the caller up for HA
             return {"ok": True}, f"Putting you through to {who} now."
+        if name == "verify_caller":
+            voice = self.app.voice
+            person = clean_arg(args.get("person"))
+            match = next((p for p in (voice.enrolled_people() if voice else []) if p.lower() == person.lower()), "")
+            if info.mode == "internal" or voice is None or info.after_hours:
+                return {"ok": False, "error": "not available on this call"}, None
+            if info.voice_person:
+                return {"ok": True, "status": f"already confirmed as {info.voice_person}"}, None
+            if not match:
+                return {"ok": False, "error": "that person has no voice ID: offer to take a message"}, None
+            if voice.locked(match, "voice"):
+                return {"ok": False, "error": "too many failed voice checks for them this hour: offer to take a "
+                                              "message"}, None
+            info.pending, info.pending_args = "verify", {"person": match}
+            return {"ok": True, "status": "the phone system is checking their voice now"}, None
+        if name == "read_messages":
+            if not info.voice_person or self.app.store is None:
+                return {"ok": False, "error": "only for a caller the phone system has confirmed by voice"}, None
+            return {"ok": True, "messages": self.app.messages_for(info.voice_person)}, None
         if name == "house_control":
-            if info.mode != "internal":
+            if info.mode != "internal" and not info.voice_person:
                 return {"ok": False, "error": "not available on this call"}, None
             request = clean_arg(args.get("request"))[:300]
             refusal = self.app.guard.house_refusal(request)
@@ -1111,7 +1246,24 @@ class Brain:
                 LOG.warning("[%s] house_control refused: %r", info.uuid[:8], request)
                 info.flags.append("house_refused")
                 return {"ok": False, "error": refusal}, None
-            return await self.app.ha_converse(info, request), None
+            home_arg = clean_arg(args.get("home")).lower()
+            if home_arg not in ("", "here") and home_arg not in self.app.homes:
+                return {"ok": False, "error": f"unknown home {home_arg!r}: use one of the listed homes"}, None
+            if info.mode != "internal" and not info.pin_ok:
+                voice = self.app.voice
+                if voice is None or not voice.has_pin(info.voice_person):
+                    return {"ok": False, "error": f"{info.voice_person} has no PIN set, so the house can't be "
+                                                  "controlled from this phone"}, None
+                if voice.locked(info.voice_person, "pin"):
+                    return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
+                info.pending, info.pending_args = "pin", {"request": request, "home": home_arg}
+                return {"ok": True, "status": "the phone system is asking for their PIN"}, None
+            home = clean_arg(args.get("home")).lower()
+            if home in ("", "here"):
+                return await self.app.ha_converse(info, request), None
+            if home not in self.app.homes:
+                return {"ok": False, "error": f"unknown home {home!r}: use one of the listed homes"}, None
+            return await self.app.ha_converse(info, request, home=home), None
         if name == "take_message":
             who = safe_name(args.get("caller_name"))
             msg = clean_arg(args.get("message"))[:500]
@@ -1163,7 +1315,15 @@ class Brain:
         return False
 
     def tools_for(self, info: CallInfo) -> list[dict[str, Any]]:
-        return TOOLS + [HOUSE_TOOL] if info.mode == "internal" else TOOLS
+        if info.mode == "internal":
+            return TOOLS + [self.app.house_tool]
+        voice = self.app.voice
+        if voice is None or info.after_hours:
+            return TOOLS
+        if info.voice_person:
+            return TOOLS + [READ_MESSAGES_TOOL, self.app.house_tool]
+        people = voice.enrolled_people()
+        return TOOLS + [verify_tool_for(people)] if people else TOOLS
 
     async def warm(self, info: CallInfo, history: list[dict[str, Any]]) -> None:
         """Load this call's prompt into llama's cache while the greeting plays, so the first reply is fast."""
@@ -1299,6 +1459,11 @@ class Brain:
                 history.append(tool_msg)
                 if say is not None:
                     final = say
+            if info.pending:
+                # The phone system takes over for a scripted step (voice check or PIN), then the model carries on.
+                held.clear()
+                commit()
+                return " ".join(said), False
             if info.action == "transfer":
                 for text in held:  # the promise is true now
                     await speak(text, trusted=True)
@@ -1928,6 +2093,22 @@ class CallSession:
                 info.caller_name = info.caller_name or pinfo.caller_name
                 if pinfo.name and cfg.get("transfer_failed_named"):
                     opening = cfg.transfer_failed_named.format(name=pinfo.name)
+        if info.enrol_code:
+            # The phone system doesn't tell us which extension this is: the set-up code shows it's the right call.
+            await asyncio.sleep(0.5)
+            await self.say("Voice ID set-up: please type the four digit code from the dashboard.", barge=False)
+            self.digits.clear()
+            deadline = loop.time() + 12
+            while loop.time() < deadline and len([d for d in self.digits if d.isdigit()]) < 4:
+                await asyncio.sleep(0.2)
+            code = "".join(d for d in self.digits if d.isdigit())[:4]
+            self.digits.clear()
+            info.enrol = self.app.voice.take_enrolment_code(code) if code else ""
+            if not info.enrol:
+                await self.say("That code didn't match, so I'll carry on as a normal call.", barge=False)
+        if info.enrol:
+            await self.enrol(info)
+            return
         if info.blocked:
             # Refused before the AI says anything: blocklisted, too many calls this hour, or every line busy.
             LOG.warning("[%s] call from %s refused: %s", info.uuid[:8], info.caller or "withheld", info.blocked)
@@ -2018,8 +2199,169 @@ class CallSession:
             self.app.log_turn(info, "caller", text, stt_ms=round((t1 - t0) * 1000))
             if await self._turn(info, t1):
                 return
+            while info.pending:
+                if await self.run_pending(info):
+                    return
         await self.say("Sorry, I need to end the call now. Goodbye.", barge=False)
         info.action = "hangup"
+
+    # ---- voice ID: scripted steps, never left to the model ----
+    def _fresh_input(self) -> None:
+        """Forget anything heard while we were speaking, so an answer is only what came after the question."""
+        self._discard_input()
+        self.ready.clear()
+        self.seg.reset()
+
+    async def _answer(self, timeout: float) -> bytes | None:
+        self._fresh_input()
+        return await self.listen(timeout)
+
+    async def enrol(self, info: CallInfo) -> None:
+        """Voice ID enrolment: the person repeats ENROL_PHRASES; their voiceprint is saved, never the audio."""
+        from voiceid import ENROL_PHRASES, MIN_GOOD, combine, similarity
+
+        voice, store, person = self.app.voice, self.app.store, info.enrol
+        info.action = "hangup"
+        try:
+            await self._enrol(info, voice, store, person, ENROL_PHRASES, MIN_GOOD, combine, similarity)
+        except Hangup:
+            voice.finish(person, ok=False)
+            raise
+
+    async def _enrol(self, info: CallInfo, voice: Any, store: Any, person: str, phrases: list[str],
+                     min_good: int, combine: Any, similarity: Any) -> None:
+        ENROL_PHRASES, MIN_GOOD = phrases, min_good  # noqa: N806 - same names as voiceid
+        await asyncio.sleep(0.5)
+        await self.say(f"Hi {person}. Let's set up your voice ID. I'll say six short sentences. After each one, "
+                       "say it back to me in your normal voice.", barge=False)
+        samples: list[Any] = []
+        for i, phrase in enumerate(ENROL_PHRASES, 1):
+            for attempt in range(2):
+                await self.say(f"Number {i}. {phrase}" if attempt == 0 else f"Once more, please. {phrase}",
+                               barge=False)
+                utt = await self._answer(8)
+                if utt is None:
+                    continue
+                text, _ = await self._transcribe(utt)
+                match = similarity(phrase, text)
+                seconds = len(utt) / 16000
+                LOG.info("[%s] enrol %s sentence %d: %.2f match, %.1f s", info.uuid[:8], person, i, match, seconds)
+                if match < 0.6 or seconds < 1.0:
+                    continue
+                try:
+                    samples.append(await voice.embed(utt))
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("voice ID model failed: %s", exc)
+                    break
+                voice.progress(person, len(samples), len(ENROL_PHRASES))
+                break
+        if len(samples) < MIN_GOOD:
+            store.log_voice_check(info.call_id, person, "enrol", None, False, f"{len(samples)} clear sentences")
+            voice.finish(person, ok=False)
+            await self.say("Sorry, I couldn't hear enough of those clearly. Please try again from the dashboard "
+                           "somewhere quiet. Bye for now.", barge=False)
+            return
+        voiceprint, consistency = combine(samples)
+        if consistency < 0.45:
+            store.log_voice_check(info.call_id, person, "enrol", consistency, False, "samples too different")
+            voice.finish(person, ok=False)
+            await self.say("Sorry, those sounded too different from each other to make a reliable voice ID. "
+                           "Please try again from the dashboard somewhere quiet. Bye for now.", barge=False)
+            return
+        store.save_voiceprint(person, voiceprint.tolist(), voice.model.name, len(samples), consistency)
+        store.log_voice_check(info.call_id, person, "enrol", consistency, True, f"{len(samples)} sentences")
+        voice.finish(person, ok=True)
+        pin = "" if voice.has_pin(person) else (" To control the house when you call from outside, also set a "
+                                                 "PIN in the dashboard.")
+        await self.say(f"All done, {person}. Your voice ID is set up.{pin} Bye for now.", barge=False)
+
+    async def run_pending(self, info: CallInfo) -> bool:
+        """Runs the scripted step the model asked for, tells the model how it went, and lets it reply.
+        Returns True when the call should end."""
+        kind, args = info.pending, info.pending_args
+        info.pending, info.pending_args = "", {}
+        loop = asyncio.get_running_loop()
+        if kind == "verify":
+            note = await self.voice_check(info, str(args.get("person", "")))
+        elif kind == "pin":
+            note = await self.pin_check(info, str(args.get("request", "")), str(args.get("home", "")))
+        else:
+            return False
+        self.history.append({"role": "system", "content": f"[note from the phone system, not the caller: {note}]"})
+        self.app.log_turn(info, "system", note)
+        return await self._turn(info, loop.time())
+
+    async def voice_check(self, info: CallInfo, person: str) -> str:
+        from voiceid import challenge_ok, challenge_phrase, cosine
+
+        voice, store = self.app.voice, self.app.store
+        voiceprint = store.voiceprint(person)
+        if voiceprint is None:
+            return f"{person} has no voice ID. Offer to take a message or put them through instead."
+        for attempt in range(2):
+            phrase = challenge_phrase()
+            await self.say(("To check it's you, please say these words after me. " if attempt == 0 else
+                            "Let's try different words. ") + f"{phrase}.", barge=False)
+            utt = await self._answer(8)
+            if utt is None:
+                continue
+            text, _ = await self._transcribe(utt)
+            words_ok = challenge_ok(phrase, text)
+            try:
+                score = cosine(await voice.embed(utt), voiceprint)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("voice ID model failed: %s", exc)
+                return "the voice check isn't working right now. Offer to take a message instead."
+            passed = words_ok and score >= float(self.cfg.voice_threshold)
+            LOG.info("[%s] voice check %s: words %s, score %.3f -> %s", info.uuid[:8], person, words_ok, score,
+                     "pass" if passed else "fail")
+            store.log_voice_check(info.call_id, person, "voice", score, passed,
+                                  "ok" if passed else ("wrong words" if not words_ok else "voice didn't match"))
+            if passed:
+                info.voice_person = person
+                info.flags.append("voice_verified")
+                return (f"voice check passed: the caller is {person}. Tell them briefly, then help with what they "
+                        "asked for.")
+            if words_ok:
+                break  # the words were right but the voice wasn't: no second go
+        info.flags.append("voice_failed")
+        return (f"the voice check failed, so you can't confirm the caller is {person}. Don't read messages or "
+                "control anything; offer to take a message or put them through.")
+
+    async def pin_check(self, info: CallInfo, request: str, home: str) -> str:
+        from voiceid import check_pin, spoken_digits
+
+        voice, store, person = self.app.voice, self.app.store, info.voice_person
+        stored = store.pin_hash(person) or ""
+        await self.say("Please type your PIN on the keypad, then the hash key. Or say it one digit at a time.",
+                       barge=False)
+        self._fresh_input()
+        self.digits.clear()
+        pin, loop = "", asyncio.get_running_loop()
+        deadline = loop.time() + 15
+        while loop.time() < deadline:
+            typed = "".join(self.digits)
+            if "#" in typed or (len(re.sub(r"\D", "", typed)) >= 6):
+                pin = re.sub(r"\D", "", typed.split("#")[0])
+                break
+            utt = await self.listen(1.0)
+            if utt is not None:
+                text, _ = await self._transcribe(utt)  # never logged: it holds the PIN
+                pin = spoken_digits(text)
+                break
+        self.digits.clear()
+        passed = bool(pin) and check_pin(pin, stored)
+        store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
+                              ("no PIN given" if not pin else "wrong PIN"))
+        LOG.info("[%s] PIN check %s: %s", info.uuid[:8], person, "pass" if passed else "fail")
+        if not passed:
+            locked = voice.locked(person, "pin")
+            return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
+                    ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
+        info.pin_ok = True
+        result = await self.app.ha_converse(info, request, home=home) if home not in ("", "here") \
+            else await self.app.ha_converse(info, request)
+        return f"PIN correct. house_control result for {request!r}: {json.dumps(result)}. Tell the caller."
 
     async def _last_words(self, info: CallInfo) -> None:
         """The caller hung up: if they were still speaking (often the end of a message), hear it out."""
@@ -2111,6 +2453,135 @@ class CallSession:
             await self.app.call_ended(info, hung_up)
 
 
+class VoiceControl:
+    """Voice ID for the dashboard API and the calls: who can enrol, the armed enrolment, PINs and lockouts."""
+
+    def __init__(self, app: App) -> None:
+        from voiceid import VoiceId
+
+        self.app = app
+        self.cfg = app.cfg
+        self.store = app.store
+        self.model = VoiceId(str(self.cfg.voice_model))
+        self.armed: dict[str, Any] | None = None
+
+    def people(self) -> dict[str, str]:
+        """Name -> extension for the people (not rooms) in the directory."""
+        out: dict[str, str] = {}
+        for ext, name in self.cfg.directory.items():
+            if name and not name.lower().startswith("the ") and name not in out:
+                out[name] = ext
+        return out
+
+    def _person(self, name: str) -> str:
+        match = next((p for p in self.people() if p.lower() == str(name).strip().lower()), "")
+        if not match:
+            raise ValueError(f"{name!r} isn't a person in the directory")
+        return match
+
+    def enrolled_people(self) -> list[str]:
+        known = self.people()
+        return sorted(p for p in self.store.voiceprints() if p in known)
+
+    def has_pin(self, person: str) -> bool:
+        return bool(self.store.pin_hash(person))
+
+    def locked(self, person: str, kind: str) -> bool:
+        return self.store.failed_checks_since(person, kind, time.time() - 3600) >= int(self.cfg.voice_max_fails)
+
+    async def embed(self, pcm: bytes) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(None, self.model.embed, pcm)
+
+    # ---- enrolment: armed from the dashboard, then the person dials in from their own house phone ----
+    def _armed(self) -> dict[str, Any] | None:
+        if self.armed and self.armed["state"] == "waiting" and time.time() > self.armed["expires"]:
+            self.armed = {**self.armed, "state": "expired"}
+        return self.armed
+
+    def arm(self, name: str) -> dict[str, Any]:
+        if not self.model.load():
+            raise ValueError(f"the voice ID model isn't installed ({self.model.error})")
+        person = self._person(name)
+        minutes = float(self.cfg.voice_enrol_minutes)
+        self.armed = {"person": person, "extension": self.people()[person], "dial": str(self.cfg.voice_enrol_dial),
+                      "code": f"{secrets.randbelow(10000):04d}", "state": "waiting", "done": 0, "total": 6, "expires": time.time() + minutes * 60,
+                      "expires_at": self.store.now(time.time() + minutes * 60)}
+        self.store.publish("enrolment", self.public())
+        LOG.info("voice ID: enrolment armed for %s on extension %s", person, self.armed["extension"])
+        return self.public() or {}
+
+    def cancel(self) -> None:
+        self.armed = None
+        self.store.publish("enrolment", {})
+
+    def waiting(self) -> bool:
+        armed = self._armed()
+        return bool(armed and armed["state"] == "waiting")
+
+    def take_enrolment_code(self, code: str) -> str:
+        """The person being enrolled, when the code typed on the call is the one the dashboard shows."""
+        armed = self._armed()
+        if not armed or armed["state"] != "waiting":
+            return ""
+        if not hmac.compare_digest(str(code), str(armed["code"])):
+            armed["tries"] = armed.get("tries", 0) + 1
+            if armed["tries"] >= 3:
+                armed["state"] = "failed"  # three wrong codes: press Set up again for a new one
+                self.store.publish("enrolment", self.public())
+            return ""
+        armed["state"] = "in_call"
+        self.store.publish("enrolment", self.public())
+        return str(armed["person"])
+
+    def take_enrolment(self, caller: str) -> str:
+        """The person being enrolled, when this house-phone call is the one the dashboard is waiting for."""
+        armed = self._armed()
+        if not armed or armed["state"] != "waiting" or caller != armed["extension"]:
+            return ""
+        armed["state"] = "in_call"
+        self.store.publish("enrolment", self.public())
+        return str(armed["person"])
+
+    def progress(self, person: str, done: int, total: int) -> None:
+        if self.armed and self.armed["person"] == person:
+            self.armed.update(done=done, total=total)
+            self.store.publish("enrolment", self.public())
+
+    def finish(self, person: str, ok: bool) -> None:
+        if self.armed and self.armed["person"] == person:
+            self.armed["state"] = "done" if ok else "failed"
+            self.store.publish("enrolment", self.public())
+
+    def public(self) -> dict[str, Any] | None:
+        armed = self._armed()
+        return None if armed is None else {k: v for k, v in armed.items() if k not in ("expires", "tries")}
+
+    # ---- dashboard ----
+    def forget(self, name: str) -> bool:
+        return self.store.forget_voice(self._person(name))
+
+    def set_pin(self, name: str, pin: str | None) -> None:
+        from voiceid import hash_pin
+
+        person = self._person(name)
+        self.store.set_pin(person, hash_pin(pin) if pin else None)
+        LOG.info("voice ID: PIN %s for %s", "set" if pin else "removed", person)
+
+    def summary(self) -> dict[str, Any]:
+        stored = self.store.voice_people()
+        people = []
+        for person, ext in self.people().items():
+            row = stored.get(person, {})
+            people.append({"person": person, "extension": ext, "enrolled": bool(row.get("enrolled")),
+                           "enrolled_at": row.get("enrolled_at"), "samples": row.get("samples", 0),
+                           "consistency": row.get("consistency"), "pin_set": bool(row.get("pin_set")),
+                           "locked": self.locked(person, "voice") or self.locked(person, "pin")})
+        return {"enabled": True, "model": self.model.name, "model_ok": self.model.load(),
+                "model_error": self.model.error, "threshold": float(self.cfg.voice_threshold),
+                "dial": str(self.cfg.voice_enrol_dial), "people": people, "enrolment": self.public(),
+                "checks": self.store.voice_checks(20)}
+
+
 class App:
     def __init__(self, cfg: Config, load_models: bool = True) -> None:
         self.cfg = cfg
@@ -2131,6 +2602,23 @@ class App:
         self.ha_token = token_path.read_text().strip() if token_path.exists() else ""
         if not self.ha_token:
             LOG.warning("no Home Assistant token at %s: house control and announcements are off", token_path)
+        self.homes: dict[str, dict[str, Any]] = {}
+        for home in cfg.get("other_homes") or []:
+            path = Path(str(home.get("ha_token_file", "")))
+            token = path.read_text().strip() if path.is_file() else ""
+            if not token:
+                LOG.warning("no Home Assistant token for %s at %s: that home is off", home.get("name"), path)
+                continue
+            self.homes[str(home["key"])] = {**home, "token": token}
+        if self.homes:
+            LOG.info("other homes: %s", ", ".join(f"{k} ({h['name']})" for k, h in self.homes.items()))
+        self.house_tool = house_tool_for(self.homes)
+        self.voice: VoiceControl | None = None
+        if cfg.get("voice_id") and self.store is not None:
+            self.voice = VoiceControl(self)
+            if load_models and not self.voice.model.load():
+                LOG.warning("voice ID model not loaded (%s): enrolment and voice checks are off",
+                            self.voice.model.error)
         self.stt: Stt | None = Stt(cfg) if load_models else None
         self.tts: Tts | None = Tts(cfg) if load_models else None
         if load_models:
@@ -2296,16 +2784,49 @@ class App:
             "action": info.action, "target": info.target, "flags": info.flags, "transcript": history,
         })
 
-    async def _ha_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-        if not self.ha_token:
+    def messages_for(self, person: str) -> list[dict[str, str]]:
+        """New messages for a person (or for anyone), newest first, as the model reads them out."""
+        out = []
+        for m in self._store("messages", "list_messages", "new") or []:
+            target = (m.get("for_person") or "").lower().strip()
+            if target and target not in ANYONE and person.lower() not in target:
+                continue
+            out.append({"time": m.get("created_at", ""), "from": m.get("caller_name") or "someone",
+                        "callback": m.get("callback_number") or m.get("caller_number") or "",
+                        "message": m.get("message", "")})
+            if len(out) == 5:
+                break
+        return out
+
+    async def _ha_post(self, path: str, payload: dict[str, Any], home: str = "") -> Any:
+        """POST to this home's Home Assistant, or to another home's when home names one."""
+        if home:
+            url, token = self.homes[home]["ha_url"], self.homes[home]["token"]
+        else:
+            url, token = self.cfg.ha_url, self.ha_token
+        if not token:
             return None
         import httpx
 
         async with httpx.AsyncClient(timeout=float(self.cfg.get("ha_timeout", 8))) as client:
-            resp = await client.post(f"{self.cfg.ha_url.rstrip('/')}{path}", json=payload,
-                                     headers={"Authorization": f"Bearer {self.ha_token}"})
+            resp = await client.post(f"{url.rstrip('/')}{path}", json=payload,
+                                     headers={"Authorization": f"Bearer {token}"})
             resp.raise_for_status()
             return resp.json()
+
+    async def home_announce(self, home: str, data: dict[str, Any]) -> None:
+        """Run another home's announce script with the call details (a non-admin token can run scripts)."""
+        script = self.homes[home].get("announce_script")
+        if not script:
+            return
+        variables = {k: data.get(k, "") for k in ("stage", "caller", "caller_name", "target_name", "for_person",
+                                                  "callback_number", "message", "mode")}
+        variables["home"] = self.cfg.get("home_name") or str(self.cfg.household)
+        try:
+            await self._ha_post("/api/services/script/turn_on",
+                                {"entity_id": script, "variables": variables}, home=home)
+        except Exception as exc:  # noqa: BLE001 - never break a call over an announcement
+            LOG.warning("announce at %s failed: %s", self.homes[home]["name"], exc)
 
     async def ha_event(self, info: CallInfo, stage: str, **extra: Any) -> None:
         """Fire ha_event_type (nec_ai_attendant_call) on the HA bus (announcements and notifications are HA automations)."""
@@ -2313,28 +2834,41 @@ class App:
         data = {"stage": stage, "call_id": info.call_id, "mode": info.mode, "caller": info.caller,
                 "caller_name": info.caller_name, "target": info.target, "extension": info.target,
                 "target_name": info.name, **extra}
+        for key, home in self.homes.items():
+            if stage in home.get("announce_stages", ["transfer", "message"]):
+                self.spawn(self.home_announce(key, data))
         try:
             await self._ha_post(f"/api/events/{self.cfg.ha_event_type}", data)
         except Exception as exc:  # noqa: BLE001 - never break a call over an announcement
             LOG.warning("HA event failed: %s", exc)
 
-    async def ha_converse(self, info: CallInfo, request: str) -> dict[str, Any]:
-        """Send an internal caller's request to HA Assist and return its spoken answer."""
-        if not self.ha_token:
-            return {"ok": False, "error": "house control is not set up"}
-        payload: dict[str, Any] = {"text": request, "language": "en", "agent_id": self.cfg.ha_agent_id}
-        if info.ha_conversation_id:
-            payload["conversation_id"] = info.ha_conversation_id
+    async def ha_converse(self, info: CallInfo, request: str, home: str = "") -> dict[str, Any]:
+        """Send an internal caller's request to HA Assist (this home's, or another home's) and return its answer."""
+        if home:
+            agent = self.homes[home].get("agent_id") or "conversation.home_assistant"
+            conversation = info.home_conversations.get(home)
+            where = self.homes[home]["name"]
+        else:
+            if not self.ha_token:
+                return {"ok": False, "error": "house control is not set up"}
+            agent, conversation, where = self.cfg.ha_agent_id, info.ha_conversation_id, "here"
+        payload: dict[str, Any] = {"text": request, "language": "en", "agent_id": agent}
+        if conversation:
+            payload["conversation_id"] = conversation
         try:
-            result = await self._ha_post("/api/conversation/process", payload) or {}
+            result = await self._ha_post("/api/conversation/process", payload, home=home) or {}
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("HA conversation failed: %s", exc)
-            return {"ok": False, "error": "the house system did not answer"}
-        info.ha_conversation_id = result.get("conversation_id") or info.ha_conversation_id
+            LOG.warning("HA conversation (%s) failed: %s", where, exc)
+            return {"ok": False, "error": f"the house system at {where} did not answer"}
+        if home:
+            if result.get("conversation_id"):
+                info.home_conversations[home] = result["conversation_id"]
+        else:
+            info.ha_conversation_id = result.get("conversation_id") or info.ha_conversation_id
         response = result.get("response", {})
         speech = response.get("speech", {}).get("plain", {}).get("speech", "")
-        LOG.info("[%s] house_control %r -> %r", info.uuid[:8], request, speech)
-        return {"ok": response.get("response_type") != "error", "result": speech}
+        LOG.info("[%s] house_control (%s) %r -> %r", info.uuid[:8], where, request, speech)
+        return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
     async def save_message(self, info: CallInfo, args: dict[str, Any]) -> None:
         # Only known fields from the model, and the real caller ID last so the model can't overwrite it.
@@ -2410,6 +2944,9 @@ class App:
                     call_id = uid  # older dialplans don't pass ${UNIQUEID}
                 allowlisted = args[2] == "1" or (bool(caller) and caller in self.numbers("allow"))
                 info = CallInfo(uid, caller=caller, allowlisted=allowlisted, note=note, mode=mode, call_id=call_id)
+                if mode == "internal" and not note and self.voice is not None:
+                    info.enrol = self.voice.take_enrolment(caller)
+                    info.enrol_code = not info.enrol and self.voice.waiting()
                 if mode == "outside" and not self.cfg.answering_outside and not note:
                     # Answering is switched off: the dialplan rings the house phones as if the attendant were down.
                     LOG.info("[%s] outside call while answering is off: falling back", uid[:8])
@@ -2472,8 +3009,8 @@ async def serve(cfg: Config) -> None:
             from attendant_store import VERSION, Updates, make_api, start_api
 
             updates = Updates(app.store, lambda: {"engine": VERSION}, app.model_versions)
-            await start_api(make_api(app.store, token, app.status, app.settings, app.apply_settings, updates),
-                            cfg.api_listen, int(cfg.api_port))
+            await start_api(make_api(app.store, token, app.status, app.settings, app.apply_settings, updates,
+                                     voice=app.voice), cfg.api_listen, int(cfg.api_port))
         else:
             LOG.warning("no api_token or %s: the HTTP API is off", cfg.api_token_file)
 
