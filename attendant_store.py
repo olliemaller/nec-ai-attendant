@@ -31,7 +31,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -132,9 +132,134 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "after_hours_enabled": ("after_hours.enabled", bool),
     "after_hours_start": ("after_hours.start", "time"),
     "after_hours_end": ("after_hours.end", "time"),
+    # ---- phones and people ----
+    "household": ("household", "text:80"),
+    "home_name": ("home_name", "text0:40"),
+    "directory": ("directory", "directory"),
+    "operator_ext": ("operator_ext", "ext0"),
+    "internal_requires_directory": ("internal_requires_directory", bool),
+    "greeting": ("greeting", "text:300"),
+    "after_hours_greeting": ("after_hours_greeting", "text:300"),
+    "recording_notice": ("recording_notice", "text:120"),
+    "pronunciations": ("pronunciations", "pronunciations"),
+    # ---- other homes (tokens go through PUT /api/v1/homes/{key}/token, never here) ----
+    "other_homes": ("other_homes", "homes"),
+    # ---- voice ID and security ----
+    "voice_threshold": ("voice_threshold", float),
+    "voice_max_fails": ("voice_max_fails", int),
+    "voice_enrol_minutes": ("voice_enrol_minutes", int),
+    "voice_enrol_dial": ("voice_enrol_dial", "dial"),
+    # ---- AI and speech ----
+    "llm_url": ("llm_url", "url"),
+    "llm_model": ("llm_model", "text:80"),
+    "llm_slot": ("llm_slot", int),
+    "whisper_model": ("whisper_model", "whisper"),
+    "tts_speed": ("tts_speed", float),
+    "retention_days": ("retention_days", int),
 }
+# Settings that only take effect after the engine restarts (the dashboard offers a restart).
+RESTART_SETTINGS = {"whisper_model"}
+WHISPER_MODELS = ("large-v3-turbo", "large-v3", "distil-large-v3", "medium.en", "small.en")
 # The same ranges the dashboard's settings form allows.
-LIMITS = {"barge_rms": (0, 32767), "barge_echo_factor": (0.0, 10.0), "max_call_seconds": (30, 3600)}
+LIMITS = {"barge_rms": (0, 32767), "barge_echo_factor": (0.0, 10.0), "max_call_seconds": (30, 3600),
+          "voice_threshold": (0.2, 0.95), "voice_max_fails": (1, 10), "voice_enrol_minutes": (1, 15),
+          "llm_slot": (-1, 15), "tts_speed": (0.7, 1.3), "retention_days": (7, 3650)}
+EXT_RE = re.compile(r"\d{2,6}")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+HOME_STAGES = {"answered", "transfer", "message", "emergency", "ended"}
+
+
+def other_home_problems(homes: Any) -> list[str]:
+    if not isinstance(homes, list):
+        return ["other_homes must be a list"]
+    problems, keys = [], set()
+    for i, home in enumerate(homes):
+        where = f"other_homes[{i}]"
+        if not isinstance(home, dict):
+            problems.append(f"{where} must be an object")
+            continue
+        key = str(home.get("key", ""))
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) or key == "here":
+            problems.append(f"{where}.key must be a short lower-case name such as beach_house (not here)")
+        elif key in keys:
+            problems.append(f"{where}.key {key!r} is used twice")
+        keys.add(key)
+        if not str(home.get("name", "")).strip():
+            problems.append(f"{where}.name is missing")
+        if not re.fullmatch(r"https?://[^\s/]+(/\S*)?", str(home.get("ha_url", ""))):
+            problems.append(f"{where}.ha_url must be an http(s) address")
+        if not str(home.get("ha_token_file", "")).startswith("/"):
+            problems.append(f"{where}.ha_token_file must be a full path")
+        script = home.get("announce_script", "")
+        if script and not re.fullmatch(r"script\.[a-z0-9_]+", str(script)):
+            problems.append(f"{where}.announce_script must be a script entity such as script.phone_attendant_announce")
+        stages = home.get("announce_stages", ["transfer", "message"])
+        if not isinstance(stages, list) or not set(map(str, stages)) <= HOME_STAGES:
+            problems.append(f"{where}.announce_stages must list stages from {', '.join(sorted(HOME_STAGES))}")
+    return problems
+
+
+def _text(key: str, value: Any, most: int, empty_ok: bool) -> str:
+    if not isinstance(value, str) or CONTROL.search(value) or len(value.strip()) > most \
+            or (not empty_ok and not value.strip()):
+        raise ValueError(f"{key} must be text of {'up to' if empty_ok else '1 to'} {most} characters")
+    return value.strip()
+
+
+def _check_kind(key: str, kind: Any, value: Any) -> Any:
+    """One setting's value, checked and cleaned; raises ValueError with a sentence a person can act on."""
+    if isinstance(kind, str) and kind.startswith(("text:", "text0:")):
+        return _text(key, value, int(kind.split(":")[1]), kind.startswith("text0"))
+    if kind == "directory":
+        if not isinstance(value, dict) or len(value) > 100:
+            raise ValueError("directory must be up to 100 extensions, each with a name")
+        out = {}
+        for ext, name in value.items():
+            if not EXT_RE.fullmatch(str(ext)):
+                raise ValueError(f"extension {ext!r} must be 2 to 6 digits")
+            out[str(ext)] = _text(f"the name for {ext}", name, 40, False)
+        return dict(sorted(out.items()))
+    if kind == "ext0":
+        if not isinstance(value, str) or not (value == "" or EXT_RE.fullmatch(value)):
+            raise ValueError(f"{key} must be an extension (2 to 6 digits) or empty")
+        return value
+    if kind == "pronunciations":
+        if not isinstance(value, dict) or len(value) > 50:
+            raise ValueError("pronunciations must be up to 50 words, each with its sounds")
+        out = {}
+        for word, sounds in value.items():
+            if not re.fullmatch(r"[A-Za-z][A-Za-z'-]{0,39}", str(word)):
+                raise ValueError(f"{word!r} must be a single word")
+            out[str(word)] = _text(f"the sounds for {word}", sounds, 60, False)
+        return out
+    if kind == "homes":
+        if isinstance(value, list):
+            value = [{k: v for k, v in h.items() if k != "token"} if isinstance(h, dict) else h for h in value]
+            for h in value:
+                if isinstance(h, dict) and h.get("key") and not h.get("ha_token_file"):
+                    h["ha_token_file"] = f"{HOME_TOKENS}/{h['key']}.token"
+        problems = other_home_problems(value)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return value
+    if kind == "dial":
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9#* ]{1,20}", value.strip()):
+            raise ValueError(f"{key} must be what a house phone dials: digits, * and # (up to 20)")
+        return value.strip()
+    if kind == "url":
+        if not isinstance(value, str) or not re.fullmatch(r"https?://[^\s/]+(/\S*)?", value.strip()):
+            raise ValueError(f"{key} must be an http(s) address")
+        return value.strip()
+    if kind == "whisper":
+        if value not in WHISPER_MODELS:
+            raise ValueError(f"{key} must be one of: {', '.join(WHISPER_MODELS)}")
+        return value
+    raise ValueError(f"{key}: unknown kind")
+
+
+HOME_TOKENS = "/var/lib/nec-ai-attendant/homes"  # tokens set from the dashboard (mode 600, engine user only)
 CALL_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,63}")
 
 
@@ -151,6 +276,9 @@ def check_settings(changes: dict[str, Any]) -> dict[str, Any]:
         if key not in SETTINGS:
             raise ValueError(f"unknown setting {key!r}")
         kind = SETTINGS[key][1]
+        if isinstance(kind, str) and kind not in ("time",):
+            out[key] = _check_kind(key, kind, value)
+            continue
         if kind is bool:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
@@ -550,7 +678,7 @@ class Updates:
 
 def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
              settings: Callable[[], dict[str, Any]], apply_settings: Callable[[dict[str, Any]], None],
-             updates: Updates | None = None, voice: Any = None) -> Any:
+             updates: Updates | None = None, voice: Any = None, engine: Any = None) -> Any:
     """The aiohttp application for the engine API. `token` must be non-empty."""
     from aiohttp import WSMsgType, web
 
@@ -728,7 +856,65 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
             return bad(str(exc))
         return web.json_response({"ok": True})
 
+    # ---- other homes' tokens, restart and installing updates (engine is the App) ----
+    async def get_homes(_: web.Request) -> web.Response:
+        if engine is None:
+            return bad("not available", 404)
+        return web.json_response(engine.homes_status())
+
+    async def put_home_token(request: web.Request) -> web.Response:
+        if engine is None:
+            return bad("not available", 404)
+        data = await body(request)
+        token = data.get("token") if isinstance(data, dict) else None
+        if token is not None and not isinstance(token, str):
+            return bad('body must be {"token": "..."} or {"token": null} to remove it')
+        try:
+            engine.set_home_token(request.match_info["key"], token)
+        except KeyError:
+            return bad("no home with that key", 404)
+        except ValueError as exc:
+            return bad(str(exc))
+        return web.json_response(engine.homes_status())
+
+    async def post_restart(_: web.Request) -> web.Response:
+        if engine is None:
+            return bad("not available", 404)
+        try:
+            engine.restart()
+        except RuntimeError as exc:
+            return bad(str(exc), 409)
+        return web.json_response({"ok": True, "restarting": True})
+
+    async def get_install(_: web.Request) -> web.Response:
+        if engine is None:
+            return bad("not available", 404)
+        try:
+            return web.json_response(engine.install_status())
+        except FileNotFoundError as exc:
+            return bad(str(exc), 404)
+
+    async def post_install(request: web.Request) -> web.Response:
+        if engine is None:
+            return bad("not available", 404)
+        data = await body(request)
+        if not isinstance(data, dict):
+            return bad('body must be {"component": "engine"|"dashboard", "version": "1.2.3"}')
+        try:
+            return web.json_response(engine.install(str(data.get("component", "")), str(data.get("version", ""))))
+        except FileNotFoundError as exc:
+            return bad(str(exc), 404)
+        except ValueError as exc:
+            return bad(str(exc))
+        except RuntimeError as exc:
+            return bad(str(exc), 409)
+
     app = web.Application(middlewares=[auth], client_max_size=256 * 1024)
+    app.router.add_get("/api/v1/homes", get_homes)
+    app.router.add_put("/api/v1/homes/{key}/token", put_home_token)
+    app.router.add_post("/api/v1/restart", post_restart)
+    app.router.add_get("/api/v1/updates/install", get_install)
+    app.router.add_post("/api/v1/updates/install", post_install)
     app.router.add_get("/api/v1/voice", get_voice)
     app.router.add_post("/api/v1/voice/enrol", post_enrol)
     app.router.add_delete("/api/v1/voice/enrol", delete_enrol)

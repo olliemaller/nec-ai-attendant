@@ -99,7 +99,7 @@ SOMEONE_ELSE = np.zeros(512, dtype=np.float32)
 SOMEONE_ELSE[1] = 1.0
 
 
-def enrol_oliver(app, pin=None):
+def enrol_alex(app, pin=None):
     app.store.save_voiceprint("Alex", ME.tolist(), "test.onnx", 6, 0.9)
     if pin:
         app.voice.set_pin("Alex", pin)
@@ -137,7 +137,7 @@ def test_enrolment_is_armed_for_one_extension_and_expires(tmp_path):
 
 def test_pin_and_forget(tmp_path):
     app = make_voice_app(tmp_path)
-    enrol_oliver(app, pin="4729")
+    enrol_alex(app, pin="4729")
     assert app.voice.has_pin("Alex") and app.voice.enrolled_people() == ["Alex"]
     assert "4729" not in (app.store.pin_hash("Alex") or "")
     with pytest.raises(ValueError):
@@ -165,7 +165,7 @@ def test_outside_tools_follow_verification(tmp_path):
     info = at.CallInfo("u1", caller="0491570157", mode="outside")
     names = lambda: [t["function"]["name"] for t in app.brain.tools_for(info)]  # noqa: E731
     assert names() == ["transfer_call", "take_message", "end_call"]  # nobody enrolled yet
-    enrol_oliver(app)
+    enrol_alex(app)
     assert "verify_caller" in names() and "house_control" not in names()
     policy, _ = app.brain._call_details(info)
     assert "call verify_caller first" in policy
@@ -178,7 +178,7 @@ def test_outside_tools_follow_verification(tmp_path):
 
 def test_verify_caller_sets_a_scripted_step(tmp_path):
     app = make_voice_app(tmp_path)
-    enrol_oliver(app)
+    enrol_alex(app)
     info = at.CallInfo("u1", caller="0491570157", mode="outside")
     res, say = tool(app, info, "verify_caller", {"person": "Alex".lower()})
     assert res["ok"] and say is None and info.pending == "verify" and info.pending_args == {"person": "Alex"}
@@ -191,7 +191,7 @@ def test_verify_caller_sets_a_scripted_step(tmp_path):
 
 def test_unverified_outside_caller_gets_nothing_private(tmp_path):
     app = make_voice_app(tmp_path)
-    enrol_oliver(app, pin="4729")
+    enrol_alex(app, pin="4729")
     info = at.CallInfo("u1", caller="0491570157", mode="outside")
     assert tool(app, info, "read_messages", {})[0]["ok"] is False
     assert tool(app, info, "house_control", {"request": "turn on the lights"})[0]["ok"] is False
@@ -200,7 +200,7 @@ def test_unverified_outside_caller_gets_nothing_private(tmp_path):
 
 def test_verified_caller_needs_a_pin_for_the_house(tmp_path):
     app = make_voice_app(tmp_path)
-    enrol_oliver(app)
+    enrol_alex(app)
     info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex")
     res, _ = tool(app, info, "house_control", {"request": "turn on the lights"})
     assert res["ok"] is False and "no PIN" in res["error"]
@@ -214,7 +214,7 @@ def test_verified_caller_needs_a_pin_for_the_house(tmp_path):
 
 def test_read_messages_only_theirs(tmp_path):
     app = make_voice_app(tmp_path)
-    enrol_oliver(app)
+    enrol_alex(app)
     for for_person, msg in (("Alex", "Call the plumber back"), ("Sam", "Sam's dentist"), ("", "For anyone")):
         app.store.message(None, {"for_person": for_person, "caller_name": "Alex", "message": msg})
     info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex")
@@ -255,7 +255,7 @@ def session_for(app, info):
 
 def test_voice_check_passes_and_fails(tmp_path, monkeypatch):
     app = make_voice_app(tmp_path)
-    enrol_oliver(app)
+    enrol_alex(app)
     monkeypatch.setattr(vid, "challenge_phrase", lambda rng=None: "purple wombat seven four")
 
     async def embed_me(pcm):
@@ -291,7 +291,7 @@ def test_voice_check_passes_and_fails(tmp_path, monkeypatch):
 
 def test_pin_check_by_keypad_and_voice(tmp_path):
     app = make_voice_app(tmp_path)
-    enrol_oliver(app, pin="4729")
+    enrol_alex(app, pin="4729")
     calls = []
 
     async def converse(info, request, home=""):

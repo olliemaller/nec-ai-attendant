@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Installs or updates the NEC AI attendant on this machine (Debian/Ubuntu), then runs a self-test.
 # Run as root from a clone of this repository. Re-runnable: keeps /etc/nec-ai-attendant.json.
+# INSTALL_NO_START=1 installs everything but skips the self-test and doesn't start the attendant
+# (for moving from another install while it keeps answering).
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run as root (sudo ./install.sh)"; exit 1; }
 SRC=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +16,8 @@ apt-get update -qq
 apt-get install -y -qq python3-venv curl espeak-ng >/dev/null
 
 mkdir -p "$APP/voices" "$DATA"
-install -m 644 "$SRC/attendant.py" "$SRC/attendant_store.py" "$SRC/voiceid.py" "$SRC/requirements.txt" "$APP/"
+install -m 644 "$SRC/attendant.py" "$SRC/attendant_store.py" "$SRC/voiceid.py" "$SRC/updater.py" \
+  "$SRC/requirements.txt" "$APP/"
 [ -f "$CONF" ] || install -m 640 "$SRC/config.example.json" "$CONF"
 
 cd "$APP"
@@ -53,7 +56,18 @@ runuser -u nec-ai-attendant -- env HF_HOME="$DATA/hf" HF_HUB_OFFLINE=0 HF_HUB_DI
   venv/bin/python -c 'import sys; from faster_whisper.utils import download_model; print(download_model(sys.argv[1]))' "$W"
 
 install -m 644 "$SRC/nec-ai-attendant.service" /etc/systemd/system/
+
+echo "== Updater (installs releases when the dashboard asks; runs as root, checks checksums, rolls back) =="
+install -d -m 2770 -o root -g nec-ai-attendant /var/lib/nec-ai-attendant-updater
+install -d -m 700 /var/backups/nec-ai-attendant
+install -m 644 "$SRC/systemd/nec-ai-attendant-updater.service" "$SRC/systemd/nec-ai-attendant-updater.path" \
+  /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable --now nec-ai-attendant-updater.path
+if [ "${INSTALL_NO_START:-0}" = 1 ]; then
+  echo "Installed. Not started (INSTALL_NO_START=1): start it with systemctl enable --now nec-ai-attendant"
+  exit 0
+fi
 systemctl stop nec-ai-attendant 2>/dev/null || true
 
 echo "== Self-test (a simulated call on localhost) =="

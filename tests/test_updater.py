@@ -1,0 +1,149 @@
+"""The root updater: request checks, checksum, safe unpack, install and roll-back (systemctl and pip faked)."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import tarfile
+
+import pytest
+
+import updater as up
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    state, backups, app, units = tmp_path / "state", tmp_path / "backups", tmp_path / "opt", tmp_path / "units"
+    for d in (state, backups, app, units):
+        d.mkdir()
+    conf = tmp_path / "engine.json"
+    db = tmp_path / "attendant.db"
+    import sqlite3
+
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE t (x)")
+    conf.write_text(json.dumps({"db_file": str(db), "api_token": "t"}))
+    monkeypatch.setattr(up, "STATE", state)
+    monkeypatch.setattr(up, "BACKUPS", backups)
+    monkeypatch.setattr(up, "ENGINE_CONF", conf)
+    monkeypatch.setattr(up, "UNITS", units)
+    comp = dict(up.COMPONENTS["engine"], dir=app)
+    monkeypatch.setitem(up.COMPONENTS, "engine", comp)
+    for f in comp["files"]:
+        (app / f).write_text(f"old {f}\n")
+    calls = []
+    monkeypatch.setattr(up, "sh", lambda run, *cmd, **kw: calls.append(cmd) or "")
+    monkeypatch.setattr(up.subprocess, "run", lambda cmd, **kw: calls.append(tuple(cmd)))
+    monkeypatch.setattr(up, "wait_for_quiet", lambda run: None)
+    return {"state": state, "app": app, "backups": backups, "units": units, "calls": calls}
+
+
+def release(version: str, files: dict[str, str], bad_sum: bool = False, extra: tuple = ()) -> dict[str, bytes]:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(f"nec-ai-attendant/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        for info in extra:
+            tar.addfile(info, io.BytesIO(b"x"))
+    blob = buf.getvalue()
+    digest = "0" * 64 if bad_sum else hashlib.sha256(blob).hexdigest()
+    rel = {"assets": [{"name": "nec-ai-attendant.tar.gz", "browser_download_url": "https://dl/tar"},
+                      {"name": "SHA256SUMS", "browser_download_url": "https://dl/sums"}]}
+    return {f"https://api.github.com/repos/olliemaller/nec-ai-attendant/releases/tags/v{version}":
+            json.dumps(rel).encode(), "https://dl/tar": blob,
+            "https://dl/sums": f"{digest}  nec-ai-attendant.tar.gz\n".encode()}
+
+
+def new_files(version: str) -> dict[str, str]:
+    return {"attendant.py": f"new {version}\n", "attendant_store.py": "new store\n", "voiceid.py": "new voice\n",
+            "updater.py": "new updater\n", "requirements.txt": "old requirements.txt\n",
+            "nec-ai-attendant.service": "[Service]\n"}
+
+
+def test_request_is_checked(env):
+    (env["state"] / "request.json").write_text(json.dumps({"component": "kernel", "version": "1.0.0"}))
+    with pytest.raises(up.Failed):
+        up.take_request()
+    assert not (env["state"] / "request.json").exists()
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "1.0.0; rm -rf /"}))
+    with pytest.raises(up.Failed):
+        up.take_request()
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+    assert up.take_request() == ("engine", "0.3.0")
+    assert up.take_request() is None
+
+
+def test_install_and_health(env, monkeypatch):
+    urls = release("0.3.0", new_files("0.3.0"))
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: urls[url])
+    monkeypatch.setattr(up, "healthy", lambda name, version, wait_s=0: True)
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+    assert up.main() == 0
+    status = json.loads((env["state"] / "status.json").read_text())
+    assert status["state"] == "done" and status["version"] == "0.3.0"
+    assert (env["app"] / "attendant.py").read_text() == "new 0.3.0\n"
+    assert (env["units"] / "nec-ai-attendant.service").is_file()
+    backup = next(env["backups"].glob("engine-*"))
+    assert (backup / "attendant.py").read_text() == "old attendant.py\n" and (backup / "attendant.db").is_file()
+    assert ("systemctl", "restart", "nec-ai-attendant") in env["calls"]
+    assert not any(c[0].endswith("pip") for c in env["calls"])  # requirements unchanged: no pip
+
+
+def test_bad_checksum_installs_nothing(env, monkeypatch):
+    urls = release("0.3.0", new_files("0.3.0"), bad_sum=True)
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: urls[url])
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+    assert up.main() == 1
+    status = json.loads((env["state"] / "status.json").read_text())
+    assert status["state"] == "failed" and "checksum" in status["message"]
+    assert (env["app"] / "attendant.py").read_text() == "old attendant.py\n"
+
+
+def test_release_without_checksums_is_refused(env, monkeypatch):
+    urls = release("0.2.0", new_files("0.2.0"))
+    rel = json.loads(urls["https://api.github.com/repos/olliemaller/nec-ai-attendant/releases/tags/v0.2.0"])
+    rel["assets"] = rel["assets"][:1]
+    urls["https://api.github.com/repos/olliemaller/nec-ai-attendant/releases/tags/v0.2.0"] = json.dumps(rel).encode()
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: urls[url])
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.2.0"}))
+    assert up.main() == 1
+    assert "SHA256SUMS" in json.loads((env["state"] / "status.json").read_text())["message"]
+
+
+def test_unhealthy_update_is_rolled_back(env, monkeypatch):
+    (env["app"] / "venv" / "bin").mkdir(parents=True)
+    (env["app"] / "venv" / "bin" / "pip").write_text("")
+    files = new_files("0.3.0")
+    files["requirements.txt"] = "something-new\n"
+    urls = release("0.3.0", files)
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: urls[url])
+    monkeypatch.setattr(up, "healthy", lambda name, version, wait_s=0: False)
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+    assert up.main() == 1
+    status = json.loads((env["state"] / "status.json").read_text())
+    assert status["state"] == "failed" and status["rolled_back"] and "put back" in status["message"]
+    assert (env["app"] / "attendant.py").read_text() == "old attendant.py\n"
+    pips = [c for c in env["calls"] if str(c[0]).endswith("pip")]
+    assert len(pips) == 2  # new requirements, then the old ones again
+
+
+def test_unpack_refuses_odd_files(tmp_path):
+    link = tarfile.TarInfo("nec-ai-attendant/evil")
+    link.type = tarfile.SYMTYPE
+    link.linkname = "/etc/shadow"
+    trav = tarfile.TarInfo("../../etc/cron.d/x")
+    trav.size = 1
+    for extra in ((link,), (trav,)):
+        urls = release("0.3.0", {"a": "b"}, extra=extra)
+        path = tmp_path / "t.tar.gz"
+        path.write_bytes(urls["https://dl/tar"])
+        with pytest.raises(up.Failed):
+            up.unpack(path, tmp_path / "out")
+
+
+def test_only_https(monkeypatch):
+    with pytest.raises(up.Failed):
+        up.fetch("http://example.com/x")

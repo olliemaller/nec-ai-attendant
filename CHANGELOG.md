@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-11-30
+
+### Added
+
+- **Install updates from the dashboard.** `updater.py` (standard library only) runs as root from
+  `nec-ai-attendant-updater.path` when the engine drops a request in
+  `/var/lib/nec-ai-attendant-updater`. It downloads the GitHub release, checks it against
+  `SHA256SUMS`, backs up the files, database and config to `/var/backups/nec-ai-attendant` (keeps
+  five), installs, checks the config, restarts and waits for the new version to answer. If any step
+  fails it puts the backup back and restarts the old version. Works for the engine and the
+  dashboard. The engine refuses to start an install during a call.
+- API: `GET`/`POST /api/v1/updates/install`, `POST /api/v1/restart` (refused during a call),
+  `GET /api/v1/homes` and `PUT /api/v1/homes/{key}/token` (see docs/API.md).
+- **Most of the config can now be set from the dashboard** and is stored in the engine's database,
+  overriding the config file: household and home names, the directory, the operator extension,
+  greetings, recording notice, pronunciations, other homes, voice ID security, the language model's
+  address, name and slot, the speech-to-text model, speaking speed and call log retention.
+  Changing the speech-to-text model takes effect after a restart; the status says so.
+- Other homes' tokens can be pasted in the dashboard. They're written to
+  `/var/lib/nec-ai-attendant/homes/<key>.token` (mode 600) and never returned by the API.
+- `install.sh` installs the updater and its units. Releases now include `SHA256SUMS`.
+- `INSTALL_NO_START=1 ./install.sh` installs without the self-test and without starting the
+  attendant, for moving over from another install while it keeps answering.
+
+### Fixed
+
+- A home listed in the config file without `ha_token_file` now uses the token saved from the
+  dashboard (`homes/<key>.token` next to the database) instead of staying off.
+- The release tarball now includes `voiceid.py` (0.2.0's was missing it; install from git was fine).
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
