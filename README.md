@@ -29,6 +29,10 @@ the service never contacts the internet while it runs. The only network check is
 - **Quiet hours:** messages only overnight, except for numbers you always put through.
 - **Call recording** through Asterisk MixMonitor, with automatic deletion after 90 days.
 - **Ignores tones, TV and its own echo**, and can be interrupted mid-sentence.
+- **Voice ID:** household members enrol by phone (six sentences); calling from outside, they repeat
+  random words to be recognised, then can hear their messages, and with a PIN control the house.
+- **More than one home:** house phones (and verified callers) can ask about or control another
+  home's Home Assistant, and announce calls and messages there.
 - **HTTP API** for the [dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard)
   and the [ha-nec-pbx](https://github.com/olliemaller/ha-nec-pbx) Home Assistant integration.
 

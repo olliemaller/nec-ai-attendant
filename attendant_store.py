@@ -31,7 +31,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -90,6 +90,28 @@ CREATE TABLE IF NOT EXISTS numbers (
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL                       -- JSON
+);
+
+CREATE TABLE IF NOT EXISTS voiceprints (      -- voice ID: numbers only, never recordings
+    person      TEXT PRIMARY KEY,             -- a person's name from the directory
+    embedding   TEXT,                         -- JSON list of floats; NULL until enrolled
+    model       TEXT NOT NULL DEFAULT '',     -- the embedding model it was made with
+    samples     INTEGER NOT NULL DEFAULT 0,
+    consistency REAL,                         -- lowest sample-to-voiceprint similarity at enrolment
+    enrolled_at TEXT,
+    pin_hash    TEXT,                         -- PBKDF2-SHA256; NULL = no PIN
+    pin_set_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS voice_checks (
+    id      INTEGER PRIMARY KEY,
+    time    TEXT NOT NULL,
+    call_id TEXT,
+    person  TEXT NOT NULL,
+    kind    TEXT NOT NULL CHECK (kind IN ('voice', 'pin', 'enrol')),
+    score   REAL,
+    passed  INTEGER NOT NULL,
+    detail  TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS state (            -- the engine's own notes, e.g. the last update check
@@ -275,6 +297,69 @@ class Store:
     def set_state(self, key: str, value: Any) -> None:
         self.db.execute("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET "
                         "value = excluded.value", (key, json.dumps(value)))
+
+    # ---- voice ID ----
+    def voiceprint(self, person: str) -> list[float] | None:
+        r = self.db.execute("SELECT embedding FROM voiceprints WHERE person = ? AND embedding IS NOT NULL",
+                            (person,)).fetchone()
+        return json.loads(r[0]) if r else None
+
+    def voiceprints(self) -> dict[str, list[float]]:
+        return {r[0]: json.loads(r[1]) for r in
+                self.db.execute("SELECT person, embedding FROM voiceprints WHERE embedding IS NOT NULL")}
+
+    def save_voiceprint(self, person: str, embedding: list[float], model: str, samples: int,
+                        consistency: float) -> None:
+        self.db.execute(
+            "INSERT INTO voiceprints (person, embedding, model, samples, consistency, enrolled_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET embedding = excluded.embedding, "
+            "model = excluded.model, samples = excluded.samples, consistency = excluded.consistency, "
+            "enrolled_at = excluded.enrolled_at",
+            (person, json.dumps([round(float(x), 6) for x in embedding]), model, samples,
+             round(float(consistency), 4), self.now()))
+        self.publish("voice", {"person": person, "enrolled": True})
+
+    def forget_voice(self, person: str) -> bool:
+        """Deletes the voiceprint and the PIN: the person is back to not enrolled."""
+        cur = self.db.execute("DELETE FROM voiceprints WHERE person = ?", (person,))
+        self.publish("voice", {"person": person, "enrolled": False})
+        return cur.rowcount > 0
+
+    def set_pin(self, person: str, pin_hash: str | None) -> None:
+        self.db.execute(
+            "INSERT INTO voiceprints (person, pin_hash, pin_set_at) VALUES (?, ?, ?) ON CONFLICT (person) "
+            "DO UPDATE SET pin_hash = excluded.pin_hash, pin_set_at = excluded.pin_set_at",
+            (person, pin_hash, self.now() if pin_hash else None))
+
+    def pin_hash(self, person: str) -> str | None:
+        r = self.db.execute("SELECT pin_hash FROM voiceprints WHERE person = ?", (person,)).fetchone()
+        return r[0] if r else None
+
+    def log_voice_check(self, call_id: str | None, person: str, kind: str, score: float | None, passed: bool,
+                        detail: str = "") -> None:
+        self.db.execute("INSERT INTO voice_checks (time, call_id, person, kind, score, passed, detail) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (self.now(), call_id, person, kind, None if score is None else round(float(score), 4),
+                         int(passed), detail[:200]))
+        self.publish("voice_check", {"person": person, "kind": kind, "passed": passed})
+
+    def voice_people(self) -> dict[str, dict[str, Any]]:
+        out = {}
+        for r in self.db.execute("SELECT person, embedding IS NOT NULL, model, samples, consistency, enrolled_at, "
+                                 "pin_hash IS NOT NULL, pin_set_at FROM voiceprints"):
+            out[r[0]] = {"enrolled": bool(r[1]), "model": r[2], "samples": r[3], "consistency": r[4],
+                         "enrolled_at": r[5], "pin_set": bool(r[6]), "pin_set_at": r[7]}
+        return out
+
+    def voice_checks(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT id, time, call_id, person, kind, score, passed, detail FROM voice_checks "
+                               "ORDER BY id DESC LIMIT ?", (limit,))
+        return [{"id": r[0], "time": r[1], "call_id": r[2], "person": r[3], "kind": r[4], "score": r[5],
+                 "passed": bool(r[6]), "detail": r[7]} for r in rows]
+
+    def failed_checks_since(self, person: str, kind: str, since_epoch: float) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM voice_checks WHERE person = ? AND kind = ? AND passed = 0 "
+                               "AND time >= ?", (person, kind, self.now(since_epoch))).fetchone()[0]
 
     # ---- reads for the API ----
     def call_summary(self, call_id: str) -> dict[str, Any] | None:
@@ -465,7 +550,7 @@ class Updates:
 
 def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
              settings: Callable[[], dict[str, Any]], apply_settings: Callable[[dict[str, Any]], None],
-             updates: Updates | None = None) -> Any:
+             updates: Updates | None = None, voice: Any = None) -> Any:
     """The aiohttp application for the engine API. `token` must be non-empty."""
     from aiohttp import WSMsgType, web
 
@@ -599,7 +684,56 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
             return bad("dashboard_version must be a version such as 1.2.3")
         return web.json_response(await updates.check(dash))
 
+    # ---- voice ID (voice is the engine's VoiceControl: summary(), arm(person), cancel(), set_pin(...)) ----
+    async def get_voice(_: web.Request) -> web.Response:
+        if voice is None:
+            return bad("voice ID is off", 404)
+        return web.json_response(voice.summary())
+
+    async def post_enrol(request: web.Request) -> web.Response:
+        if voice is None:
+            return bad("voice ID is off", 404)
+        data = await body(request)
+        if not isinstance(data, dict) or not isinstance(data.get("person"), str):
+            return bad('body must be {"person": "<name from the directory>"}')
+        try:
+            return web.json_response(voice.arm(data["person"]))
+        except ValueError as exc:
+            return bad(str(exc))
+
+    async def delete_enrol(_: web.Request) -> web.Response:
+        if voice is None:
+            return bad("voice ID is off", 404)
+        voice.cancel()
+        return web.json_response({"ok": True})
+
+    async def delete_voice(request: web.Request) -> web.Response:
+        if voice is None:
+            return bad("voice ID is off", 404)
+        try:
+            return web.json_response({"ok": voice.forget(request.match_info["person"])})
+        except ValueError as exc:
+            return bad(str(exc), 404)
+
+    async def put_pin(request: web.Request) -> web.Response:
+        if voice is None:
+            return bad("voice ID is off", 404)
+        data = await body(request)
+        pin = data.get("pin") if isinstance(data, dict) else None
+        if pin is not None and not isinstance(pin, str):
+            return bad('body must be {"pin": "4 to 6 digits"} or {"pin": null} to remove it')
+        try:
+            voice.set_pin(request.match_info["person"], pin)
+        except ValueError as exc:
+            return bad(str(exc))
+        return web.json_response({"ok": True})
+
     app = web.Application(middlewares=[auth], client_max_size=256 * 1024)
+    app.router.add_get("/api/v1/voice", get_voice)
+    app.router.add_post("/api/v1/voice/enrol", post_enrol)
+    app.router.add_delete("/api/v1/voice/enrol", delete_enrol)
+    app.router.add_delete("/api/v1/voice/people/{person}", delete_voice)
+    app.router.add_put("/api/v1/voice/people/{person}/pin", put_pin)
     app.router.add_get("/api/status", get_status)
     app.router.add_get("/api/calls", get_calls)
     app.router.add_get("/api/calls/{id}", get_call)

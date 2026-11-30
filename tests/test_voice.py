@@ -1,0 +1,410 @@
+"""Voice ID: enrolment, voice checks, PINs and what a verified outside caller may do."""
+from __future__ import annotations
+
+import asyncio
+import time
+
+import numpy as np
+import pytest
+
+import attendant as at
+import voiceid as vid
+
+
+# ---- voiceid.py ----
+def test_words_spell_out_digits():
+    assert vid.words("Seven, 3 nine 25") == ["seven", "three", "nine", "two", "five"]
+
+
+def test_enrol_sentence_similarity():
+    phrase = vid.ENROL_PHRASES[0]
+    assert vid.similarity(phrase, "hello this is me calling home") == 1.0
+    assert vid.similarity(phrase, "hello it's me calling home") > 0.6
+    assert vid.similarity(phrase, "what's the weather like") < 0.3
+    assert vid.similarity(vid.ENROL_PHRASES[4], "7 3 9 2 5 8") == 1.0
+
+
+def test_challenge_phrase_and_check():
+    phrase = vid.challenge_phrase()
+    colour, thing, d1, d2 = phrase.split()
+    assert colour in vid.COLOURS and thing in vid.THINGS and d1 in vid.DIGIT_WORDS and d2 in vid.DIGIT_WORDS
+    assert vid.challenge_ok("purple wombat seven four", "Purple wombat, 7 4.")
+    assert vid.challenge_ok("purple wombat seven four", "um purple wombat seven four")
+    assert not vid.challenge_ok("purple wombat seven four", "purple wombat seven")
+    assert not vid.challenge_ok("purple wombat seven four", "wombat purple seven four")
+    phrases = {vid.challenge_phrase() for _ in range(50)}
+    assert len(phrases) > 40  # random each time: an old recording won't fit
+
+
+def test_spoken_pin_digits():
+    assert vid.spoken_digits("four seven, two 9") == "4729"
+    assert vid.spoken_digits("It's 1 2 3 4.") == "1234"
+    assert vid.spoken_digits("oh one oh nine") == "0109"
+    assert vid.spoken_digits("hello there") == ""
+
+
+def test_pin_hash():
+    h = vid.hash_pin("4729")
+    assert h.startswith("pbkdf2_sha256$") and "4729" not in h
+    assert vid.check_pin("4729", h) and not vid.check_pin("4728", h) and not vid.check_pin("", h)
+    assert not vid.check_pin("4729", "garbage")
+    assert vid.hash_pin("4729") != h  # salted
+    for bad in ("123", "1234567", "12a4", ""):
+        with pytest.raises(ValueError):
+            vid.hash_pin(bad)
+
+
+def test_combine_and_cosine():
+    rng = np.random.default_rng(1)
+    me = rng.normal(size=512)
+    samples = [me + rng.normal(scale=0.3, size=512) for _ in range(6)]
+    print_, consistency = vid.combine(samples)
+    assert abs(np.linalg.norm(print_) - 1) < 1e-5
+    assert consistency > 0.9
+    assert vid.cosine(print_, me) > 0.95
+    assert abs(vid.cosine(print_, rng.normal(size=512))) < 0.2
+
+
+def test_resample_to_16k():
+    pcm = (np.sin(np.arange(8000) / 5) * 8000).astype("<i2").tobytes()
+    out = vid.pcm8k_to_float16k(pcm)
+    assert out.dtype == np.float32 and abs(out.size - 16000) <= 2 and float(np.max(np.abs(out))) <= 0.25
+
+
+def test_model_missing_is_reported_not_raised(tmp_path):
+    v = vid.VoiceId(str(tmp_path / "nope.onnx"))
+    assert v.load() is False and v.error
+    with pytest.raises(RuntimeError):
+        v.embed(b"\0" * 16000)
+
+
+# ---- the engine ----
+def make_voice_app(tmp_path, **cfg_over):
+    cfg = at.load_config(None)
+    cfg["directory"] = {"103": "Alex", "104": "Sam", "105": "the study"}
+    cfg["db_file"] = str(tmp_path / "att.db")
+    cfg["recordings_dir"] = str(tmp_path / "rec")
+    cfg["messages_file"] = str(tmp_path / "messages.jsonl")
+    cfg["calls_file"] = str(tmp_path / "calls.jsonl")
+    cfg["after_hours"] = {"enabled": False, "start": "22:00", "end": "07:00"}
+    cfg.update(cfg_over)
+    app = at.App(cfg, load_models=False)
+    app.voice.model.load = lambda: True  # the real model isn't needed: embeddings are faked below
+    return app
+
+
+ME = np.zeros(512, dtype=np.float32)
+ME[0] = 1.0
+SOMEONE_ELSE = np.zeros(512, dtype=np.float32)
+SOMEONE_ELSE[1] = 1.0
+
+
+def enrol_oliver(app, pin=None):
+    app.store.save_voiceprint("Alex", ME.tolist(), "test.onnx", 6, 0.9)
+    if pin:
+        app.voice.set_pin("Alex", pin)
+
+
+def test_voice_people_are_people_not_rooms(tmp_path):
+    app = make_voice_app(tmp_path)
+    assert app.voice.people() == {"Alex": "103", "Sam": "104"}
+    with pytest.raises(ValueError):
+        app.voice.arm("the study")
+    with pytest.raises(ValueError):
+        app.voice.arm("Mallory")
+
+
+def test_voice_off_without_a_database(tmp_path):
+    cfg = at.load_config(None)
+    cfg["db_file"] = ""
+    assert at.App(cfg, load_models=False).voice is None
+
+
+def test_enrolment_is_armed_for_one_extension_and_expires(tmp_path):
+    app = make_voice_app(tmp_path, voice_enrol_minutes=1)
+    armed = app.voice.arm("Alex".lower())
+    assert armed["person"] == "Alex" and armed["extension"] == "103" and armed["dial"] == "900"
+    assert app.voice.take_enrolment("104") == ""  # someone else's phone
+    assert app.voice.take_enrolment("103") == "Alex"
+    assert app.voice.take_enrolment("103") == ""  # only once
+    app.voice.arm("Sam")
+    app.voice.armed["expires"] = time.time() - 1
+    assert app.voice.take_enrolment("104") == ""
+    assert app.voice.public()["state"] == "expired"
+    app.voice.cancel()
+    assert app.voice.public() is None
+
+
+def test_pin_and_forget(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_oliver(app, pin="4729")
+    assert app.voice.has_pin("Alex") and app.voice.enrolled_people() == ["Alex"]
+    assert "4729" not in (app.store.pin_hash("Alex") or "")
+    with pytest.raises(ValueError):
+        app.voice.set_pin("Alex", "12")
+    app.voice.set_pin("Alex", None)
+    assert not app.voice.has_pin("Alex") and app.voice.enrolled_people() == ["Alex"]
+    assert app.voice.forget("Alex") and app.voice.enrolled_people() == []
+    people = {p["person"]: p for p in app.voice.summary()["people"]}
+    assert people["Alex"]["enrolled"] is False and people["Sam"]["pin_set"] is False
+
+
+def test_lockout_after_failed_checks(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=2)
+    for _ in range(2):
+        app.store.log_voice_check("c1", "Alex", "pin", None, False, "wrong PIN")
+    assert app.voice.locked("Alex", "pin") and not app.voice.locked("Alex", "voice")
+
+
+def tool(app, info, name, args):
+    return asyncio.run(app.brain.tool(info, name, args))
+
+
+def test_outside_tools_follow_verification(tmp_path):
+    app = make_voice_app(tmp_path)
+    info = at.CallInfo("u1", caller="0491570157", mode="outside")
+    names = lambda: [t["function"]["name"] for t in app.brain.tools_for(info)]  # noqa: E731
+    assert names() == ["transfer_call", "take_message", "end_call"]  # nobody enrolled yet
+    enrol_oliver(app)
+    assert "verify_caller" in names() and "house_control" not in names()
+    policy, _ = app.brain._call_details(info)
+    assert "call verify_caller first" in policy
+    info.voice_person = "Alex"
+    assert "read_messages" in names() and "house_control" in names() and "verify_caller" not in names()
+    assert "confirmed by voice that this caller is Alex" in app.brain._call_details(info)[0]
+    late = at.CallInfo("u2", mode="outside", after_hours=True)
+    assert "verify_caller" not in [t["function"]["name"] for t in app.brain.tools_for(late)]
+
+
+def test_verify_caller_sets_a_scripted_step(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_oliver(app)
+    info = at.CallInfo("u1", caller="0491570157", mode="outside")
+    res, say = tool(app, info, "verify_caller", {"person": "Alex".lower()})
+    assert res["ok"] and say is None and info.pending == "verify" and info.pending_args == {"person": "Alex"}
+    info.pending = ""
+    res, _ = tool(app, info, "verify_caller", {"person": "Sam"})  # no voice ID
+    assert res["ok"] is False and not info.pending
+    res, _ = tool(app, at.CallInfo("u2", caller="103", mode="internal"), "verify_caller", {"person": "Alex"})
+    assert res["ok"] is False
+
+
+def test_unverified_outside_caller_gets_nothing_private(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_oliver(app, pin="4729")
+    info = at.CallInfo("u1", caller="0491570157", mode="outside")
+    assert tool(app, info, "read_messages", {})[0]["ok"] is False
+    assert tool(app, info, "house_control", {"request": "turn on the lights"})[0]["ok"] is False
+    assert not info.pending
+
+
+def test_verified_caller_needs_a_pin_for_the_house(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_oliver(app)
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex")
+    res, _ = tool(app, info, "house_control", {"request": "turn on the lights"})
+    assert res["ok"] is False and "no PIN" in res["error"]
+    app.voice.set_pin("Alex", "4729")
+    res, _ = tool(app, info, "house_control", {"request": "turn on the lights"})
+    assert res["ok"] and info.pending == "pin" and info.pending_args["request"] == "turn on the lights"
+    info.pending = ""
+    res, _ = tool(app, info, "house_control", {"request": "unlock the front door"})
+    assert res["ok"] is False and not info.pending  # locks and alarms stay blocked whoever asks
+
+
+def test_read_messages_only_theirs(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_oliver(app)
+    for for_person, msg in (("Alex", "Call the plumber back"), ("Sam", "Sam's dentist"), ("", "For anyone")):
+        app.store.message(None, {"for_person": for_person, "caller_name": "Alex", "message": msg})
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex")
+    res, _ = tool(app, info, "read_messages", {})
+    texts = [m["message"] for m in res["messages"]]
+    assert "Call the plumber back" in texts and "For anyone" in texts and "Sam's dentist" not in texts
+
+
+class Script:
+    """Stands in for a call: what the caller says to each question, and what the attendant said."""
+
+    def __init__(self, session, answers):
+        self.said, self.answers = [], list(answers)
+
+        async def say(text, barge=True, tail=True):
+            self.said.append(text)
+            return False
+
+        async def answer(timeout):
+            if not self.answers:
+                return None
+            if self.answers[0] is None:
+                self.answers.pop(0)
+                return None
+            return b"\1\0" * 8000 * 2
+
+        async def transcribe(pcm):
+            return self.answers.pop(0), False
+
+        session.say, session._answer, session._transcribe = say, answer, transcribe
+
+
+def session_for(app, info):
+    session = at.CallSession(app, None, None)
+    session.info = info
+    return session
+
+
+def test_voice_check_passes_and_fails(tmp_path, monkeypatch):
+    app = make_voice_app(tmp_path)
+    enrol_oliver(app)
+    monkeypatch.setattr(vid, "challenge_phrase", lambda rng=None: "purple wombat seven four")
+
+    async def embed_me(pcm):
+        return ME
+
+    async def embed_other(pcm):
+        return SOMEONE_ELSE
+
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", call_id="c1")
+    s = session_for(app, info)
+    Script(s, ["purple wombat 7 4"])
+    app.voice.embed = embed_me
+    note = asyncio.run(s.voice_check(info, "Alex"))
+    assert info.voice_person == "Alex" and "passed" in note
+
+    info2 = at.CallInfo("u2", caller="0491570157", mode="outside", call_id="c2")
+    s2 = session_for(app, info2)
+    Script(s2, ["purple wombat 7 4"])
+    app.voice.embed = embed_other
+    note = asyncio.run(s2.voice_check(info2, "Alex"))
+    assert info2.voice_person == "" and "failed" in note and "voice_failed" in info2.flags
+
+    info3 = at.CallInfo("u3", caller="0491570157", mode="outside", call_id="c3")
+    s3 = session_for(app, info3)
+    sc = Script(s3, ["purple wombat", "orange kangaroo"])  # wrong words twice: two goes, then no
+    app.voice.embed = embed_me
+    note = asyncio.run(s3.voice_check(info3, "Alex"))
+    assert info3.voice_person == "" and len(sc.said) == 2
+    checks = app.store.voice_checks()
+    assert [c["passed"] for c in checks][:3] == [False, False, False]
+    assert {c["detail"] for c in checks} >= {"ok", "voice didn't match", "wrong words"}
+
+
+def test_pin_check_by_keypad_and_voice(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_oliver(app, pin="4729")
+    calls = []
+
+    async def converse(info, request, home=""):
+        calls.append((request, home))
+        return {"ok": True, "result": "Done."}
+
+    app.ha_converse = converse
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex", call_id="c1")
+    s = session_for(app, info)
+    Script(s, [])
+
+    async def listen(timeout):
+        s.digits.extend(list("4729#"))
+        await asyncio.sleep(0)
+        return None
+
+    s.listen = listen
+    note = asyncio.run(s.pin_check(info, "turn on the lights", ""))
+    assert info.pin_ok and "PIN correct" in note and calls == [("turn on the lights", "")]
+
+    info2 = at.CallInfo("u2", caller="0491570157", mode="outside", voice_person="Alex", call_id="c2")
+    s2 = session_for(app, info2)
+    Script(s2, ["four seven two eight"])
+
+    async def listen_voice(timeout):
+        return b"\1\0" * 8000
+
+    s2.listen = listen_voice
+    note = asyncio.run(s2.pin_check(info2, "turn on the lights", ""))
+    assert not info2.pin_ok and "wrong" in note and len(calls) == 1
+    pin_checks = [c for c in app.store.voice_checks() if c["kind"] == "pin"]
+    assert [c["passed"] for c in pin_checks] == [False, True]
+    assert all("4729" not in c["detail"] and "4728" not in c["detail"] for c in pin_checks)
+
+
+def test_enrolment_call_saves_a_voiceprint(tmp_path):
+    app = make_voice_app(tmp_path)
+    app.voice.arm("Alex")
+    info = at.CallInfo("u1", caller="103", mode="internal", call_id="c1")
+    info.enrol = app.voice.take_enrolment("103")
+    s = session_for(app, info)
+    rng = np.random.default_rng(2)
+
+    async def embed(pcm):
+        return ME + rng.normal(scale=0.05, size=512)
+
+    app.voice.embed = embed
+    # Sentence 2 misheard once, then right; the rest right first time.
+    answers = [vid.ENROL_PHRASES[0], "what's on telly", *vid.ENROL_PHRASES[1:]]
+    sc = Script(s, answers)
+    asyncio.run(s.enrol(info))
+    assert app.voice.enrolled_people() == ["Alex"]
+    assert app.voice.public()["state"] == "done" and app.voice.public()["done"] == 6
+    assert any("Once more" in x for x in sc.said) and "All done, Alex" in sc.said[-1]
+    assert "PIN in the dashboard" in sc.said[-1]
+    assert info.action == "hangup"
+    vp = app.store.voiceprint("Alex")
+    assert vid.cosine(vp, ME) > 0.85
+
+
+def test_enrolment_fails_cleanly_when_unclear(tmp_path):
+    app = make_voice_app(tmp_path)
+    app.voice.arm("Sam")
+    info = at.CallInfo("u1", caller="104", mode="internal", call_id="c1")
+    info.enrol = app.voice.take_enrolment("104")
+    s = session_for(app, info)
+
+    async def embed(pcm):
+        return ME
+
+    app.voice.embed = embed
+    Script(s, ["no idea"] * 12)
+    asyncio.run(s.enrol(info))
+    assert app.voice.enrolled_people() == [] and app.voice.public()["state"] == "failed"
+
+
+def test_enrolment_needs_the_armed_house_phone(tmp_path):
+    async def go():
+        app = make_voice_app(tmp_path)
+        app.voice.arm("Alex")
+        servers = await app.start("127.0.0.1", 0, 0)
+        agi_port = servers[1].sockets[0].getsockname()[1]
+        from test_attendant import agi
+
+        for caller, mode in (("0491570157", "outside"), ("104", "internal"), ("103", "internal")):
+            await agi(agi_port, "start", f"00000000-0000-4000-8000-00000000010{caller[-1]}", caller, "0", "", mode)
+        for s in servers:
+            s.close()
+        return app
+
+    app = asyncio.run(go())
+    enrolling = {i.caller: i.enrol for i in app.calls.values()}
+    assert enrolling == {"0491570157": "", "104": "", "103": "Alex"}
+
+
+def test_enrolment_by_code_when_the_extension_is_unknown(tmp_path):
+    app = make_voice_app(tmp_path)
+    armed = app.voice.arm("Sam")
+    code = armed["code"]
+    assert len(code) == 4 and code.isdigit()
+    assert app.voice.waiting()
+    assert app.voice.take_enrolment("") == ""  # no extension in the caller ID
+    wrong = "0000" if code != "0000" else "1111"
+    assert app.voice.take_enrolment_code(wrong) == ""
+    assert app.voice.take_enrolment_code(code) == "Sam" and app.voice.public()["state"] == "in_call"
+    assert app.voice.take_enrolment_code(code) == ""  # used
+
+
+def test_three_wrong_codes_stop_the_set_up(tmp_path):
+    app = make_voice_app(tmp_path)
+    code = app.voice.arm("Sam")["code"]
+    wrong = "0000" if code != "0000" else "1111"
+    for _ in range(3):
+        assert app.voice.take_enrolment_code(wrong) == ""
+    assert app.voice.public()["state"] == "failed" and app.voice.take_enrolment_code(code) == ""
+    assert "tries" not in app.voice.public()

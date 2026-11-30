@@ -50,6 +50,23 @@ All JSON. Times ISO 8601 with offset.
         result. Applying an update stays a manual deploy. 400 for a body that isn't an object or a
         dashboard_version that isn't a version.
 
+- GET  /api/v1/voice -> {"enabled":true,"model","model_ok","model_error","threshold","dial",
+        "people":[{"person","extension","enrolled","enrolled_at","samples","consistency","pin_set","locked"}],
+        "enrolment": null | {"person","extension","dial","code","state":"waiting|in_call|done|failed|expired",
+                             "done","total","expires_at"},
+        "checks":[{"time","call_id","person","kind":"voice|pin|enrol","score","passed","detail"}]}
+        404 {"error"} when voice ID is off (no database, or voice_id false).
+- POST /api/v1/voice/enrol {"person"} -> the enrolment above: the person then dials the attendant from
+        their own house phone (or any house phone, typing "code"); 400 for someone not in the directory or
+        when the model isn't installed. DELETE /api/v1/voice/enrol cancels it.
+- DELETE /api/v1/voice/people/{person} -> {"ok"}: deletes the voiceprint and the PIN.
+- PUT  /api/v1/voice/people/{person}/pin {"pin": "4 to 6 digits" | null} -> {"ok"}; stored as
+        PBKDF2-SHA256, never returned.
+        Voiceprints are 512 numbers from a CAM++ speaker-embedding model (sherpa-onnx, CPU); audio is
+        never kept. A check on an outside call needs random challenge words AND a voice score at or
+        over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
+        that person's checks for the hour.
+
 Offline: during normal running nothing contacts Hugging Face or the internet (HF_HUB_OFFLINE,
 TRANSFORMERS_OFFLINE, HF_HUB_DISABLE_TELEMETRY, DO_NOT_TRACK are set in code and in the service
 env; models are only loaded from local files). The engine logs "offline: ok (local models: ...)"
