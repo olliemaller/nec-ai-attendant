@@ -51,6 +51,24 @@ Outside line -> SL2100 (forward to 990 over its SIP trunk) -> Asterisk 990
 If the attendant is down or answering is turned off, the dialplan rings every house phone, so
 no call is lost.
 
+## What it learns
+
+Nothing in the model changes. What the attendant keeps between calls is data in its own database,
+and none of it can change what a caller is allowed to do:
+
+- **Caller notes.** After an outside call, a short note against the caller's number from what they
+  said (who they are, what they called about). The next call from that number gets it as
+  background only: caller ID can be faked, so the allowlist, voice ID and PINs still decide.
+  Anything that reads like an instruction is dropped. Edit or forget notes in the dashboard.
+- **How each number sounds.** Its speaking level, the echo of the attendant's own voice and its
+  delay, the line noise and how long the caller pauses mid-sentence, so barge-in and
+  end-of-speech start already tuned.
+- **Rules the household approves.** Every night (`review_time`) it reads the day's calls and
+  suggests up to three rules for how it talks, each with the calls behind it. Only approved rules
+  are used, and rules about transfers, permissions, security or the house are refused.
+
+Turn either off with `learn_callers` and `learn_lessons`.
+
 ## Requirements
 
 - A Linux host or container with Python 3.12, ideally with an NVIDIA GPU for Whisper.
@@ -89,6 +107,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. |
 | `record_calls`, `retention_days` | Recording on or off, and how long recordings are kept. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
+| `learn_callers`, `learn_lessons`, `review_time` | What it learns between calls (see above). |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 
 The API and the Home Assistant events are described in [docs/API.md](docs/API.md).

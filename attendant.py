@@ -161,6 +161,11 @@ DEFAULTS: dict[str, Any] = {
     "db_file": "/var/lib/nec-ai-attendant/attendant.db",
     "recordings_dir": "/var/spool/asterisk/monitor/attendant",  # MixMonitor writes <call_id>.wav here
     "retention_days": 90,
+    # ---- learning between calls (learning.py): all of it data, none of it can change what a caller may do ----
+    "learn_callers": True,   # a short note per caller number, and how each number sounds on the line
+    "learn_lessons": True,   # a nightly review suggests rules; only rules approved in the dashboard are used
+    "review_time": "03:30",  # household time zone
+    "learn_slot": -2,        # llama slot for notes and reviews: -2 = the one after llm_slot (keeps its cache), -1 = any
     "api_listen": "127.0.0.1",  # the dashboard runs in the same container
     "api_port": 8099,
     "api_token": "",
@@ -421,6 +426,8 @@ def config_problems(cfg: Config) -> list[str]:
         value = cfg.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
             problems.append(f"{key} must be a number, 0 or more")
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.get("review_time", "03:30"))):
+        problems.append("review_time must be a 24-hour time such as 03:30")
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
         problems.append("vad_aggressiveness must be 0, 1, 2 or 3")
     for key in ("blocklist", "allowed_peers", "blocked_words"):
@@ -1056,13 +1063,46 @@ class Brain:
             "message, even a test or a message from family; never say a message is left, or anything is done, "
             "unless you called the tool for it. If the caller is selling something or seems like a scam, "
             "decline politely and call end_call. When the caller is finished or says goodbye, call end_call."
+            + self._lessons()
         )
+
+    def _lessons(self) -> str:
+        learning = self.app.learning
+        return learning.prompt_lessons() if learning is not None and self.cfg.get("learn_lessons", True) else ""
 
     def call_prompt(self, info: CallInfo) -> str:
         """This call's policy and caller details. Fixed when the call starts (the time too), so the whole prompt
         stays identical, and cached, for the length of the call."""
         policy, caller = self._call_details(info)
+        learning = self.app.learning
+        if learning is not None and info.mode != "internal" and info.caller and self.cfg.get("learn_callers", True):
+            note = learning.prompt_note(info.caller)
+            if note:
+                caller = f"{caller}\n{note}"
         return f"{policy}\n{caller}"
+
+    async def learn_chat(self, messages: list[dict[str, Any]]) -> str:
+        """A plain completion for notes and reviews, on its own llama slot so the attendant's cache stays."""
+        import httpx
+
+        slot = self.cfg.get("learn_slot", -2)
+        main = self.cfg.get("llm_slot")
+        if slot == -2:
+            slot = main + 1 if isinstance(main, int) and not isinstance(main, bool) and main >= 0 else -1
+        body: dict[str, Any] = {"model": self.cfg.llm_model, "messages": messages, "temperature": 0.2,
+                                "max_tokens": 600, "cache_prompt": False}
+        if self.cfg.get("chat_template_kwargs"):
+            body["chat_template_kwargs"] = self.cfg.chat_template_kwargs
+        url = f"{self.cfg.llm_url.rstrip('/')}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.cfg.llm_key}"}
+        async with httpx.AsyncClient(timeout=max(60.0, float(self.cfg.llm_timeout))) as client:
+            for attempt in ([slot, -1] if isinstance(slot, int) and slot >= 0 else [-1]):
+                payload = dict(body, **({"id_slot": attempt} if attempt >= 0 else {}))
+                resp = await client.post(url, headers=headers, json=payload)
+                if resp.status_code < 400 or attempt < 0:
+                    break
+            resp.raise_for_status()
+            return str(resp.json()["choices"][0]["message"].get("content") or "")
 
     def system_messages(self, info: CallInfo) -> list[dict[str, Any]]:
         return [{"role": "system", "content": self.static_prompt()},
@@ -1754,6 +1794,9 @@ class CallSession:
         self.reply_in: list[int] = []
         # The line's own noise when nobody is talking, learnt as the call goes.
         self.noise_hist: collections.deque[int] = collections.deque(maxlen=500)
+        self.noise_prior = 0.0     # the line's noise from earlier calls, until this call has heard its own
+        self.caller_hint = 0.0     # this number's speaking level from earlier calls (only ever lowers the gate)
+        self.erl_seen = 0.0        # the echo ratio this call measured itself (0 until it has)
         self.gate_now = int(self.cfg.barge_rms)
         self.history: list[dict[str, Any]] = []
         self.closed = False
@@ -1865,7 +1908,7 @@ class CallSession:
         loud = col >= 300
         if loud.sum() >= 30 and best_r > 0.3:
             self.echo_lag = best
-            self.erl = min(1.5, max(0.002, float(np.median(heard[loud] / col[loud]))))
+            self.erl = self.erl_seen = min(1.5, max(0.002, float(np.median(heard[loud] / col[loud]))))
 
     def _echo_gate(self, rms: int, floor: int) -> int:
         """The level a frame must reach to count as the caller while we talk. Everything here is learnt per call.
@@ -1890,10 +1933,11 @@ class CallSession:
         else:
             echo = 0.25 * (max(win) if win else 0)
         gate = margin * echo
-        noise = float(np.percentile(self.noise_hist, 20)) if len(self.noise_hist) >= 25 else 0.0
+        noise = float(np.percentile(self.noise_hist, 20)) if len(self.noise_hist) >= 25 else self.noise_prior
         gate = max(gate, 3 * noise)
-        if self.caller_level:
-            gate = min(gate, max(0.5 * self.caller_level, 1.3 * echo if margin else 0.0, 3 * noise))
+        level = self.caller_level or self.caller_hint
+        if level:
+            gate = min(gate, max(0.5 * level, 1.3 * echo if margin else 0.0, 3 * noise))
         return max(int(floor), int(gate))
 
     def _discard_input(self) -> None:
@@ -2477,6 +2521,7 @@ class CallSession:
         LOG.info("[%s] call from %s (allowlisted %s, note %r)", uid[:8], info.caller or "withheld",
                  info.allowlisted, info.note)
         self.app.call_started(info)
+        self._load_profile(info)
         hung_up = False
         guard = self.app.guard
         if guard.active >= int(self.cfg.max_concurrent_calls) and not info.blocked:
@@ -2512,6 +2557,60 @@ class CallSession:
                 self.app.remember(info, self.history)
             self.app.log_call(info, self.history)
             await self.app.call_ended(info, hung_up)
+            self._learn(info)
+
+    def _load_profile(self, info: CallInfo) -> None:
+        """Starts this call already tuned: the echo, noise and pauses learnt from earlier calls from this number
+        (or, for a new number, from the line itself). Its own measurements take over as the call goes."""
+        learning = self.app.learning
+        if learning is None or not self.cfg.get("learn_callers", True) or info.mode == "internal":
+            return
+        try:
+            mine, line = learning.audio_for(info.caller)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("audio profile not read: %s", exc)
+            return
+        for prof in (line, mine):   # the number's own profile wins where it has a value
+            if not prof:
+                continue
+            if prof.get("erl"):
+                self.erl, self.echo_lag = float(prof["erl"]), int(prof.get("echo_lag") or 0)
+            if prof.get("noise") is not None:
+                self.noise_prior = float(prof["noise"])
+        if mine:
+            if mine.get("level"):
+                self.caller_hint = float(mine["level"])
+            if mine.get("end_frames"):
+                self.seg.end_frames = max(self.seg.base_end, min(2 * self.seg.base_end, int(mine["end_frames"])))
+            LOG.info("[%s] known caller: tuned from %d earlier calls", info.uuid[:8], int(mine.get("calls") or 0))
+
+    def _measured(self) -> dict[str, Any]:
+        """What this call learnt about the line and the caller, for the next call."""
+        noise = float(np.percentile(self.noise_hist, 20)) if len(self.noise_hist) >= 25 else None
+        return {
+            "level": self.caller_level or None,
+            "erl": self.erl_seen or None,
+            "echo_lag": self.echo_lag if self.erl_seen else None,
+            "noise": noise,
+            "end_frames": self.seg.end_frames if len(self.seg.pauses) >= 4 else None,
+        }
+
+    def _learn(self, info: CallInfo) -> None:
+        learning = self.app.learning
+        if learning is None or not self.cfg.get("learn_callers", True) or info.mode == "internal":
+            return
+        if info.blocked or info.enrol:
+            return
+        try:
+            learning.save_audio(info.caller, self._measured())
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("audio profile not saved: %s", exc)
+        said = [m["content"] for m in self.history if m.get("role") == "user" and isinstance(m.get("content"), str)
+                and not m["content"].startswith("[")]
+        replies = [m["content"] for m in self.history if m.get("role") == "assistant"
+                   and isinstance(m.get("content"), str)]
+        if info.caller and said:
+            self.app.spawn(learning.learn_caller(info.caller, said, replies, info.action or ""))
 
 
 class VoiceControl:
@@ -2654,10 +2753,12 @@ class App:
         self.started = time.time()
         self.fixed: list[str] = []  # phrases pre-spoken at start (fixed_phrases)
         self.store: Any = None
+        self.learning: Any = None
         if cfg.get("db_file"):
-            from attendant_store import Store
+            from attendant_store import Learning, Store
 
             self.store = Store(cfg.db_file, cfg.recordings_dir, cfg.timezone)
+            self.learning = Learning(self.store.db, cfg.timezone, self.brain.learn_chat)
             self.apply_settings(self.store.overrides())
         token_path = Path(cfg.ha_token_file)
         self.ha_token = token_path.read_text().strip() if token_path.exists() else ""
@@ -2690,6 +2791,41 @@ class App:
         self.bg.add(task)
         task.add_done_callback(self.bg.discard)
         return task
+
+    def seconds_to_review(self, now: dt.datetime | None = None) -> float:
+        """Seconds until the next review_time in the household's time zone."""
+        tz = ZoneInfo(self.cfg.timezone)
+        now = now or dt.datetime.now(tz)
+        hh, mm = (int(x) for x in str(self.cfg.get("review_time", "03:30")).split(":"))
+        nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if nxt <= now:
+            nxt += dt.timedelta(days=1)
+        return (nxt - now).total_seconds()
+
+    async def review_now(self) -> list[dict[str, Any]]:
+        """Reads the calls since the last review (at most the last 3 days) and stores suggested rules."""
+        if self.learning is None or self.store is None:
+            return []
+        last = self.store.get_state("lessons_reviewed_epoch") or 0
+        since = max(float(last), time.time() - 3 * 86400)
+        added = await self.learning.review(since)
+        self.store.set_state("lessons_reviewed_epoch", time.time())
+        if added:
+            self.store.publish("lessons", {"suggested": len(added)})
+        return added
+
+    async def nightly_review(self) -> None:
+        while self.learning is not None:
+            await asyncio.sleep(self.seconds_to_review())
+            if not self.cfg.get("learn_lessons", True):
+                continue
+            while self.guard.active:       # never compete with a live call for the model
+                await asyncio.sleep(60)
+            try:
+                await self.review_now()
+            except Exception:  # noqa: BLE001
+                LOG.exception("nightly review failed")
+            await asyncio.sleep(61)
 
     def remember(self, info: CallInfo, history: list[dict[str, Any]]) -> None:
         """Keep a transferred call's conversation for a while, in case the transfer isn't answered."""
@@ -3181,9 +3317,15 @@ async def serve(cfg: Config) -> None:
         while app.store is not None:
             removed = app._store("purge", "purge", int(cfg.retention_days))
             LOG.info("call log: removed %s calls older than %s days", removed, cfg.retention_days)
+            if app.learning is not None:
+                try:
+                    app.learning.purge()
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("learning purge failed: %s", exc)
             await asyncio.sleep(86400)
 
     app.spawn(purge())
+    app.spawn(app.nightly_review())
     app.spawn(app.tts.warm(fixed))
     # The rules and tools are the same for every call: put them in llama's prompt cache before the first one.
     app.spawn(app.brain.warm(CallInfo("startup"), []))
