@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-01
+
+### Changed
+
+- **Barge-in learns each call instead of using fixed levels.** Callers could rarely talk over the attendant:
+  a fixed level of 900 meant a quiet line (a mobile in a car) never counted. Now every call learns its own:
+  - the echo of the attendant's own voice: how late it comes back and how loud, compared with what was just
+    said, so the gate follows the reply word by word and drops away in the gaps between words;
+  - the line's noise while listening (a car, a windy street);
+  - how loud this caller talks: once heard, the gate never asks for more than half of that, as long as it
+    stays clear of the echo, so a soft-spoken caller can interrupt without shouting.
+  Half a second of speech used to be needed to interrupt; now 300 ms.
+- **End of speech adapts to the caller.** Someone who pauses mid-sentence (reading out a number, searching
+  for a word) gets up to twice as long before the attendant decides they've finished.
+- `barge_rms` now defaults to 0 (no extra minimum); `barge_echo_factor` is kept for older configs but the
+  learnt echo replaces it. New `barge_echo_margin` (default 2.0): how far above the expected echo the caller
+  must be. The log shows the learnt echo ratio and delay on each barge-in and after each reply.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

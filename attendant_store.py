@@ -31,7 +31,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -951,7 +951,7 @@ def standalone(db: str, recordings: str, token: str, host: str, port: int, timez
     """Serves the API from a database without the call engine (dashboard development and demos)."""
     store = Store(db, recordings, timezone)
     started = time.time()
-    defaults = {"answering_outside": True, "voice": "af_heart", "barge_rms": 900, "barge_echo_factor": 2.5,
+    defaults = {"answering_outside": True, "voice": "af_heart", "barge_rms": 450, "barge_echo_factor": 2.5,
                 "max_call_seconds": 300, "record_calls": True, "after_hours_enabled": True,
                 "after_hours_start": "22:00", "after_hours_end": "07:00"}
 
