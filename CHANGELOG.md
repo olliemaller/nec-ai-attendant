@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-01
+
+### Fixed
+
+- **Installing a dashboard update from the updater failed every time** with "No module named dashboard"
+  and rolled back. The dashboard's settings check runs as its own user, but the release was unpacked
+  into a root-only temporary folder. The unpacked release is now readable by the service users.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

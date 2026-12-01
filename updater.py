@@ -169,6 +169,12 @@ def unpack(tarball: Path, dest: Path) -> None:
             if m.name.startswith("/") or ".." in Path(m.name).parts or not (m.isfile() or m.isdir()):
                 raise Failed(f"refusing an odd file in the release: {m.name}")
         tar.extractall(dest, filter="data")
+    # Readable by the service users whatever the umask (the dashboard's check runs as its own user).
+    for path in [dest, *dest.rglob("*")]:
+        if path.is_dir():
+            path.chmod(0o755)
+        elif path.is_file():
+            path.chmod(0o755 if path.stat().st_mode & 0o100 else 0o644)
 
 
 # ---- backup, install, roll back --------------------------------------------------------------------------
@@ -292,6 +298,9 @@ def install(run: Run, name: str, version: str) -> None:
     comp = COMPONENTS[name]
     with tempfile.TemporaryDirectory(prefix="attendant-update-") as tmp:
         work = Path(tmp)
+        # The dashboard's settings check runs as its own user, so it must be able to read the unpacked release
+        # (a TemporaryDirectory is root-only). Nothing secret is in there: it's the public release.
+        work.chmod(0o755)
         run.step(f"Downloading {name} {version} and checking its checksum")
         tarball = download(run, comp, version, work)
         unpack(tarball, work / "x")
