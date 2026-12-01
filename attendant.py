@@ -135,9 +135,14 @@ DEFAULTS: dict[str, Any] = {
     "no_speech_timeout": 8,
     "min_speech_ms": 400,
     "barge_in": True,
-    "barge_min_ms": 500,
-    "barge_rms": 900,
-    "barge_echo_factor": 2.5,
+    # Barge-in: the caller talking over a reply stops it. Nothing here is a level to tune: each call learns its
+    # own line noise, the echo of our own voice (compared with what we just said) and how loud this caller
+    # talks, and a frame counts as the caller when it is clearly above the echo and the noise. barge_rms is an
+    # optional extra minimum (0 = none); barge_min_ms of such speech stops the reply.
+    "barge_min_ms": 300,
+    "barge_rms": 0,
+    "barge_echo_factor": 2.5,    # kept for older configs and the dashboard; the learnt echo replaces it
+    "barge_echo_margin": 2.0,    # how far above the expected echo the caller must be (0 turns the echo gate off)
     "stt_beam_size": 5,
     "llm_stream": True,
     "echo_tail_ms": 350,
@@ -411,6 +416,7 @@ def config_problems(cfg: Config) -> list[str]:
     for key in ("max_call_seconds", "no_speech_timeout", "max_turns", "max_strikes", "max_calls_per_hour",
                 "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
                 "silence_end_ms", "min_speech_ms", "max_utterance_ms", "echo_tail_ms", "barge_min_ms",
+                "barge_echo_margin",
                 "tts_gap_ms", "greeting_lead_ms", "retention_days", "api_port", "audiosocket_port", "agi_port"):
         value = cfg.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
@@ -561,9 +567,18 @@ class Segmenter:
         self.vad = webrtcvad.Vad(aggressiveness)
         self.min_frames = max(1, min_speech_ms // FRAME_MS)
         self.end_frames = max(1, silence_end_ms // FRAME_MS)
+        self.base_end = self.end_frames
         self.max_frames = max(self.end_frames + 1, max_ms // FRAME_MS)
         self.preroll: collections.deque[bytes] = collections.deque(maxlen=10)
+        # The caller's own pauses inside a sentence: someone who speaks slowly, searches for words or reads a
+        # number out gets more time before we decide they've finished (up to twice silence_end_ms).
+        self.pauses: collections.deque[int] = collections.deque(maxlen=40)
         self.reset()
+
+    def _adapt_end(self) -> None:
+        if len(self.pauses) >= 4:
+            want = int(1.5 * float(np.percentile(self.pauses, 90)))
+            self.end_frames = max(self.base_end, min(2 * self.base_end, want))
 
     def reset(self) -> None:
         self.active = False
@@ -601,6 +616,9 @@ class Segmenter:
         self.buf += frame
         self.frames += 1
         if speech:
+            if self.silence >= 3:   # a pause inside the utterance: speech carried on after it
+                self.pauses.append(self.silence)
+                self._adapt_end()
             self.voiced += 1
             self.silence = 0
         else:
@@ -1727,7 +1745,15 @@ class CallSession:
         self.ready: list[bytes] = []
         self.barge_frames = max(1, int(self.cfg.barge_min_ms) // FRAME_MS)
         self.echo_peak = 0
-        self.echo_hist: collections.deque[int] = collections.deque(maxlen=500)
+        # The echo path, learnt per call: how late our own voice comes back (echo_lag frames) and how loud
+        # (erl, a ratio of what we sent). out_win holds the level of each frame we sent in the last 500 ms.
+        self.out_win: collections.deque[int] = collections.deque(maxlen=25)
+        self.echo_pairs: collections.deque[tuple[int, tuple[int, ...]]] = collections.deque(maxlen=300)
+        self.erl = 0.0
+        self.echo_lag = 0
+        self.reply_in: list[int] = []
+        # The line's own noise when nobody is talking, learnt as the call goes.
+        self.noise_hist: collections.deque[int] = collections.deque(maxlen=500)
         self.gate_now = int(self.cfg.barge_rms)
         self.history: list[dict[str, Any]] = []
         self.closed = False
@@ -1784,21 +1810,24 @@ class CallSession:
                 self.info.ended = True
             self.frames.put_nowait(None)
 
-    def _drain_input(self, gate: int = 0) -> None:
+    def _drain_input(self, gate: int = 0, gated: bool | None = None) -> None:
+        """Feeds what the caller sent to the segmenter. gated: we are talking, so only what is clearly the caller
+        (above our own echo and the line noise, see _echo_gate) counts as speech; gate is an extra minimum."""
+        gated = gate > 0 if gated is None else gated
         while not self.frames.empty():
             frame = self.frames.get_nowait()
             if frame is None:
                 raise Hangup
             allow = True
             tone = self._tone(frame)
-            if gate:
-                # While we talk, only a loud near-end voice counts: the line's echo of our own voice is quieter.
-                rms = int(np.sqrt(np.mean(np.frombuffer(frame, dtype="<i2").astype(np.float32) ** 2)))
+            rms = int(np.sqrt(np.mean(np.frombuffer(frame, dtype="<i2").astype(np.float32) ** 2)))
+            if not gated and not tone:
+                self.noise_hist.append(rms)   # all we hear while listening: its quiet end is the line's noise
+            if gated:
+                # While we talk, only a near-end voice louder than the echo of our own voice counts.
                 self.echo_peak = max(self.echo_peak, rms)
-                # Learn this call's echo level: most of what comes back while we talk is our own echo.
-                self.echo_hist.append(rms)
-                if len(self.echo_hist) >= 25:
-                    gate = max(gate, int(float(self.cfg.barge_echo_factor) * float(np.median(self.echo_hist))))
+                self.reply_in.append(rms)
+                gate = self._echo_gate(rms, gate)
                 self.gate_now = gate
                 allow = rms >= gate
                 # The gate decides what counts as speech, but quieter syllables keep their real audio: zeroing
@@ -1816,6 +1845,56 @@ class CallSession:
                 self.ready.append(utt)
                 if not was_backlog:
                     self.fresh_utts += 1
+
+    def _learn_echo(self) -> None:
+        """Finds the echo's delay (the lag at which what comes back follows what we sent most closely) and its
+        level at that delay (the median ratio, so the caller talking over part of it doesn't skew it)."""
+        pairs = [(i, o) for i, o in self.echo_pairs if len(o) == self.out_win.maxlen]
+        if len(pairs) < 40:
+            return
+        heard = np.array([i for i, _ in pairs], dtype=np.float64)
+        sent = np.array([o for _, o in pairs], dtype=np.float64)   # sent[:, -1] is the newest frame
+        best, best_r = 0, -1.0
+        for lag in range(sent.shape[1]):
+            col = sent[:, -1 - lag]
+            if col.std() > 0 and heard.std() > 0:
+                r = float(np.corrcoef(heard, col)[0, 1])
+                if r > best_r:
+                    best, best_r = lag, r
+        col = sent[:, -1 - best]
+        loud = col >= 300
+        if loud.sum() >= 30 and best_r > 0.3:
+            self.echo_lag = best
+            self.erl = min(1.5, max(0.002, float(np.median(heard[loud] / col[loud]))))
+
+    def _echo_gate(self, rms: int, floor: int) -> int:
+        """The level a frame must reach to count as the caller while we talk. Everything here is learnt per call.
+
+        - The echo: what we sent one echo delay ago (the loudest within 60 ms either side, for jitter) times the
+          line's echo ratio, times barge_echo_margin. Until both are learnt, a second or so into the greeting, the
+          loudest we sent in the last half second times a cautious 0.25 is used. In the gaps between our words
+          the echo falls away, so a caller is heard at once.
+        - The noise: three times the quiet end of what we hear while listening (a car, a windy street).
+        - The caller: once we've heard them, the gate never asks for more than half their own speaking level,
+          so a quiet or soft-spoken caller can still interrupt, as long as that stays clear of our echo."""
+        win = tuple(self.out_win)
+        if win and max(win) >= 300:
+            self.echo_pairs.append((rms, win))
+            if len(self.echo_pairs) % 10 == 0:
+                self._learn_echo()
+        margin = float(self.cfg.get("barge_echo_margin", 2.0))
+        if self.erl and win:
+            at = len(win) - 1 - self.echo_lag
+            near = win[max(0, at - 3):at + 4] or win[-1:]
+            echo = self.erl * max(near)
+        else:
+            echo = 0.25 * (max(win) if win else 0)
+        gate = margin * echo
+        noise = float(np.percentile(self.noise_hist, 20)) if len(self.noise_hist) >= 25 else 0.0
+        gate = max(gate, 3 * noise)
+        if self.caller_level:
+            gate = min(gate, max(0.5 * self.caller_level, 1.3 * echo if margin else 0.0, 3 * noise))
+        return max(int(floor), int(gate))
 
     def _discard_input(self) -> None:
         """Throw away what came in while we were talking: on the SL2100 trunk it is mostly our own echo."""
@@ -1837,6 +1916,7 @@ class CallSession:
             self.backlog_seg = self.seg.active
             self.barge_base = self.seg.voiced if self.seg.active else 0
             self.fresh_base = self.fresh_utts
+            self.reply_in = []
         if not self.in_turn:
             self.first_audio = loop.time()
         self.in_turn = True
@@ -1845,14 +1925,17 @@ class CallSession:
             for i in range(0, len(pcm), FRAME_BYTES):
                 if self.closed:
                     raise Hangup
-                self.writer.write(pack(KIND_AUDIO, pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")))
+                out = pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
+                self.out_win.append(int(np.sqrt(np.mean(np.frombuffer(out, dtype="<i2").astype(np.float32) ** 2))))
+                self.writer.write(pack(KIND_AUDIO, out))
                 await self.writer.drain()
                 if barge:
-                    self._drain_input(int(self.cfg.barge_rms))
+                    self._drain_input(int(self.cfg.barge_rms), gated=True)
                     if self._barged():
-                        LOG.info("caller spoke over the attendant (input peak %d, gate %d)", self.echo_peak,
-                                 self.gate_now)
+                        LOG.info("caller spoke over the attendant (input peak %d, gate %d, echo ratio %.3f at %d ms)",
+                                 self.echo_peak, self.gate_now, self.erl, self.echo_lag * FRAME_MS)
                         self.echo_peak = 0
+                        self.out_win.clear()
                         self.in_turn = False
                         return True
                 else:
@@ -1871,10 +1954,14 @@ class CallSession:
         await asyncio.sleep(int(self.cfg.echo_tail_ms) / 1000)
         if barge:
             # Keep the gate up briefly while the line echo dies away.
-            self._drain_input(int(self.cfg.barge_rms))
+            self._drain_input(int(self.cfg.barge_rms), gated=True)
             if self.echo_peak > self.gate_now // 2:
-                LOG.info("input while speaking: peak %d, gate %d", self.echo_peak, self.gate_now)
+                heard = sorted(self.reply_in)
+                LOG.info("input while speaking: peak %d, median %d, gate %d, echo ratio %.3f at %d ms",
+                         self.echo_peak, heard[len(heard) // 2] if heard else 0, self.gate_now, self.erl,
+                         self.echo_lag * FRAME_MS)
             self.echo_peak = 0
+            self.out_win.clear()
         else:
             self._discard_input()
             self.seg.reset()

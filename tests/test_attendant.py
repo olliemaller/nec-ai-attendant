@@ -1944,3 +1944,100 @@ def test_other_home_announces_chosen_stages(tmp_path):
     v = scripts[1][1]["variables"]
     assert v["home"] == "Home" and v["caller_name"] == "Sam" and v["message"] == "Call back please"
     assert len([p for p in posts if p[2] == ""]) == 4  # this home's own events are unchanged
+
+
+# ---- barge-in against the line's echo ----------------------------------------------------------------------
+
+class _Writer:
+    def __init__(self):
+        self.sent = []
+
+    def write(self, data):
+        self.sent.append(data)
+
+    async def drain(self):
+        pass
+
+
+def _reply_pcm(ms: int) -> bytes:
+    """Speech-like output: 300 ms words with 120 ms gaps."""
+    word, gap = voiced(300), silence(120)
+    out = b""
+    while len(out) < at.RATE * ms // 1000 * 2:
+        out += word + gap
+    return out
+
+
+def _scale(pcm: bytes, k: float) -> bytes:
+    return at.to_int16(np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768 * k)
+
+
+def _barge_run(echo_ratio: float, caller: bytes | None, caller_at_ms: int,
+               known_level: float = 0.0) -> tuple[bool, float]:
+    """Plays a 4 s reply while the line sends back its echo (40 ms late) plus, optionally, the caller."""
+    app, _ = make_app([], [])
+    app.cfg["barge_rms"] = 0
+    app.cfg["barge_echo_margin"] = 2.0
+
+    async def go():
+        s = at.CallSession(app, None, _Writer())
+        s.in_turn = False
+        s.caller_level = known_level
+        out = _reply_pcm(4000)
+        echo = np.frombuffer(silence(40) + out, dtype="<i2").astype(np.float64) * echo_ratio
+        line = echo
+        if caller is not None:
+            c = np.zeros_like(line)
+            seg = np.frombuffer(caller, dtype="<i2").astype(np.float64)
+            start = at.RATE * caller_at_ms // 1000
+            c[start:start + seg.size] = seg[:max(0, c.size - start)]
+            line = line + c
+        line_pcm = np.clip(line, -32768, 32767).astype("<i2").tobytes()
+
+        async def feed():
+            for f in frames(line_pcm):
+                s.frames.put_nowait(f)
+                await asyncio.sleep(at.FRAME_MS / 1000)
+
+        t = asyncio.ensure_future(feed())
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        barged = await s.play(out, barge=True, tail=False)
+        t.cancel()
+        return barged, (loop.time() - t0) * 1000
+
+    return asyncio.run(go())
+
+
+def test_echo_of_our_own_voice_never_barges():
+    barged, _ = _barge_run(0.12, None, 0)
+    assert not barged
+
+
+def test_a_caller_over_the_echo_barges_in_quickly():
+    # The caller about three times louder than the echo of our own voice: stops the reply within a second.
+    caller = _scale(voiced(1500), 18000)
+    barged, ms = _barge_run(0.12, caller, 1500)
+    assert barged and ms < 1500 + 1000
+
+
+def test_a_quiet_caller_we_have_heard_before_can_still_barge_in():
+    # About 1000 RMS (a mobile in a car), barely above our echo: once the call knows how loud this caller is,
+    # the gate comes down to meet them instead of waiting for them to shout.
+    caller = _scale(voiced(2000), 6000)
+    level = at.speech_level(caller)
+    barged, ms = _barge_run(0.12, caller, 1500, known_level=level)
+    assert barged and ms < 1500 + 1500
+    unknown, _ = _barge_run(0.12, caller, 1500)
+    assert barged or not unknown
+
+
+def test_noise_on_the_line_raises_the_gate():
+    app, _ = make_app([], [])
+    s = at.CallSession(app, None, _Writer())
+    rng = np.random.default_rng(1)
+    for _ in range(40):
+        s.frames.put_nowait(at.to_int16(rng.normal(0, 300, 160)))
+    s._drain_input(0)   # listening: learns the line noise
+    noise = float(np.percentile(s.noise_hist, 20))
+    assert s._echo_gate(0, 0) >= int(2.5 * noise) > 0
