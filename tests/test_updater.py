@@ -147,3 +147,27 @@ def test_unpack_refuses_odd_files(tmp_path):
 def test_only_https(monkeypatch):
     with pytest.raises(up.Failed):
         up.fetch("http://example.com/x")
+
+
+def test_unpacked_release_is_readable_by_the_service_users(tmp_path):
+    import io
+    import os
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, mode in (("dashboard/app.py", 0o600), ("install.sh", 0o700)):
+            data = b"x"
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), mode
+            tar.addfile(info, io.BytesIO(data))
+    (tmp_path / "r.tar.gz").write_bytes(buf.getvalue())
+    old = os.umask(0o077)
+    try:
+        up.unpack(tmp_path / "r.tar.gz", tmp_path / "x")
+    finally:
+        os.umask(old)
+    assert (tmp_path / "x").stat().st_mode & 0o777 == 0o755
+    assert (tmp_path / "x" / "dashboard").stat().st_mode & 0o777 == 0o755
+    assert (tmp_path / "x" / "dashboard" / "app.py").stat().st_mode & 0o777 == 0o644
+    assert (tmp_path / "x" / "install.sh").stat().st_mode & 0o777 == 0o755
