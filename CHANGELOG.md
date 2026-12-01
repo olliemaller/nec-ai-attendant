@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-01
+
+### Added
+
+- **Caller notes.** After an outside call the model writes a short note against the caller's number
+  from what they said; the next call from that number gets it as background. It never grants
+  anything (caller ID can be faked), instruction-like sentences are dropped, and the household can
+  edit (then it's never overwritten) or forget a note. Notes unused for a year are removed.
+- **How each number sounds.** The caller's speaking level, the line's echo and its delay, the noise
+  and how long they pause are saved per number and blended over calls, so barge-in and end of
+  speech start already tuned; new numbers start from what the line itself has taught it. A
+  remembered level only ever lowers the barge-in gate; it never marks speech as background.
+- **Rules the household approves.** A nightly review (`review_time`, 03:30) reads the day's calls
+  and suggests up to three rules, each with its reason and the calls behind it. Only approved rules
+  reach the attendant (at most 20), and rules about transfers, permissions, security or the house
+  are refused. The household can add its own rules.
+- API `/api/v1/learning/...` for the dashboard's Learning page; settings `learn_callers`,
+  `learn_lessons`, `review_time`. Notes and reviews use their own llama slot (`learn_slot`) so the
+  attendant's prompt cache stays warm, and a review waits for any live call to finish.
+
 ## [0.3.1] - 2026-12-01
 
 ### Changed

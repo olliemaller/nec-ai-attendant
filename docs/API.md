@@ -26,6 +26,20 @@ All JSON. Times ISO 8601 with offset.
         "after_hours_end":"HH:MM"}; PUT /api/settings (same keys, partial). 400 {"error"} for an
         unknown key, a bad value, or a voice the engine doesn't have (the error lists the voices it has);
         nothing is saved or applied when a PUT is refused.
+- GET  /api/v1/learning/callers -> [{"number","name","note","calls","first_seen","last_seen","edited":0|1}]
+        (newest first; notes the engine wrote after outside calls, or the household's own, edited=1)
+- PUT  /api/v1/learning/callers/{number} {"name","note"} -> the note, edited=1 (never overwritten by
+        the engine); DELETE /api/v1/learning/callers/{number} -> {"ok"} (forgets the note and how the
+        number sounds)
+- GET  /api/v1/learning/lessons?status=all|proposed|approved|rejected -> [{"id","text","reason",
+        "calls":[call ids],"status","source":"review|household","created_at","decided_at"}]
+- POST /api/v1/learning/lessons {"text"} -> the household's own rule, approved at once (400 for a rule
+        about transfers, permissions, security or the house, or past 20 approved rules)
+- PUT  /api/v1/learning/lessons/{id} {"status":"approved|rejected|proposed","text"} (either or both);
+        DELETE /api/v1/learning/lessons/{id}
+- POST /api/v1/learning/review -> {"suggested":[lessons]}: reads the calls since the last review (at
+        most 3 days) now; the engine also does this every night at review_time.
+  Settings learn_callers, learn_lessons (bool) and review_time ("HH:MM") are in /api/settings.
 - GET  /api/stats?days=30 -> {"per_day":[{"date","calls","messages","transfers"}],
         "avg_first_words_ms","avg_stt_ms","avg_llm_ms"}
 - WS   /api/events -> pushes {"type":"call_started|turn|call_ended|message","data":{...}}
