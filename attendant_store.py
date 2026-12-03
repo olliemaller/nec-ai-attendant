@@ -34,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -682,6 +682,21 @@ class Updates:
             return result
 
 
+# Ready-made test calls for the dashboard. {person} is filled in by the dashboard with a directory name.
+TEST_SCRIPTS: dict[str, dict[str, Any]] = {
+    "transfer": {"title": "Ask for someone", "caller": "outside",
+                 "lines": ["Hi, could I please speak to {person}?", "It's Sam Lee."]},
+    "transfer_named": {"title": "Ask for someone, giving a name", "caller": "outside",
+                       "lines": ["Hi, it's Sam Lee, could I please speak to {person}?"]},
+    "message": {"title": "Leave a message", "caller": "outside",
+                "lines": ["Hi, can I leave a message for {person}?",
+                          "It's Sam Lee, my number is 0491 570 156.",
+                          "Just let them know the parcel has arrived, thanks."]},
+    "question": {"title": "A general question", "caller": "outside",
+                 "lines": ["Hi there, who am I speaking with?", "Okay, thanks. Bye."]},
+}
+
+
 def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
              settings: Callable[[], dict[str, Any]], apply_settings: Callable[[dict[str, Any]], None],
              updates: Updates | None = None, voice: Any = None, engine: Any = None) -> Any:
@@ -992,7 +1007,35 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
             return bad("learning is off", 404)
         return web.json_response({"suggested": await engine.review_now()})
 
+    async def post_test_call(request: web.Request) -> web.Response:
+        if engine is None or not hasattr(engine, "test_call"):
+            return bad("not available", 404)
+        data = await body(request)
+        if not isinstance(data, dict):
+            return bad('body must be {"lines": ["..."], "caller": "outside"|"allowlisted"|"internal"}')
+        lines, caller = data.get("lines"), data.get("caller")
+        if lines is None and data.get("script") in TEST_SCRIPTS:
+            script = TEST_SCRIPTS[data["script"]]
+            lines, caller = list(script["lines"]), caller or script["caller"]
+        if isinstance(lines, list):
+            people = [n for n in (engine.cfg.get("directory") or {}).values() if not n.lower().startswith("the ")]
+            person = str(data.get("person") or (people[0] if people else "someone"))[:40]
+            lines = [x.replace("{person}", person) if isinstance(x, str) else x for x in lines]
+        try:
+            return web.json_response(await engine.test_call(
+                lines, str(caller or "outside"), str(data.get("extension", "")),
+                bool(data.get("after_hours", False))))
+        except ValueError as exc:
+            return bad(str(exc))
+        except RuntimeError as exc:
+            return bad(str(exc), 409)
+
+    async def get_test_scripts(_: web.Request) -> web.Response:
+        return web.json_response(TEST_SCRIPTS)
+
     app = web.Application(middlewares=[auth], client_max_size=256 * 1024)
+    app.router.add_get("/api/v1/test-call/scripts", get_test_scripts)
+    app.router.add_post("/api/v1/test-call", post_test_call)
     app.router.add_get("/api/v1/homes", get_homes)
     app.router.add_put("/api/v1/homes/{key}/token", put_home_token)
     app.router.add_post("/api/v1/restart", post_restart)

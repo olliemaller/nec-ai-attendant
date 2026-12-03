@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- **Test calls from the dashboard** (`POST /api/v1/test-call`). A scripted caller is played into the
+  attendant over its own AudioSocket port, so speech recognition, the model and the voice run as on a
+  real call, and every reply is measured. Nothing is done for real: no transfer is dialled, no message
+  saved, nothing announced, no house control sent, and the call log and learning are untouched.
+  Refused while a real call is in progress.
+- **One timing line per reply** in the log (and in the test-call report): how long the attendant waited
+  for the end of speech, how much later the words were ready, when the first sound went out, and so
+  how long the caller really waited. The old line always said 550 ms, even when the wait was longer.
+
+### Changed
+
+- **"Can I speak to Alex?" no longer goes to the model.** The attendant asks for the caller's name
+  straight away (or puts them through at once when it already has it), with exactly the same checks as
+  before. On real calls this took three model rounds and 3 to 4 seconds before the caller heard
+  anything. Messages, questions, after-hours calls and anything else still go to the model.
+  `fast_transfer` turns it off.
+- **Speech recognition starts at the caller's first pause** (`stt_early_ms`, 200 ms), so the words are
+  ready when the pause turns out to be the end of their turn.
+- **The attendant waits longer when the caller clearly hasn't finished** ("my phone number is", "and",
+  half a phone number), up to `turn_extend_ms` (1.2 s) more, instead of answering mid-sentence.
+- **The first words of a reply are spoken sooner.** The opening clause ("Sure thing,") goes to the
+  voice while the rest of the sentence is still being written (`first_clause`), and each sentence is
+  synthesised as soon as it's written rather than when the one before it finishes playing.
+
 ## [0.4.1] - 2026-12-01
 
 ### Fixed

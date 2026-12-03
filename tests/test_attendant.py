@@ -164,6 +164,7 @@ async def run_call(app, caller_audio: bytes, port_base: int, mode: str = "outsid
 def test_transfer_flow():
     async def go():
         app, seen = make_app([tool_call("transfer_call", {"extension": "103"})], ["Can I speak to Alex?"])
+        app.cfg["fast_transfer"] = False  # this test checks what the LLM is told
         res = await run_call(app, voiced(900) + silence(600), 29100)
         assert res == {"ATT_ACTION": "transfer", "ATT_DIAL": "PJSIP/103@nec-sl2100", "ATT_TARGET": "103",
                        "ATT_NAME": "Alex"}
