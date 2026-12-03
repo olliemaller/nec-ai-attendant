@@ -4,7 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.5.1] - 2026-12-03
+## [0.6.0] - 2026-12-03
+
+### Changed: stronger voice ID
+
+- **Longer challenge.** Six random words ("purple wombat seven four two nine", about four seconds) instead of
+  four: a short stretch of speech gave an unsteady voiceprint.
+- **Not like anyone else in the house.** The caller must sound closer to the person they say they are than to
+  every other enrolled household member, by `voice_margin` (0.05).
+- **A pass mark for each person.** Someone whose enrolment sentences matched each other closely must reach a
+  higher score (their consistency less 0.1, at most 0.7); `voice_threshold` is now the floor. The API's voice
+  summary gives each person's `pass_mark`.
+- **Answer straight away.** The challenge must be started within `voice_answer_within` (3.5 s), which makes
+  lining up a recording harder.
+- **PINs on the keypad only** unless `pin_spoken` is turned on: a PIN said aloud can be overheard.
+- **Messages from an unlisted number need the PIN too.** A voice alone reads messages only from a number on the
+  allowlist; house control always needs voice and PIN.
+- **Failed checks are announced:** a `voice_failed` Home Assistant event with the person's name and the number,
+  so an automation can tell the household.
+
+
 
 ### Fixed
 

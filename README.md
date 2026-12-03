@@ -32,7 +32,9 @@ the service never contacts the internet while it runs. The only network check is
 - **Call recording** through Asterisk MixMonitor, with automatic deletion after 90 days.
 - **Ignores tones, TV and its own echo**, and can be interrupted mid-sentence.
 - **Voice ID:** household members enrol by phone (six sentences); calling from outside, they repeat
-  random words to be recognised, then can hear their messages, and with a PIN control the house.
+  six random words straight away and must sound like themselves, by their own pass mark, and more like
+  themselves than anyone else in the house. Then they can hear their messages (from an unlisted number
+  only with their keypad PIN) and, with the PIN, control the house. Failed checks go to Home Assistant.
 - **More than one home:** house phones (and verified callers) can ask about or control another
   home's Home Assistant, and announce calls and messages there.
 - **Test calls** from the dashboard: a scripted caller runs through the whole call path and every
