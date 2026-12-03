@@ -26,8 +26,9 @@ def test_enrol_sentence_similarity():
 
 def test_challenge_phrase_and_check():
     phrase = vid.challenge_phrase()
-    colour, thing, d1, d2 = phrase.split()
-    assert colour in vid.COLOURS and thing in vid.THINGS and d1 in vid.DIGIT_WORDS and d2 in vid.DIGIT_WORDS
+    colour, thing, *digits = phrase.split()
+    assert colour in vid.COLOURS and thing in vid.THINGS and len(digits) == 4
+    assert all(d in vid.DIGIT_WORDS for d in digits)
     assert vid.challenge_ok("purple wombat seven four", "Purple wombat, 7 4.")
     assert vid.challenge_ok("purple wombat seven four", "um purple wombat seven four")
     assert not vid.challenge_ok("purple wombat seven four", "purple wombat seven")
@@ -217,7 +218,7 @@ def test_read_messages_only_theirs(tmp_path):
     enrol_alex(app)
     for for_person, msg in (("Alex", "Call the plumber back"), ("Sam", "Sam's dentist"), ("", "For anyone")):
         app.store.message(None, {"for_person": for_person, "caller_name": "Alex", "message": msg})
-    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex")
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex", allowlisted=True)
     res, _ = tool(app, info, "read_messages", {})
     texts = [m["message"] for m in res["messages"]]
     assert "Call the plumber back" in texts and "For anyone" in texts and "Sam's dentist" not in texts
@@ -290,7 +291,7 @@ def test_voice_check_passes_and_fails(tmp_path, monkeypatch):
 
 
 def test_pin_check_by_keypad_and_voice(tmp_path):
-    app = make_voice_app(tmp_path)
+    app = make_voice_app(tmp_path, pin_spoken=True)
     enrol_alex(app, pin="4729")
     calls = []
 
@@ -408,3 +409,103 @@ def test_three_wrong_codes_stop_the_set_up(tmp_path):
         assert app.voice.take_enrolment_code(wrong) == ""
     assert app.voice.public()["state"] == "failed" and app.voice.take_enrolment_code(code) == ""
     assert "tries" not in app.voice.public()
+
+
+# ---- stronger voice ID (0.6.0) ----
+def test_pass_mark_follows_how_consistent_the_enrolment_was():
+    assert vid.pass_mark(0.5, None) == 0.5
+    assert vid.pass_mark(0.5, 0.55) == 0.5    # a loose enrolment never goes below the floor
+    assert vid.pass_mark(0.5, 0.72) == 0.62
+    assert vid.pass_mark(0.5, 0.95) == 0.7    # and never above 0.7
+
+
+def test_messages_from_an_unlisted_number_also_need_the_pin(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex")
+    res, _ = tool(app, info, "read_messages", {})
+    assert res["ok"] is False and "no PIN" in res["error"]
+    app.voice.set_pin("Alex", "4729")
+    res, _ = tool(app, info, "read_messages", {})
+    assert res["ok"] and info.pending == "pin" and info.pending_args == {"then": "messages"}
+    info.pending, info.pin_ok = "", True
+    assert "messages" in tool(app, info, "read_messages", {})[0]
+
+
+def _check(app, monkeypatch, emb, answers, late=0.0):
+    monkeypatch.setattr(vid, "challenge_phrase", lambda rng=None: "purple wombat seven four two nine")
+    info = at.CallInfo("u9", caller="0491570157", mode="outside", call_id="c9")
+    s = session_for(app, info)
+    Script(s, answers)
+    if late:
+        inner = s._answer
+
+        async def slow(timeout):
+            await asyncio.sleep(late)
+            return await inner(timeout)
+
+        s._answer = slow
+
+    async def embed(pcm):
+        return emb
+
+    app.voice.embed = embed
+    events = []
+
+    async def ha_event(i, stage, **extra):
+        events.append((stage, extra))
+
+    app.ha_event = ha_event
+
+    async def go():
+        note = await s.voice_check(info, "Alex")
+        await asyncio.sleep(0)  # the alert is spawned
+        return note
+
+    return info, asyncio.run(go()), events
+
+
+def test_a_voice_closer_to_someone_else_in_the_house_fails(tmp_path, monkeypatch):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)
+    app.store.save_voiceprint("Sam", SOMEONE_ELSE.tolist(), "test.onnx", 6, 0.9)
+    between = np.zeros(512, dtype=np.float32)
+    between[0], between[1] = 0.8, 0.79   # close to Alex, but just as close to Sam
+    info, note, events = _check(app, monkeypatch, between, ["purple wombat 7 4 2 9"])
+    assert info.voice_person == "" and "failed" in note
+    assert app.store.voice_checks()[0]["detail"] == "sounded more like Sam"
+    assert events == [("voice_failed", {"person": "Alex"})]
+
+
+def test_the_pass_mark_is_per_person(tmp_path, monkeypatch):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)   # consistency 0.9: pass mark 0.7
+    middling = np.zeros(512, dtype=np.float32)
+    middling[0], middling[2] = 0.6, 0.8   # cosine 0.6 with Alex: over the 0.5 floor, under Alex's 0.7
+    info, _, _ = _check(app, monkeypatch, middling, ["purple wombat 7 4 2 9"])
+    assert info.voice_person == "" and app.store.voice_checks()[0]["detail"] == "voice didn't match"
+    alex = next(p for p in app.voice.summary()["people"] if p["person"] == "Alex")
+    assert alex["pass_mark"] == 0.7
+
+
+def test_a_slow_start_fails_like_a_recording_would(tmp_path, monkeypatch):
+    app = make_voice_app(tmp_path, voice_answer_within=0.2)
+    enrol_alex(app)
+    info, _, _ = _check(app, monkeypatch, ME, ["purple wombat 7 4 2 9"], late=2.5)  # the fake answer is 2 s long
+    assert info.voice_person == "" and app.store.voice_checks()[0]["detail"].startswith("answered after")
+
+
+def test_a_spoken_pin_is_ignored_unless_allowed(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="4729")
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex", call_id="c1")
+    s = session_for(app, info)
+    sc = Script(s, ["four seven two nine"])
+
+    async def listen_voice(timeout):
+        return b"\1\0" * 8000
+
+    s.listen = listen_voice
+    note = asyncio.run(s.pin_check(info, "turn on the lights", ""))
+    assert not info.pin_ok and "wrong" in note and "say it" not in sc.said[0].lower()
+    assert app.store.voice_checks()[0]["detail"] == "no PIN given"

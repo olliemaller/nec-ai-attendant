@@ -64,8 +64,8 @@ All JSON. Times ISO 8601 with offset.
         result. Applying an update stays a manual deploy. 400 for a body that isn't an object or a
         dashboard_version that isn't a version.
 
-- GET  /api/v1/voice -> {"enabled":true,"model","model_ok","model_error","threshold","dial",
-        "people":[{"person","extension","enrolled","enrolled_at","samples","consistency","pin_set","locked"}],
+- GET  /api/v1/voice -> {"enabled":true,"model","model_ok","model_error","threshold","margin","dial",
+        "people":[{"person","extension","enrolled","enrolled_at","samples","consistency","pass_mark","pin_set","locked"}],
         "enrolment": null | {"person","extension","dial","code","state":"waiting|in_call|done|failed|expired",
                              "done","total","expires_at"},
         "checks":[{"time","call_id","person","kind":"voice|pin|enrol","score","passed","detail"}]}
@@ -86,6 +86,7 @@ All JSON. Times ISO 8601 with offset.
         greeting, after_hours_greeting, recording_notice, pronunciations {"Word": "phonemes"},
         other_homes [{key, name, ha_url, agent_id?, announce_script?, announce_stages?}] (tokens are never
         part of settings), voice_threshold, voice_max_fails, voice_enrol_minutes, voice_enrol_dial,
+        voice_margin, voice_answer_within, pin_spoken,
         llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
         retention_days. Saved settings live in the engine's database and override the config file.
 - GET  /api/status also has "restart_needed": [setting names that wait for a restart] and "updater": bool.

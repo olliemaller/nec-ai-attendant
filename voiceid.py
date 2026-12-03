@@ -58,9 +58,19 @@ def similarity(expected: str, heard: str) -> float:
 
 
 def challenge_phrase(rng: secrets.SystemRandom | None = None) -> str:
-    """A random, never-recorded phrase such as "purple wombat seven four"."""
+    """A random, never-recorded phrase such as "purple wombat seven four two nine": about four seconds of speech,
+    enough for a steady voiceprint (two seconds wasn't), and 120,000 combinations."""
     rng = rng or secrets.SystemRandom()
-    return " ".join([rng.choice(COLOURS), rng.choice(THINGS), rng.choice(DIGIT_WORDS), rng.choice(DIGIT_WORDS)])
+    return " ".join([rng.choice(COLOURS), rng.choice(THINGS), *(rng.choice(DIGIT_WORDS) for _ in range(4))])
+
+
+def pass_mark(floor: float, consistency: float | None) -> float:
+    """The score a person's voice check must reach. Someone whose six enrolment sentences matched each other
+    closely gets a higher bar than the floor (a stranger has less room to scrape through); never above 0.7, so a
+    cold or a bad line doesn't lock them out."""
+    if consistency is None:
+        return floor
+    return round(max(floor, min(float(consistency) - 0.1, 0.7)), 3)
 
 
 def challenge_ok(expected: str, heard: str) -> bool:

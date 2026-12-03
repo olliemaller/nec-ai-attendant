@@ -125,6 +125,9 @@ DEFAULTS: dict[str, Any] = {
     "voice_enrol_minutes": 3,  # how long an Enrol press in the dashboard waits for the person's call
     "voice_enrol_dial": "900",  # what they dial from their own house phone to enrol
     "voice_max_fails": 3,  # failed voice or PIN checks per person in an hour before checks stop for that hour
+    "voice_margin": 0.05,  # the caller must sound this much closer to the person than to anyone else enrolled
+    "voice_answer_within": 3.5,  # seconds to start saying the challenge: a recording takes longer to line up
+    "pin_spoken": False,  # PINs are typed on the keypad; True also accepts one said aloud (anyone nearby hears it)
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -1364,6 +1367,16 @@ class Brain:
         if name == "read_messages":
             if not info.voice_person or self.app.store is None:
                 return {"ok": False, "error": "only for a caller the phone system has confirmed by voice"}, None
+            if not info.allowlisted and not info.pin_ok:
+                # From a number the household hasn't listed, a voice alone isn't enough to read messages.
+                voice = self.app.voice
+                if voice is None or not voice.has_pin(info.voice_person):
+                    return {"ok": False, "error": f"{info.voice_person} is calling from an unlisted number and has "
+                                                  "no PIN set, so messages can't be read on this call"}, None
+                if voice.locked(info.voice_person, "pin"):
+                    return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
+                info.pending, info.pending_args = "pin", {"then": "messages"}
+                return {"ok": True, "status": "the phone system is asking for their PIN"}, None
             return {"ok": True, "messages": self.app.messages_for(info.voice_person)}, None
         if name == "house_control":
             if info.mode != "internal" and not info.voice_person:
@@ -2639,7 +2652,8 @@ class CallSession:
         if kind == "verify":
             note = await self.voice_check(info, str(args.get("person", "")))
         elif kind == "pin":
-            note = await self.pin_check(info, str(args.get("request", "")), str(args.get("home", "")))
+            note = await self.pin_check(info, str(args.get("request", "")), str(args.get("home", "")),
+                                        str(args.get("then", "house")))
         else:
             return False
         self.history.append({"role": "system", "content": f"[note from the phone system, not the caller: {note}]"})
@@ -2647,49 +2661,73 @@ class CallSession:
         return await self._turn(info, loop.time())
 
     async def voice_check(self, info: CallInfo, person: str) -> str:
-        from voiceid import challenge_ok, challenge_phrase, cosine
+        from voiceid import challenge_ok, challenge_phrase, cosine, pass_mark
 
-        voice, store = self.app.voice, self.app.store
+        voice, store, cfg = self.app.voice, self.app.store, self.cfg
         voiceprint = store.voiceprint(person)
         if voiceprint is None:
             return f"{person} has no voice ID. Offer to take a message or put them through instead."
+        needed = pass_mark(float(cfg.voice_threshold), store.voice_people().get(person, {}).get("consistency"))
+        others = {p: v for p, v in store.voiceprints().items() if p != person}
+        loop = asyncio.get_running_loop()
         for attempt in range(2):
             phrase = challenge_phrase()
             await self.say(("To check it's you, please say these words after me. " if attempt == 0 else
                             "Let's try different words. ") + f"{phrase}.", barge=False)
+            asked = loop.time()
             utt = await self._answer(8)
             if utt is None:
                 continue
+            # When they started talking: the end of the utterance, less its length and the silence after it.
+            started = loop.time() - asked - len(utt) / (2 * RATE) - self.seg.last_silence_ms / 1000
+            late = started > float(cfg.get("voice_answer_within", 3.5))
             text, _ = await self._transcribe(utt)
             words_ok = challenge_ok(phrase, text)
             try:
-                score = cosine(await voice.embed(utt), voiceprint)
+                emb = await voice.embed(utt)
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("voice ID model failed: %s", exc)
                 return "the voice check isn't working right now. Offer to take a message instead."
-            passed = words_ok and score >= float(self.cfg.voice_threshold)
-            LOG.info("[%s] voice check %s: words %s, score %.3f -> %s", info.uuid[:8], person, words_ok, score,
-                     "pass" if passed else "fail")
-            store.log_voice_check(info.call_id, person, "voice", score, passed,
-                                  "ok" if passed else ("wrong words" if not words_ok else "voice didn't match"))
+            score = cosine(emb, voiceprint)
+            rival, rival_score = max(((p, cosine(emb, v)) for p, v in others.items()), key=lambda x: x[1],
+                                     default=("", None))
+            # Closer to someone else in the house than to the person they say they are: not them.
+            margin_ok = rival_score is None or score - rival_score >= float(cfg.get("voice_margin", 0.05))
+            passed = words_ok and not late and score >= needed and margin_ok
+            if passed:
+                detail = "ok"
+            elif not words_ok:
+                detail = "wrong words"
+            elif late:
+                detail = f"answered after {started:.1f} s"
+            elif not margin_ok:
+                detail = f"sounded more like {rival}"
+            else:
+                detail = "voice didn't match"
+            LOG.info("[%s] voice check %s: words %s, started %.1f s, score %.3f (needs %.3f, nearest other %s) -> %s",
+                     info.uuid[:8], person, words_ok, started, score, needed,
+                     "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail)
+            store.log_voice_check(info.call_id, person, "voice", score, passed, detail)
             if passed:
                 info.voice_person = person
                 info.flags.append("voice_verified")
                 return (f"voice check passed: the caller is {person}. Tell them briefly, then help with what they "
                         "asked for.")
             if words_ok:
-                break  # the words were right but the voice wasn't: no second go
+                break  # the words were right but the voice or timing wasn't: no second go
         info.flags.append("voice_failed")
+        self.app.spawn(self.app.ha_event(info, "voice_failed", person=person))
         return (f"the voice check failed, so you can't confirm the caller is {person}. Don't read messages or "
                 "control anything; offer to take a message or put them through.")
 
-    async def pin_check(self, info: CallInfo, request: str, home: str) -> str:
+    async def pin_check(self, info: CallInfo, request: str, home: str, then: str = "house") -> str:
         from voiceid import check_pin, spoken_digits
 
         voice, store, person = self.app.voice, self.app.store, info.voice_person
         stored = store.pin_hash(person) or ""
-        await self.say("Please type your PIN on the keypad, then the hash key. Or say it one digit at a time.",
-                       barge=False)
+        spoken = bool(self.cfg.get("pin_spoken", False))
+        await self.say("Please type your PIN on the keypad, then the hash key." +
+                       (" Or say it one digit at a time." if spoken else ""), barge=False)
         self._fresh_input()
         self.digits.clear()
         pin, loop = "", asyncio.get_running_loop()
@@ -2700,7 +2738,7 @@ class CallSession:
                 pin = re.sub(r"\D", "", typed.split("#")[0])
                 break
             utt = await self.listen(1.0)
-            if utt is not None:
+            if utt is not None and spoken:
                 text, _ = await self._transcribe(utt)  # never logged: it holds the PIN
                 pin = spoken_digits(text)
                 break
@@ -2714,6 +2752,9 @@ class CallSession:
             return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
                     ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
         info.pin_ok = True
+        if then == "messages":
+            return (f"PIN correct. read_messages result: {json.dumps(self.app.messages_for(person))}. "
+                    "Read them to the caller.")
         result = await self.app.ha_converse(info, request, home=home) if home not in ("", "here") \
             else await self.app.ha_converse(info, request)
         return f"PIN correct. house_control result for {request!r}: {json.dumps(result)}. Tell the caller."
@@ -2981,6 +3022,8 @@ class VoiceControl:
         LOG.info("voice ID: PIN %s for %s", "set" if pin else "removed", person)
 
     def summary(self) -> dict[str, Any]:
+        from voiceid import pass_mark
+
         stored = self.store.voice_people()
         people = []
         for person, ext in self.people().items():
@@ -2988,9 +3031,12 @@ class VoiceControl:
             people.append({"person": person, "extension": ext, "enrolled": bool(row.get("enrolled")),
                            "enrolled_at": row.get("enrolled_at"), "samples": row.get("samples", 0),
                            "consistency": row.get("consistency"), "pin_set": bool(row.get("pin_set")),
+                           "pass_mark": pass_mark(float(self.cfg.voice_threshold), row.get("consistency"))
+                           if row.get("enrolled") else None,
                            "locked": self.locked(person, "voice") or self.locked(person, "pin")})
         return {"enabled": True, "model": self.model.name, "model_ok": self.model.load(),
                 "model_error": self.model.error, "threshold": float(self.cfg.voice_threshold),
+                "margin": float(self.cfg.get("voice_margin", 0.05)),
                 "dial": str(self.cfg.voice_enrol_dial), "people": people, "enrolment": self.public(),
                 "checks": self.store.voice_checks(20)}
 

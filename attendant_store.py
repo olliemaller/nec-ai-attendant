@@ -34,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -155,6 +155,9 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "voice_max_fails": ("voice_max_fails", int),
     "voice_enrol_minutes": ("voice_enrol_minutes", int),
     "voice_enrol_dial": ("voice_enrol_dial", "dial"),
+    "voice_margin": ("voice_margin", float),
+    "voice_answer_within": ("voice_answer_within", float),
+    "pin_spoken": ("pin_spoken", bool),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),
@@ -169,6 +172,7 @@ WHISPER_MODELS = ("large-v3-turbo", "large-v3", "distil-large-v3", "medium.en", 
 # The same ranges the dashboard's settings form allows.
 LIMITS = {"barge_rms": (0, 32767), "barge_echo_factor": (0.0, 10.0), "max_call_seconds": (30, 3600),
           "voice_threshold": (0.2, 0.95), "voice_max_fails": (1, 10), "voice_enrol_minutes": (1, 15),
+          "voice_margin": (0.0, 0.3), "voice_answer_within": (1.0, 10.0),
           "llm_slot": (-1, 15), "tts_speed": (0.7, 1.3), "retention_days": (7, 3650)}
 EXT_RE = re.compile(r"\d{2,6}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
