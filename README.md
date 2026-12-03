@@ -21,8 +21,10 @@ Everything runs on your own hardware. Speech-to-text (faster-whisper), the langu
 the service never contacts the internet while it runs. The only network check is the
 "Check for updates" button in the dashboard.
 
-- **Answers on the first ring** and streams its reply, so callers hear it start talking in
-  1.5 to 2.5 seconds.
+- **Answers on the first ring** and keeps the waits short: it starts transcribing at the caller's
+  first pause, speaks the first words of a reply while the rest is still being written, and
+  answers "Can I speak to Alex?" without waiting for the model. It waits a little longer when the
+  caller clearly hasn't finished ("my number is...").
 - **Puts people through** only to house extensions in your directory, and asks unknown callers
   their name first.
 - **Takes messages** with a callback number, stored in SQLite and sent to Home Assistant.
@@ -33,6 +35,8 @@ the service never contacts the internet while it runs. The only network check is
   random words to be recognised, then can hear their messages, and with a PIN control the house.
 - **More than one home:** house phones (and verified callers) can ask about or control another
   home's Home Assistant, and announce calls and messages there.
+- **Test calls** from the dashboard: a scripted caller runs through the whole call path and every
+  reply is timed, with nothing transferred, saved or announced.
 - **HTTP API** for the [dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard)
   and the [ha-nec-pbx](https://github.com/olliemaller/ha-nec-pbx) Home Assistant integration.
 
@@ -108,6 +112,8 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `record_calls`, `retention_days` | Recording on or off, and how long recordings are kept. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
 | `learn_callers`, `learn_lessons`, `review_time` | What it learns between calls (see above). |
+| `fast_transfer`, `first_clause` | Answer "Can I speak to Alex?" without the model; speak a reply's first words early. |
+| `stt_early_ms`, `turn_extend_ms` | Start transcribing at the first pause (200 ms); wait up to 1.2 s more when the caller sounds unfinished. |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 
 The API and the Home Assistant events are described in [docs/API.md](docs/API.md).
