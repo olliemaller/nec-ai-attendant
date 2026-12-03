@@ -97,6 +97,8 @@ DEFAULTS: dict[str, Any] = {
     "didnt_catch": "Sorry, I didn't quite catch that. Could you say it again?",
     # Said straight away when a transfer needs an unknown caller's name, instead of another LLM round.
     "ask_name_prompt": "No worries. Can I grab your name first?",
+    # Said straight away when a message can't be saved yet because the caller hasn't said what it is.
+    "ask_message_prompt": "Sure. What would you like me to pass on?",
     "fallback_prompt": "Sorry, I'm having a bit of trouble, so I'll ring the house for you now.",
     "tool_acks": {"take_message": "Sure, one moment.", "house_control": "Let me check."},
     "silence_prompt": "Hello? Are you still there?",
@@ -217,6 +219,9 @@ DEFAULTS: dict[str, Any] = {
 
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
 NAME_FIRST = "Ask the caller's name first, then call transfer_call again with caller_name as they said it."
+# The message refusal that only needs the message itself: answered with ask_message_prompt, no extra LLM round.
+MESSAGE_FIRST = ("Not saved: the message must be what the caller actually said. Ask them what their message is, "
+                 "then use their own words.")
 PROMISE = re.compile(r"\b((put|get)(ting)? you through|transfer(ring)? you|connect(ing)? you)\b[^?]*$", re.I | re.M)
 # Says a message is (or will be) passed on: only true once take_message has succeeded on this call.
 MESSAGE_CLAIM = re.compile(
@@ -1400,8 +1405,7 @@ class Brain:
                 return {"ok": False, "error": "Not saved: the caller hasn't said that name. Ask them for their "
                                               "name and use it exactly as they said it."}, None
             if not grounded(msg, info.heard):
-                return {"ok": False, "error": "Not saved: the message must be what the caller actually said. "
-                                              "Ask them what their message is, then use their own words."}, None
+                return {"ok": False, "error": MESSAGE_FIRST}, None
             if for_person and not self.known_person(for_person):
                 names = ", ".join(v for v in self.cfg.directory.values() if not v.lower().startswith("the "))
                 return {"ok": False, "error": f"Not saved: '{for_person}' isn't in the household. It must be "
@@ -1557,7 +1561,7 @@ class Brain:
             # (and don't save the same message twice), and llama's prompt cache keeps matching.
             commit({"tool_calls": calls})
             final: str | None = None
-            any_ok = name_first = False
+            any_ok = name_first = message_first = False
             for call in calls:
                 fn = call.get("function") or {}
                 name = str(fn.get("name") or "")
@@ -1576,6 +1580,7 @@ class Brain:
                     result, say = await self.tool(info, name, args)
                 any_ok = any_ok or bool(result.get("ok"))
                 name_first = name_first or result.get("error") == NAME_FIRST
+                message_first = message_first or result.get("error") == MESSAGE_FIRST
                 self.app.log_turn(info, "tool", say or "", tool=name, args=args, result=result)
                 tool_msg = {"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps(result)}
                 messages.append(tool_msg)
@@ -1605,6 +1610,12 @@ class Brain:
                 # round (seconds of silence) for the model to say the same thing.
                 if not any(x.endswith("?") for x in said[before:]):
                     await speak(str(cfg.ask_name_prompt), trusted=True)
+                commit()
+                return " ".join(said), False
+            if message_first and not any_ok and cfg.get("ask_message_prompt"):
+                # The same for a message saved before the caller said it: ask for it now, in a fixed line.
+                if not any(x.endswith("?") for x in said[before:]):
+                    await speak(str(cfg.ask_message_prompt), trusted=True)
                 commit()
                 return " ".join(said), False
             # After a round where every tool failed, make the model talk to the caller instead of retrying
@@ -3676,7 +3687,7 @@ def fixed_phrases(cfg: Config) -> list[str]:
     fixed = [*greetings, *personal, cfg.transfer_failed_prompt, cfg.silence_prompt,
              cfg.filler, cfg.silence_goodbye, "Sorry, I need to end the call now. Goodbye.", cfg.didnt_catch,
              cfg.fallback_prompt, "Thanks for calling. Goodbye.", "Sorry, could you say that again?",
-             cfg.get("ask_name_prompt"), cfg.deflect_reply, cfg.abuse_reply, cfg.emergency_reply,
+             cfg.get("ask_name_prompt"), cfg.get("ask_message_prompt"), cfg.deflect_reply, cfg.abuse_reply, cfg.emergency_reply,
              cfg.presence_reply, cfg.strikes_goodbye, cfg.blocked_goodbye, cfg.busy_goodbye, cfg.turns_goodbye,
              *(cfg.get("tool_acks") or {}).values(),
              *(f"Putting you through to {name} now." for name in cfg.directory.values()),

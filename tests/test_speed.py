@@ -317,3 +317,13 @@ def test_test_call_api():
     assert (ok, own, bad, busy, noauth) == (200, 200, 400, 409, 401)
     assert eng.asked[0] == (["Hi, could I please speak to Alex?", "It's Sam Lee."], "outside", "", False)
     assert eng.asked[1] == (["Is Alex there?"], "internal", "103", False)
+
+
+def test_a_message_saved_too_early_asks_for_it_without_another_llm_round():
+    app, seen = make_app([tool_call("take_message", {"caller_name": "Sam", "message": "the parcel has arrived"})], [])
+    info = at.CallInfo("m", caller="0491570157", heard=["Hi, it's Sam, can I leave a message for Alex?"])
+    history = [{"role": "user", "content": info.heard[0]}]
+    text, done = asyncio.run(app.brain.respond(info, history))
+    assert text == app.cfg["ask_message_prompt"] and not done
+    assert len(seen) == 1 and not info.saved  # one LLM round, nothing saved
+    assert app.cfg["ask_message_prompt"] in at.fixed_phrases(app.cfg)

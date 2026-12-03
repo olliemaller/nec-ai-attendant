@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-03
+
+### Fixed
+
+- **A message saved before the caller had said it** no longer gets an awkward extra model round ("I need
+  to take down the message exactly as you say it…"). The attendant now asks straight away, in a fixed,
+  pre-spoken line: "Sure. What would you like me to pass on?" (`ask_message_prompt`).
+
 ## [0.5.0] - 2026-12-03
 
 ### Added
