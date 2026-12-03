@@ -101,6 +101,22 @@ All JSON. Times ISO 8601 with offset.
         it against the release's SHA256SUMS, backs up, installs, restarts and checks the new version
         answers; on any failure it puts the previous version back.
 
+- GET  /api/v1/test-call/scripts -> {name: {"title", "caller", "lines": [...]}}: ready-made test calls;
+        "{person}" in a line is filled in with a person from the directory.
+- POST /api/v1/test-call {"script": name} | {"lines": ["...", ...] (1 to 8, up to 200 characters each),
+        "caller": "outside"|"allowlisted"|"internal", "extension"?, "person"?, "after_hours"?: bool}
+        -> {"caller", "extension", "after_hours", "seconds",
+            "lines": [{"said", "answered_after_ms"}],   (from the end of each line to the attendant's first sound)
+            "replies": [{"caller", "reply", "path": "llm"|"fast: asked name"|"fast: put through",
+                         "waited_ms", "stt_ms", "early_stt", "first_words_ms", "first_audio_ms",
+                         "caller_waited_ms"}],
+            "outcome": {"action", "target", "name", "caller_name"}, "flags", "transcript": [{"role", "text"}]}
+        Runs the whole call path inside the engine: the lines are spoken with the attendant's voice into its
+        own AudioSocket port, so Whisper, the LLM and the voice run as on a real call. Nothing is done: no
+        transfer is dialled, no message saved, nothing announced in Home Assistant, no house control sent, and
+        the call log, caller notes and learning are untouched. Takes about 10 s per line. 409 while a real call
+        or another test call is in progress; 400 for bad lines.
+
 Offline: during normal running nothing contacts Hugging Face or the internet (HF_HUB_OFFLINE,
 TRANSFORMERS_OFFLINE, HF_HUB_DISABLE_TELEMETRY, DO_NOT_TRACK are set in code and in the service
 env; models are only loaded from local files). The engine logs "offline: ok (local models: ...)"

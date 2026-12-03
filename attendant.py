@@ -152,6 +152,15 @@ DEFAULTS: dict[str, Any] = {
     # this call (0.2 = 14 dB down) isn't the caller. 0 turns the check off.
     "background_ratio": 0.2,
     "silence_end_ms": 550,
+    # Speed: Whisper starts on what the caller said at their first pause of stt_early_ms, so the words are ready
+    # when the pause turns out to be the end (0 = off). When those words are clearly unfinished ("my number
+    # is", "and", half a phone number) the attendant waits up to turn_extend_ms longer before answering.
+    "stt_early_ms": 200,
+    "turn_extend_ms": 1200,
+    # "Can I speak to Alex?" is answered without the LLM: put through, or asked for their name first.
+    "fast_transfer": True,
+    # The first words of a reply ("Sure thing,") are spoken while the rest of the sentence is still written.
+    "first_clause": True,
     # Quiet pause before the greeting. The phone system connects the outside line a moment after
     # FreePBX answers, so speaking at once clips the first word ("Hi").
     "greeting_lead_ms": 800,
@@ -421,6 +430,7 @@ def config_problems(cfg: Config) -> list[str]:
     for key in ("max_call_seconds", "no_speech_timeout", "max_turns", "max_strikes", "max_calls_per_hour",
                 "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
                 "silence_end_ms", "min_speech_ms", "max_utterance_ms", "echo_tail_ms", "barge_min_ms",
+                "stt_early_ms", "turn_extend_ms",
                 "barge_echo_margin",
                 "tts_gap_ms", "greeting_lead_ms", "retention_days", "api_port", "audiosocket_port", "agi_port"):
         value = cfg.get(key)
@@ -527,6 +537,76 @@ def split_sentences(text: str) -> list[str]:
     return [p.strip() for p in re.split(r"(?<=[.!?;])\s+", text) if p.strip()]
 
 
+# ---- the transfer fast path: "Can I speak to Alex?" needs no LLM round ----
+TRANSFER_ASK = re.compile(
+    r"\b(speak|talk|chat)\s+(to|with)\b|\bput (me )?through\b|\btransfer\b|\bconnect (me )?(to|with)\b"
+    r"|\bis\s+\w+\s+(there|around|available|in|free|about)\b|\bget\s+\w+\s+(on the phone|for me)\b", re.I)
+# A message, a question about someone, or a call back is the LLM's job, not a transfer.
+NOT_TRANSFER = re.compile(r"\bmessage\b|\bnote\b|\btell (him|her|them)\b|\bpass (it|this|that) on\b"
+                          r"|\bcall (me )?back\b|\bdon'?t\b|\bnot\b|\bwhen\b|\bwhere\b|\bwhy\b", re.I)
+NAME_INTRO = re.compile(r"\b(?:it'?s|this is|my name is|my name'?s|name'?s|i'?m|i am)\s+"
+                        r"([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+)?)")
+NOT_A_NAME = {"i", "calling", "wondering", "just", "looking", "after", "trying", "hoping", "here", "fine", "good",
+              "ringing", "sorry", "well", "okay", "ok", "great", "not", "the", "a", "on", "in", "with"}
+ANSWER_LEAD = re.compile(r"^\s*(?:(?:yeah|yep|yes|sure|oh|um|uh|hi|hello|hey|of course|no worries)[,.!]?\s+)*"
+                         r"(?:it'?s|this is|my name is|my name'?s|name'?s|i'?m|i am|it is)?\s*", re.I)
+
+
+def transfer_request(text: str, directory: dict[str, str]) -> str:
+    """The extension when the caller simply asks to be put through to one person in the directory, else ''."""
+    if not TRANSFER_ASK.search(text) or NOT_TRANSFER.search(text):
+        return ""
+    hits = {ext for ext, name in directory.items()
+            if not name.lower().startswith("the ") and re.search(rf"\b{re.escape(name)}\b", text, re.I)}
+    return hits.pop() if len(hits) == 1 else ""
+
+
+def name_from(text: str, skip: str = "") -> str:
+    """The caller's own name when they gave it in passing ("... it's Sam from the footy club"), else ''."""
+    for m in NAME_INTRO.finditer(text):
+        words = [w for w in m.group(1).split() if w.lower() not in NOT_A_NAME]
+        name = " ".join(words)
+        if name and name.lower() != skip.lower():
+            return name
+    return ""
+
+
+def name_answer(text: str) -> str:
+    """The name in a short answer to "Can I grab your name?" ("Sam.", "It's Sam Lee"), else ''."""
+    if "?" in text:
+        return ""
+    rest = re.sub(r"[.!,]+$", "", ANSWER_LEAD.sub("", text.strip(), count=1)).strip()
+    words = rest.split()
+    if not 1 <= len(words) <= 3 or not all(re.fullmatch(r"[A-Za-z'-]+", w) for w in words):
+        return ""
+    if words[0].lower() in NOT_A_NAME or words[0].lower() in STOPWORDS:
+        return ""
+    return " ".join(w[:1].upper() + w[1:] for w in words)
+
+
+# ---- end of turn: words that show the caller hasn't finished ----
+UNFINISHED_WORDS = {"and", "or", "but", "so", "because", "cause", "the", "a", "an", "my", "his", "her", "their",
+                    "our", "your", "is", "are", "was", "to", "for", "of", "with", "from", "at", "on", "in", "um",
+                    "uh", "er", "erm", "like", "it's", "its", "number", "name", "called", "about", "that", "if",
+                    "then", "which", "it", "me"}
+
+
+def unfinished(text: str) -> bool:
+    """True when a transcript clearly stops mid-sentence, so the caller is probably still going."""
+    t = text.strip()
+    if not t or t.endswith("?"):
+        return False
+    if re.search(r"(,|\.\.\.|…|-)\s*$", t):
+        return True
+    bare = t.rstrip(".!").strip()
+    last = bare.split()[-1].lower().strip(",") if bare else ""
+    if last in UNFINISHED_WORDS:
+        return True
+    run = re.search(r"((?:\d[\s-]?){1,12})$", bare)
+    digits = re.sub(r"\D", "", run.group(1)) if run else ""
+    return 0 < len(digits) < 8 and bool(re.search(r"\b(number|mobile|phone|on|is|it's)\b", t, re.I))
+
+
 @dataclass
 class CallInfo:
     uuid: str
@@ -559,6 +639,9 @@ class CallInfo:
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
     pending: str = ""  # a scripted step to run after this turn: "verify" or "pin"
     pending_args: dict[str, Any] = field(default_factory=dict)
+    test: bool = False  # a test call from the dashboard: nothing is saved, announced, transferred or changed
+    fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
+    timings: list[dict[str, Any]] = field(default_factory=list)  # one entry per reply: what the caller waited for
 
 
 class Hangup(Exception):
@@ -577,6 +660,7 @@ class Segmenter:
         self.base_end = self.end_frames
         self.max_frames = max(self.end_frames + 1, max_ms // FRAME_MS)
         self.preroll: collections.deque[bytes] = collections.deque(maxlen=10)
+        self.last_silence_ms = 0
         # The caller's own pauses inside a sentence: someone who speaks slowly, searches for words or reads a
         # number out gets more time before we decide they've finished (up to twice silence_end_ms).
         self.pauses: collections.deque[int] = collections.deque(maxlen=40)
@@ -594,6 +678,7 @@ class Segmenter:
         self.run = 0
         self.silence = 0
         self.frames = 0
+        self.hold = False   # set by the listener: don't end on silence yet (early transcript pending, or unfinished)
 
     @property
     def barge(self) -> bool:
@@ -630,8 +715,9 @@ class Segmenter:
             self.silence = 0
         else:
             self.silence += 1
-        if self.silence >= self.end_frames or self.frames >= self.max_frames:
+        if (self.silence >= self.end_frames and not self.hold) or self.frames >= self.max_frames:
             done, enough = bytes(self.buf), self.voiced >= self.min_frames
+            self.last_silence_ms = self.silence * FRAME_MS   # how long we really waited before deciding
             self.reset()
             return done if enough else None
         return None
@@ -1209,6 +1295,11 @@ class Brain:
                         # Hand over every complete sentence of what may be spoken; keep the unfinished tail.
                         pending = visible_text(content)[handed:]
                         m = re.search(r"^(.*[.!?])(\s+)", pending, flags=re.S)
+                        if not m and not handed and self.cfg.get("first_clause", True):
+                            # Speak the opening words ("Sure thing,") while the rest of the sentence is written:
+                            # synthesising a whole long first sentence was most of the wait before the caller
+                            # heard anything.
+                            m = re.search(r"^(\s*[^\s,.!?]+(?:\s+[^\s,.!?]+){1,7},)(\s+)(?=\S)", pending)
                         if m:
                             await on_sentence(m.group(1).strip())
                             handed += m.end()
@@ -1811,6 +1902,12 @@ class CallSession:
         self.info: CallInfo | None = None
         self.caller_level = 0.0    # the loudest the caller's own (transcribed) speech has been on this call
         self.tones = ToneDetector() if self.cfg.get("tone_filter", True) else None
+        # Early transcription: (voiced frames, task) started at the caller's first pause; utt_spec is the one
+        # that matches the utterance listen() just returned, so its words are (nearly) ready.
+        self.spec: tuple[int, asyncio.Task[tuple[str, bool]]] | None = None
+        self.utt_spec: asyncio.Task[tuple[str, bool]] | None = None
+        self.extended = False      # this utterance is being given extra time because it sounded unfinished
+        self.pre: dict[str, asyncio.Task[bytes]] = {}  # sentences already being synthesised, before their turn
 
     def _tone(self, frame: bytes) -> bool:
         """True while the line carries a steady tone: it never counts as the caller speaking or barging in."""
@@ -2021,6 +2118,21 @@ class CallSession:
             LOG.exception("speech synthesis failed for %r", text)
             return b""
 
+    def _synth_task(self, part: str) -> asyncio.Task[bytes]:
+        return self.pre.pop(part, None) or asyncio.create_task(self._synth(part))
+
+    def prefetch(self, text: str) -> None:
+        """Start synthesising a reply's sentences as soon as they are written, so each one is ready by the time the
+        one before it has played (the TTS lock keeps them in order)."""
+        for part in split_sentences(clean_for_speech(text)):
+            if part not in self.pre:
+                self.pre[part] = asyncio.create_task(self._synth(part))
+
+    def _drop_prefetched(self) -> None:
+        for task in self.pre.values():
+            task.cancel()
+        self.pre.clear()
+
     async def say(self, text: str, barge: bool = True, tail: bool = True) -> bool:
         """Speaks text sentence by sentence (the next one is synthesised while this one plays).
 
@@ -2029,12 +2141,12 @@ class CallSession:
         parts = split_sentences(clean_for_speech(text))
         if not parts:
             return False
-        nxt: asyncio.Task[bytes] | None = asyncio.create_task(self._synth(parts[0]))
+        nxt: asyncio.Task[bytes] | None = self._synth_task(parts[0])
         try:
             for i, part in enumerate(parts):
                 assert nxt is not None
                 pcm = await nxt
-                nxt = asyncio.create_task(self._synth(parts[i + 1])) if i + 1 < len(parts) else None
+                nxt = self._synth_task(parts[i + 1]) if i + 1 < len(parts) else None
                 if not pcm:
                     continue
                 if await self.play(pcm, barge, tail=False):
@@ -2048,26 +2160,67 @@ class CallSession:
         return False
 
     async def listen(self, timeout: float) -> bytes | None:
+        self.utt_spec = None
         if self.ready:
+            self.seg.last_silence_ms = 0  # heard while we were talking: nobody waited for it
             return self.ready.pop(0)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        while True:
-            wait = 1.0 if self.seg.active else deadline - loop.time()
-            if wait <= 0:
-                return None
-            try:
-                frame = await asyncio.wait_for(self.frames.get(), timeout=wait)
-            except asyncio.TimeoutError:
-                if self.seg.active:
-                    continue
-                return None
-            if frame is None:
-                raise Hangup
-            tone = self._tone(frame)
-            utt = self.seg.feed(b"\0" * FRAME_BYTES if tone else frame, not tone)
-            if utt:
-                return utt
+        self.spec, self.extended, self.seg.hold = None, False, False
+        try:
+            while True:
+                wait = 1.0 if self.seg.active else deadline - loop.time()
+                if wait <= 0:
+                    return None
+                try:
+                    frame = await asyncio.wait_for(self.frames.get(), timeout=wait)
+                except asyncio.TimeoutError:
+                    if self.seg.active:
+                        continue
+                    return None
+                if frame is None:
+                    raise Hangup
+                tone = self._tone(frame)
+                spec = self.spec
+                utt = self.seg.feed(b"\0" * FRAME_BYTES if tone else frame, not tone)
+                if utt:
+                    # The early transcript is only good when no speech came after it was started.
+                    self.utt_spec = spec[1] if spec is not None else None
+                    return utt
+                self._early_stt()
+                if self.spec is not None and not self.spec[1].done():
+                    await asyncio.sleep(0)  # let Whisper's result land even when frames are queued up
+        finally:
+            self.spec, self.seg.hold = None, False
+
+    def _early_stt(self) -> None:
+        """At the caller's first pause, start Whisper on what they've said so far. Until it answers the segmenter
+        holds the utterance open (Whisper is needed either way); if it sounds unfinished, it waits a bit longer."""
+        seg, cfg = self.seg, self.cfg
+        early = int(cfg.get("stt_early_ms", 0) or 0) // FRAME_MS
+        if not early or not seg.active or seg.voiced < seg.min_frames:
+            return
+        if seg.silence == 0:  # they're talking again: what was started covers only part of it
+            self.spec, seg.hold = None, False
+            return
+        if self.spec is None and seg.silence >= early:
+            self.spec = (seg.voiced, asyncio.create_task(self._transcribe(bytes(seg.buf))))
+        if self.spec is None:
+            return
+        task = self.spec[1]
+        extend = int(cfg.get("turn_extend_ms", 0) or 0) // FRAME_MS
+        if not task.done():
+            # Never hold on for ever if Whisper is slow: after the normal wait plus the extension, end anyway.
+            seg.hold = seg.silence < seg.end_frames + max(extend, 25)
+            return
+        text = task.result()[0] if not task.cancelled() else ""
+        if extend and text and unfinished(text) and seg.silence < seg.end_frames + extend:
+            if not self.extended:
+                self.extended = True
+                LOG.info("caller sounds unfinished (%r): waiting a little longer", text[-40:])
+            seg.hold = True
+        else:
+            seg.hold = False
 
     async def _transcribe(self, pcm: bytes) -> tuple[str, bool]:
         stt = self.app.stt
@@ -2105,7 +2258,81 @@ class CallSession:
         else:
             self.history.pop()
 
-    async def _turn(self, info: CallInfo, t1: float) -> bool:
+    def _record_timing(self, info: CallInfo, timing: dict[str, Any] | None, reply: str, path: str,
+                       first_words: float | None) -> None:
+        """One log line per reply with everything the caller waited through, and the same in info.timings."""
+        if timing is None:
+            return
+        t_end = timing.pop("t_end", 0.0)
+        audio = self.first_audio - t_end if self.first_audio >= t_end else None
+        waited = timing.get("waited_ms") or 0
+        timing.update({"reply": reply, "path": path,
+                       "first_words_ms": round(first_words * 1000) if first_words is not None else None,
+                       "first_audio_ms": round(audio * 1000) if audio is not None else None,
+                       "caller_waited_ms": waited + round(audio * 1000) if audio is not None else None})
+        info.timings.append(timing)
+        LOG.info("[%s] timing (%s): end of speech after %d ms of silence, words ready %d ms later%s, reply's first "
+                 "audio %s after that, so the caller waited %s", info.uuid[:8], path, waited, timing["stt_ms"],
+                 " (started early)" if timing.get("early_stt") else "",
+                 f"{audio:.2f} s" if audio is not None else "-",
+                 f"{timing['caller_waited_ms'] / 1000:.2f} s" if timing["caller_waited_ms"] is not None else "-")
+
+    async def _fast_transfer(self, info: CallInfo, text: str, timing: dict[str, Any]) -> bool | None:
+        """"Can I speak to Alex?" without an LLM round: put them through, or ask their name first.
+
+        Returns None to let the LLM answer, False when we asked for their name, True when the call is being put
+        through. Every rule still applies: the transfer goes through Brain.tool exactly as the LLM's would."""
+        cfg = self.cfg
+        if not cfg.get("fast_transfer", True) or info.pending or info.voice_person:
+            info.fast_target = ""
+            return None
+        ext, answering = transfer_request(text, cfg.directory), False
+        if not ext and info.fast_target:
+            ext, answering = info.fast_target, True  # this should be their name, after we asked for it
+        info.fast_target = ""
+        if not ext:
+            return None
+        brain = self.app.brain
+        if answering:
+            name = name_answer(text)
+            if not name:
+                return None  # not just a name: the LLM carries on the conversation
+        else:
+            name = name_from(text, skip=cfg.directory.get(ext, ""))
+        dial = brain.dial_for(ext)
+        refusal = self.app.guard.transfer_refusal(info, ext, dial, name or info.caller_name) if dial else "no dial"
+        loop = asyncio.get_running_loop()
+        if refusal == NAME_FIRST and not answering and cfg.get("ask_name_prompt"):
+            if info.mode != "internal" and not info.allowlisted and cfg.unknown_caller_policy == "message_only":
+                return None
+            reply = str(cfg.ask_name_prompt)
+            info.fast_target = ext
+            self.history.append({"role": "assistant", "content": reply})
+            self.app.log_turn(info, "attendant", reply)
+            LOG.info("[%s] attendant: %s (fast path: asked for their name)", info.uuid[:8], reply)
+            self.first_audio = 0.0
+            await self.say(reply)
+            self._record_timing(info, timing, reply, "fast: asked name", 0.0)
+            return False
+        if refusal:
+            return None  # after hours, withheld number, ...: the LLM explains and offers a message
+        args = {"extension": ext, "caller_name": name or info.caller_name}
+        result, say = await brain.tool(info, "transfer_call", args)
+        if not result.get("ok") or not say:
+            return None
+        call = {"id": "fast0", "type": "function", "function": {"name": "transfer_call", "arguments": json.dumps(args)}}
+        self.history += [{"role": "assistant", "content": "", "tool_calls": [call]},
+                         {"role": "tool", "tool_call_id": "fast0", "content": json.dumps(result)},
+                         {"role": "assistant", "content": say}]
+        self.app.log_turn(info, "tool", say, tool="transfer_call", args=args, result=result)
+        LOG.info("[%s] attendant: %s (fast path: put through, %.2f s after the words)", info.uuid[:8], say,
+                 loop.time() - timing.get("t_end", loop.time()))
+        self.first_audio = 0.0
+        await self.say(say, barge=False)
+        self._record_timing(info, timing, say, "fast: put through", 0.0)
+        return True
+
+    async def _turn(self, info: CallInfo, t1: float, timing: dict[str, Any] | None = None) -> bool:
         """One reply: stream it, cover any wait with an acknowledgement, and handle interruptions."""
         cfg = self.cfg
         loop = asyncio.get_running_loop()
@@ -2119,6 +2346,7 @@ class CallSession:
             if not first_at:
                 first_at.append(loop.time())
             spoken.append(text)
+            self.prefetch(text)
             await queue.put(text)
 
         async def on_tool(name: str) -> None:
@@ -2164,10 +2392,11 @@ class CallSession:
         first = (first_at[0] - t1) if first_at else loop.time() - t1
         LOG.info("[%s] attendant: %s (first words after %.2f s, llm %.2f s)", info.uuid[:8], reply, first,
                  loop.time() - t1)
-        await speaking
-        # What the caller actually waits for: from the end of their speech recognition to our first sound.
-        LOG.info("[%s] first audio %.2f s after stt (+%d ms end-of-turn silence before that)", info.uuid[:8],
-                 max(0.0, self.first_audio - t1), int(cfg.silence_end_ms))
+        try:
+            await speaking
+        finally:
+            self._drop_prefetched()
+        self._record_timing(info, timing, " ".join(spoken) or reply, "llm", first)
         self.app.log_turn(info, "attendant", " ".join(spoken) or reply, llm_ms=round((loop.time() - t1) * 1000),
                           first_words_ms=round(max(0.0, self.first_audio - t1) * 1000) if self.first_audio >= t1
                           else None)
@@ -2243,6 +2472,8 @@ class CallSession:
                 await self.say(f"Putting you through to {info.name} now.", barge=False)
                 return
             utt = await self.listen(cfg.no_speech_timeout)
+            t_end = loop.time()  # the moment we decided they'd finished
+            waited_ms, early = self.seg.last_silence_ms, self.utt_spec
             if utt is None:
                 quiet += 1
                 if quiet >= 2:
@@ -2260,8 +2491,10 @@ class CallSession:
                 continue
             quiet = 0
             t0 = loop.time()
-            text, unsure = await self._transcribe(utt)
+            text, unsure = await (early if early is not None else self._transcribe(utt))
             t1 = loop.time()
+            timing = {"waited_ms": waited_ms, "stt_ms": round((t1 - t0) * 1000), "early_stt": early is not None,
+                      "t_end": t_end}
             if not text:
                 if unsure and unclear < 2 and cfg.get("didnt_catch"):
                     # They said something we couldn't make out: say so instead of leaving dead air.
@@ -2302,7 +2535,13 @@ class CallSession:
             self.history.append({"role": "user", "content": text})
             info.heard.append(text)
             self.app.log_turn(info, "caller", text, stt_ms=round((t1 - t0) * 1000))
-            if await self._turn(info, t1):
+            timing["caller"] = text
+            fast = await self._fast_transfer(info, text, timing)
+            if fast is not None:
+                if fast:
+                    return
+                continue
+            if await self._turn(info, t1, timing):
                 return
             while info.pending:
                 if await self.run_pending(info):
@@ -2553,11 +2792,14 @@ class CallSession:
             self.writer.close()
             reader_task.cancel()
             guard.active -= 1
-            if info.action == "transfer":
-                self.app.remember(info, self.history)
-            self.app.log_call(info, self.history)
-            await self.app.call_ended(info, hung_up)
-            self._learn(info)
+            if info.test:
+                self.app.test_done(info, self.history)
+            else:
+                if info.action == "transfer":
+                    self.app.remember(info, self.history)
+                self.app.log_call(info, self.history)
+                await self.app.call_ended(info, hung_up)
+                self._learn(info)
 
     def _load_profile(self, info: CallInfo) -> None:
         """Starts this call already tuned: the echo, noise and pauses learnt from earlier calls from this number
@@ -2752,6 +2994,9 @@ class App:
         self.guard = Guard(cfg)
         self.started = time.time()
         self.fixed: list[str] = []  # phrases pre-spoken at start (fixed_phrases)
+        self.testing: CallInfo | None = None  # the test call from the dashboard in progress, if any
+        self.test_history: list[dict[str, Any]] = []
+        self.test_finished = asyncio.Event()
         self.store: Any = None
         self.learning: Any = None
         if cfg.get("db_file"):
@@ -2840,7 +3085,7 @@ class App:
             return True
         peer = writer.get_extra_info("peername")
         host = str(peer[0]).removeprefix("::ffff:") if peer else ""
-        if host in allowed:
+        if host in allowed or (host == "127.0.0.1" and self.testing is not None):
             return True
         LOG.warning("refused a connection from %s (not in allowed_peers)", host)
         writer.close()
@@ -2956,6 +3201,139 @@ class App:
             "restart_needed": self.restart_needed(),
             "updater": self.updater_dir() is not None,
         }
+
+    # ---- test calls (asked for from the dashboard): the whole call path, with nothing saved or done ----
+    async def test_call(self, lines: list[str], caller: str = "outside", extension: str = "",
+                        after_hours: bool = False) -> dict[str, Any]:
+        """Plays a scripted caller into the attendant over its own AudioSocket port and measures every reply.
+
+        The caller's lines are spoken with the attendant's own voice, so Whisper, the LLM, the transfer fast path
+        and the voice all run as on a real call. Nothing leaves the engine: transfers are only recorded (the PBX
+        is never asked to dial), messages aren't saved, Home Assistant hears nothing and the call log, learning
+        and caller notes stay untouched. Refused while a real call is in progress."""
+        if not isinstance(lines, list) or not 1 <= len(lines) <= 8 or not all(
+                isinstance(x, str) and 0 < len(x.strip()) <= 200 for x in lines):
+            raise ValueError("lines must be 1 to 8 caller lines of up to 200 characters")
+        if caller not in ("outside", "allowlisted", "internal"):
+            raise ValueError("caller must be outside, allowlisted or internal")
+        if self.stt is None or self.tts is None:
+            raise RuntimeError("the speech models aren't loaded")
+        if self.testing is not None:
+            raise RuntimeError("a test call is already running")
+        if self.guard.active:
+            raise RuntimeError("a call is in progress: try again when it has finished")
+        directory = self.cfg.directory
+        if caller == "internal":
+            extension = extension or next((e for e, n in directory.items() if not n.lower().startswith("the ")), "")
+            if extension not in directory:
+                raise ValueError("extension must be one of the directory's extensions")
+        uid = uuidlib.uuid4()
+        info = CallInfo(str(uid), caller=extension if caller == "internal" else "0491570100",
+                        allowlisted=caller == "allowlisted", mode="internal" if caller == "internal" else "outside",
+                        test=True, after_hours=bool(after_hours) and caller == "outside")
+        self.testing, self.test_history = info, []
+        self.test_finished = asyncio.Event()
+        self.calls[str(uid)] = info
+        loop = asyncio.get_running_loop()
+        host = str(self.cfg.listen) if str(self.cfg.listen) not in ("", "0.0.0.0", "::") else "127.0.0.1"
+        received: list[float] = []   # when each frame of the attendant's voice arrived
+        wire: list[float | None] = []
+        writer: asyncio.StreamWriter | None = None
+        started = time.time()
+        try:
+            speech = []
+            for line in lines:
+                if hasattr(self.tts, "_run"):   # not through the cache: test lines mustn't push out real phrases
+                    async with self.tts.lock:
+                        speech.append(await loop.run_in_executor(None, self.tts._run, line.strip()))
+                else:
+                    speech.append(await self.tts.synth(line.strip()))
+            reader, writer = await asyncio.open_connection(host, int(self.cfg.audiosocket_port))
+            writer.write(pack(KIND_UUID, uid.bytes))
+
+            async def rx() -> None:
+                try:
+                    while True:
+                        kind, _ = await read_frame(reader)
+                        if kind == KIND_AUDIO:
+                            received.append(loop.time())
+                        elif kind == KIND_HANGUP:
+                            return
+                except (asyncio.IncompleteReadError, ConnectionError):
+                    return
+
+            rx_task = asyncio.create_task(rx())
+            silence = b"\0" * FRAME_BYTES
+            out, turn, mark, spoke_at = b"", 0, 0, 0.0
+            t = t0 = loop.time()
+            deadline = t + 45 * (len(lines) + 1)
+            while not rx_task.done() and loop.time() < deadline:
+                now = loop.time()
+                quiet = now - (received[-1] if received else now)
+                if not out:
+                    replied = len(received) > mark or (not turn and loop.time() - t0 > 10)  # greeting or not
+                    if turn and not replied and now - spoke_at > 15:
+                        wire.append(None)  # no answer to that line
+                        mark = len(received)
+                        replied = True
+                        if turn >= len(speech):
+                            break
+                    if replied and quiet > 1.8 and turn < len(speech):
+                        if turn:
+                            wire.append(received[mark] - spoke_at)
+                        out, mark = speech[turn], len(received)
+                        turn += 1
+                    elif replied and turn >= len(speech) and quiet > 2.0:
+                        wire.append(received[mark] - spoke_at)
+                        break
+                if out:
+                    frame, out = out[:FRAME_BYTES].ljust(FRAME_BYTES, b"\0"), out[FRAME_BYTES:]
+                    if speech_level(frame) > 200:
+                        spoke_at = loop.time() + FRAME_MS / 1000   # the end of this frame of the caller's voice
+                    if not out:
+                        mark = len(received)
+                else:
+                    frame = silence
+                writer.write(pack(KIND_AUDIO, frame))
+                await writer.drain()
+                t += FRAME_MS / 1000
+                await asyncio.sleep(max(0.0, t - loop.time()))
+            if rx_task.done() and len(wire) < turn and len(received) > mark:
+                wire.append(received[mark] - spoke_at)   # the call ended with the attendant's last reply
+            try:
+                writer.write(pack(KIND_HANGUP))
+                await writer.drain()
+            except ConnectionError:
+                pass
+            try:
+                await asyncio.wait_for(self.test_finished.wait(), timeout=15)
+            except asyncio.TimeoutError:
+                LOG.warning("[%s] test call: the session didn't finish in time", info.uuid[:8])
+            rx_task.cancel()
+        finally:
+            if writer is not None:
+                writer.close()
+            self.calls.pop(str(uid), None)
+            self.testing = None
+        replies = [{k: v for k, v in r.items() if k != "t_end"} for r in info.timings]
+        return {
+            "caller": caller, "extension": extension if caller == "internal" else "",
+            "after_hours": info.after_hours, "seconds": round(time.time() - started, 1),
+            "lines": [{"said": line, "answered_after_ms": round(w * 1000) if w is not None else None}
+                      for line, w in zip(lines, wire + [None] * len(lines), strict=False)],
+            "replies": replies,
+            "outcome": {"action": info.action or "none", "target": info.target, "name": info.name,
+                        "caller_name": info.caller_name},
+            "flags": info.flags,
+            "transcript": [{"role": m.get("role"), "text": m.get("content")} for m in self.test_history
+                           if m.get("role") in ("user", "assistant") and m.get("content")],
+        }
+
+    def test_done(self, info: CallInfo, history: list[dict[str, Any]]) -> None:
+        """The test call's session has ended: keep its transcript for the report."""
+        if self.testing is info:
+            self.test_history = list(history)
+            self.test_finished.set()
 
     # ---- restart and installing updates (asked for from the dashboard) ----
     def restart_needed(self) -> list[str]:
@@ -3130,6 +3508,8 @@ class App:
     async def ha_event(self, info: CallInfo, stage: str, **extra: Any) -> None:
         """Fire ha_event_type (nec_ai_attendant_call) on the HA bus (announcements and notifications are HA automations)."""
         # target stays the extension and target_name the person: the HA automations announce with both.
+        if info.test:
+            return  # a test call announces nothing
         data = {"stage": stage, "call_id": info.call_id, "mode": info.mode, "caller": info.caller,
                 "caller_name": info.caller_name, "target": info.target, "extension": info.target,
                 "target_name": info.name, **extra}
@@ -3143,6 +3523,9 @@ class App:
 
     async def ha_converse(self, info: CallInfo, request: str, home: str = "") -> dict[str, Any]:
         """Send an internal caller's request to HA Assist (this home's, or another home's) and return its answer."""
+        if info.test:
+            LOG.info("[%s] test call: house_control %r not sent", info.uuid[:8], request)
+            return {"ok": True, "result": "This is a test call, so nothing in the house was changed."}
         if home:
             agent = self.homes[home].get("agent_id") or "conversation.home_assistant"
             conversation = info.home_conversations.get(home)
@@ -3175,6 +3558,10 @@ class App:
         record.update({k: clean_arg(args.get(k)) for k in MESSAGE_FIELDS if clean_arg(args.get(k))})
         record["caller_id"] = info.caller
         info.message_for = record.get("for_person", "") or "anyone"
+        if info.test:
+            info.flags.append("test_message_not_saved")
+            LOG.info("[%s] test call: message for %s not saved", info.uuid[:8], info.message_for)
+            return
         self._append(self.cfg.messages_file, record)  # saved before anything else can fail
         self._store("message", "message", info.call_id or None, record)
         LOG.info("[%s] message saved for %s", info.uuid[:8], record.get("for_person") or "anyone")
