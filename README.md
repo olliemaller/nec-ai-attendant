@@ -118,7 +118,30 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `stt_early_ms`, `turn_extend_ms` | Start transcribing at the first pause (200 ms); wait up to 1.2 s more when the caller sounds unfinished. |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 
+| `skills_port`, `skills_listen`, `skills_token_file`, `skills_peers` | Skills for an AVA voice agent (below). Off while `skills_port` is 0. |
+| `ari_url`, `ari_user`, `ari_secret_file`, `skills_rtp_host` | Voice ID and keypad PIN on AVA calls, through FreePBX's ARI. |
+
 The API and the Home Assistant events are described in [docs/API.md](docs/API.md).
+
+### Skills for AVA
+
+The attendant can back an [AVA](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk) voice agent
+instead of answering itself. On one port (`skills_port`, token in `skills_token_file`, only from the
+addresses in `skills_peers`) it offers:
+
+- `GET /ava/route?caller=&uid=`: which AVA Agent takes the call, by caller class (house phone,
+  allowlisted, unknown, withheld, after hours) or `block`. The dialplan asks this before AVA answers.
+- `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, voice and PIN checks), each
+  keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
+  name or message is refused, a number the caller never said is stored as unverified.
+- `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.
+  If the call talked about a message that was never saved, the model fills one in from the transcript
+  after the call (the same guards apply); failing that, the caller's own words are kept, marked
+  unconfirmed.
+
+With `ari_url` and `skills_rtp_host` set, voice ID and the keypad PIN listen to the AVA call through an
+ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). `/api/status` reports the skills server
+under `skills`.
 
 Most of these can also be changed from the
 [dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard)'s Settings tabs. Those

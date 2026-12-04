@@ -3087,6 +3087,7 @@ class App:
     def __init__(self, cfg: Config, load_models: bool = True) -> None:
         self.cfg = cfg
         self.calls: dict[str, CallInfo] = {}
+        self.skills: Any = None  # Skills for AVA, when skills_port is set (start_skills)
         self.recent: dict[str, tuple[float, CallInfo, list[dict[str, Any]]]] = {}  # transferred calls
         self.bg: set[asyncio.Task[Any]] = set()
         self.brain = Brain(self)
@@ -3299,7 +3300,16 @@ class App:
             "last_call_at": self._store("status", "last_call_at"),
             "restart_needed": self.restart_needed(),
             "updater": self.updater_dir() is not None,
+            "skills": self.skills_status(),
         }
+
+    def skills_status(self) -> dict[str, Any] | None:
+        """Skills for AVA: None when off; otherwise its port, AVA calls open now and whether voice ID/PIN can run."""
+        if self.skills is None:
+            return None
+        tap = self.skills.tap
+        return {"port": int(self.cfg.get("skills_port") or 0), "ava_calls_open": len(self.skills.calls),
+                "voice_and_pin": "off" if tap is None else ("connected" if tap.connected else "disconnected")}
 
     # ---- test calls (asked for from the dashboard): the whole call path, with nothing saved or done ----
     async def test_call(self, lines: list[str], caller: str = "outside", extension: str = "",
@@ -4237,6 +4247,7 @@ class AriTap:
         self.by_channel: dict[str, Listening] = {}
         self.session: Any = None
         self.task: asyncio.Task[Any] | None = None
+        self.connected = False  # the ARI event stream is up (for the status page)
 
     async def start(self) -> None:
         import aiohttp
@@ -4250,6 +4261,7 @@ class AriTap:
             try:
                 async with self.session.ws_connect(ws_url, heartbeat=20, timeout=10) as ws:
                     LOG.info("ARI connected for voice ID and PIN (%s)", self.app_name)
+                    self.connected = True
                     async for msg in ws:
                         try:
                             event = json.loads(msg.data)
@@ -4263,6 +4275,7 @@ class AriTap:
                 raise
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("ARI events lost (%s): retrying", type(exc).__name__)
+            self.connected = False
             await asyncio.sleep(5)
 
     async def _req(self, method: str, path: str, **params: str) -> Any:

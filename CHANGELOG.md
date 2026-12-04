@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-04
+
+### Added: skills for an AVA voice agent
+
+Off unless `skills_port` is set and the token file exists. See "Skills for AVA" in the README.
+
+- **Call routing.** `GET /ava/route` picks the AVA Agent for each caller class (house phone, allowlisted,
+  unknown, withheld, after hours) or `block`. If the attendant can't be reached, the dialplan falls back to
+  a message-only Agent.
+- **MCP tools** over Streamable HTTP on the same port: `take_message`, `read_messages`, `house_control`,
+  plus voice ID and keypad PIN. Each is keyed on AVA's call id from the request metadata, and the attendant's
+  usual guards decide: made-up names and messages are refused, unheard callback numbers are unverified,
+  outside callers get no house control. A saved message tells the model not to promise a callback.
+- **Voice ID and PIN on AVA calls** through FreePBX's ARI: a snoop channel into externalMedia RTP for the
+  spoken challenge, keypad digits from ARI events. Fails closed; two tries per person per call.
+- **Call log.** AVA's post-call webhook puts the call on the dashboard with its transcript.
+- **No lost messages.** When a call talked about a message but none was saved, the model fills one in from
+  the transcript after the call (same guards, and who it's for when the call named one person); otherwise
+  the caller's own words are kept as an unconfirmed message.
+- `/api/status` reports the skills server under `skills`.
+
 ## [0.6.0] - 2026-12-03
 
 ### Changed: stronger voice ID
