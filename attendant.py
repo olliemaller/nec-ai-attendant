@@ -218,6 +218,15 @@ DEFAULTS: dict[str, Any] = {
     "presence_reply": "They can't come to the phone right now, but I'm happy to take a message.",
     "emergency_reply": "If this is an emergency, please hang up and call triple zero straight away. "
                        "Otherwise, who would you like to speak to?",
+    # Skills for AVA (MCP over Streamable HTTP + call routing). Off unless skills_port is set and the token file exists.
+    "skills_listen": "0.0.0.0",
+    "skills_port": 0,  # e.g. 8097
+    "skills_token_file": "/etc/nec-ai-attendant.skills-token",
+    "skills_peers": ["192.0.2.60", "192.0.2.28"],  # AVA and the PBX: nobody else may use the skills port
+    "ava_agents": {  # AVA Agent per caller class: each Agent only has the tools that class may use
+        "internal": "household_internal", "allowlisted": "receptionist", "screen": "receptionist_screen",
+        "message_only": "messages_only", "after_hours": "after_hours",
+    },
 }
 
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
@@ -3725,6 +3734,244 @@ class App:
         return servers
 
 
+MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+AVA_CALL_META = "ava/call"
+SKILL_NAMES = ("take_message", "read_messages", "house_control")
+
+
+def mcp_tool(openai_tool: dict[str, Any]) -> dict[str, Any]:
+    fn = openai_tool["function"]
+    return {"name": fn["name"], "description": fn.get("description", ""),
+            "inputSchema": fn.get("parameters") or {"type": "object", "properties": {}}}
+
+
+class Skills:
+    """The attendant's house skills for AVA, on one port: MCP tools (Streamable HTTP, JSON responses, stateless),
+    the dialplan's routing lookup and AVA's end-of-call webhook. AVA owns the conversation; the attendant keeps
+    the rules. Per-call state is keyed on the call id AVA's engine sends in tools/call _meta (never on LLM
+    arguments), and every tool runs through Brain.tool with the same guards as a call answered here."""
+
+    def __init__(self, app: App, token: str) -> None:
+        self.app, self.cfg, self.token = app, app.cfg, token
+        self.calls: dict[str, CallInfo] = {}
+
+    # ---- who is calling ------------------------------------------------------------------------------------
+    def classify(self, caller_raw: Any, uid: str) -> CallInfo:
+        caller = phone_number(caller_raw)
+        internal = bool(caller) and caller in self.cfg.directory
+        allowlisted = bool(caller) and caller in self.app.numbers("allow")
+        info = CallInfo(uid, caller=caller, allowlisted=allowlisted, mode="internal" if internal else "outside",
+                        call_id=uid)
+        info.after_hours = not internal and not allowlisted and after_hours_now(self.cfg)
+        return info
+
+    def agent_for(self, info: CallInfo) -> str:
+        agents = {**DEFAULTS["ava_agents"], **(self.cfg.get("ava_agents") or {})}
+        if info.mode == "internal":
+            return agents["internal"]
+        if info.blocked:
+            return "block"
+        if info.after_hours:
+            return agents["after_hours"]
+        if info.allowlisted:
+            return agents["allowlisted"]
+        if self.cfg.unknown_caller_policy == "message_only" or (
+                not info.caller and self.cfg.withheld_policy == "message_only"):
+            return agents["message_only"]
+        return agents["screen"]
+
+    def route(self, caller_raw: Any, uid: str) -> str:
+        """Called by the dialplan before AVA answers: which Agent takes this call ('block' = hang up)."""
+        uid = self._uid(uid)
+        if not uid:
+            return agent_safe(self.cfg)
+        info = self.classify(caller_raw, uid)
+        info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
+        agent = self.agent_for(info)
+        if len(self.calls) > 200:
+            cutoff = time.time() - 3600
+            self.calls = {k: v for k, v in self.calls.items() if v.created > cutoff}
+        self.calls[uid] = info
+        self.app.call_started(info)
+        if info.blocked:
+            info.flags.append(f"blocked:{info.blocked}")
+        LOG.info("[ava %s] call from %s: %s", uid, info.caller or "withheld", agent)
+        return agent
+
+    @staticmethod
+    def _uid(raw: Any) -> str:
+        """The caller channel's Asterisk id: AVA's call id is '<channel id>' or '<channel id>:<uuid>'."""
+        uid = str(raw or "").split(":", 1)[0].strip()
+        return uid if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,63}", uid) else ""
+
+    def info_for(self, ctx: dict[str, Any]) -> CallInfo | None:
+        uid = self._uid(ctx.get("call_id"))
+        if not uid:
+            return None
+        info = self.calls.get(uid)
+        if info is None:  # the call didn't come through /ava/route: classify it from the engine's caller ID
+            info = self.calls[uid] = self.classify(ctx.get("caller_number"), uid)
+            info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
+            self.app.call_started(info)
+        heard = ctx.get("heard")
+        if isinstance(heard, list):
+            info.heard = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+        return info
+
+    # ---- MCP tools -----------------------------------------------------------------------------------------
+    def tools(self) -> list[dict[str, Any]]:
+        take = next(t for t in TOOLS if t["function"]["name"] == "take_message")
+        return [mcp_tool(take), mcp_tool(READ_MESSAGES_TOOL), mcp_tool(self.app.house_tool)]
+
+    async def call_tool(self, name: str, args: Any, meta: Any) -> dict[str, Any]:
+        """The result the LLM sees (JSON text). Refusals are ordinary results so the LLM can act on the reason."""
+        if name not in SKILL_NAMES:
+            return {"ok": False, "error": f"unknown tool {name}"}
+        ctx = meta.get(AVA_CALL_META) if isinstance(meta, dict) else None
+        info = self.info_for(ctx) if isinstance(ctx, dict) else None
+        if info is None:
+            return {"ok": False, "error": "this phone system didn't say which call this is, so nothing was done"}
+        if info.blocked:
+            return {"ok": False, "error": "not available on this call"}
+        args = args if isinstance(args, dict) else {}
+        result, _say = await self.app.brain.tool(info, name, args)
+        self.app.log_turn(info, "tool", "", tool=name, args=args, result=result)
+        return result
+
+    # ---- end of call ---------------------------------------------------------------------------------------
+    async def call_ended(self, body: dict[str, Any]) -> None:
+        uid = self._uid(body.get("call_id"))
+        info = self.calls.pop(uid, None) if uid else None
+        if info is None:
+            return
+        outcome = str(body.get("outcome") or "")
+        if outcome == "transferred":
+            info.action = "transfer"
+            info.name = str(body.get("transfer_target") or "")[:80]
+        history = []
+        for msg in body.get("transcript") or []:
+            if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
+                role = "caller" if msg["role"] == "user" else "attendant"
+                history.append({"role": role, "text": str(msg["content"])[:2000]})
+        for turn in history:
+            self.app.log_turn(info, turn["role"], turn["text"])
+        self.app.log_call(info, history)
+        await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
+
+    # ---- HTTP ----------------------------------------------------------------------------------------------
+    def web_app(self) -> Any:
+        from aiohttp import web
+
+        peers = set(self.cfg.get("skills_peers") or [])
+
+        @web.middleware
+        async def guard(request: Any, handler: Any) -> Any:
+            if request.remote not in peers:
+                return web.Response(status=403)
+            auth = request.headers.get("Authorization", "")
+            given = auth[7:] if auth.startswith("Bearer ") else request.query.get("token", "")
+            if not hmac.compare_digest(given.encode(), self.token.encode()):
+                return web.Response(status=401)
+            return await handler(request)
+
+        async def route(request: Any) -> Any:
+            return web.Response(text=self.route(request.query.get("caller"), request.query.get("uid")))
+
+        async def ended(request: Any) -> Any:
+            try:
+                body = await request.json()
+            except ValueError:
+                return web.Response(status=400)
+            if isinstance(body, dict):
+                await self.call_ended(body)
+            return web.json_response({"ok": True})
+
+        async def mcp(request: Any) -> Any:
+            try:
+                msg = await request.json()
+            except ValueError:
+                return web.json_response(rpc_error(None, -32700, "parse error"), status=400)
+            if not isinstance(msg, dict) or "method" not in msg:
+                return web.json_response(rpc_error(None, -32600, "invalid request"), status=400)
+            if "id" not in msg:  # a notification (initialized, cancelled): nothing to answer
+                return web.Response(status=202)
+            reply = await self.rpc(msg)
+            return web.json_response(reply, headers={"MCP-Protocol-Version": MCP_PROTOCOLS[0]})
+
+        async def no_get(request: Any) -> Any:  # no server-initiated stream: stateless, JSON responses only
+            return web.Response(status=405, headers={"Allow": "POST"})
+
+        app = web.Application(middlewares=[guard], client_max_size=256 * 1024)
+        app.router.add_get("/ava/route", route)
+        app.router.add_post("/ava/call-ended", ended)
+        app.router.add_post("/mcp", mcp)
+        app.router.add_get("/mcp", no_get)
+        app.router.add_delete("/mcp", no_get)
+        return app
+
+    async def rpc(self, msg: dict[str, Any]) -> dict[str, Any]:
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if method == "initialize":
+            asked = str(params.get("protocolVersion") or "")
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": asked if asked in MCP_PROTOCOLS else MCP_PROTOCOLS[0],
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "nec-ai-attendant", "version": attendant_version()}}}
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": mid, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": self.tools()}}
+        if method == "tools/call":
+            try:
+                result = await self.call_tool(str(params.get("name") or ""), params.get("arguments"),
+                                              params.get("_meta"))
+            except Exception:  # noqa: BLE001  a bug here must not leave AVA waiting
+                LOG.exception("skills tool %r failed", params.get("name"))
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "The phone system had a problem with that."}],
+                    "isError": True}}
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                "structuredContent": result, "isError": False}}
+        return rpc_error(mid, -32601, f"method not found: {method}")
+
+
+def rpc_error(mid: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+
+
+def agent_safe(cfg: Config) -> str:
+    return {**DEFAULTS["ava_agents"], **(cfg.get("ava_agents") or {})}["message_only"]
+
+
+def attendant_version() -> str:
+    try:
+        from attendant_store import VERSION
+        return VERSION
+    except ImportError:
+        return "unknown"
+
+
+async def start_skills(app: App) -> Any:
+    """Skills for AVA, when skills_port is set and the token file exists."""
+    port = int(app.cfg.get("skills_port") or 0)
+    path = Path(str(app.cfg.get("skills_token_file") or ""))
+    if not port:
+        return None
+    token = path.read_text().strip() if path.is_file() else ""
+    if len(token) < 24:
+        LOG.warning("skills_port is set but %s is missing or too short: skills for AVA are off", path)
+        return None
+    from aiohttp import web
+
+    skills = app.skills = Skills(app, token)
+    runner = web.AppRunner(skills.web_app(), access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, app.cfg.get("skills_listen") or "0.0.0.0", port).start()
+    LOG.info("skills for AVA on %s:%d", app.cfg.get("skills_listen"), port)
+    return runner
+
+
 def fixed_phrases(cfg: Config) -> list[str]:
     """Everything the attendant says word for word: pre-spoken at start so it plays without a synthesis wait."""
     personal = [opening_for(cfg, CallInfo("warm", caller=ext, mode="internal")) for ext in cfg.directory]
@@ -3746,6 +3993,7 @@ async def serve(cfg: Config) -> None:
     fixed = app.fixed = fixed_phrases(cfg)
     # Answer calls straight away; the fixed phrases are pre-spoken in the background.
     servers = await app.start(cfg.listen, cfg.audiosocket_port, cfg.agi_port)
+    skills_runner = await start_skills(app)  # noqa: F841  kept alive with the event loop
     if app.store is not None and cfg.get("api_port"):
         token = app.api_token()
         if token:
