@@ -382,3 +382,15 @@ def test_a_message_the_model_never_saved_is_kept_unconfirmed(tmp_path, monkeypat
     skills.route("0491570156", "11.3")
     ended(skills, {"call_id": "11.3:a", "transcript": [{"role": "user", "content": "What time do you open today?"}]})
     assert len(skills.app.store.list_messages()) == 2
+
+
+def test_status_shows_the_skills_server(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.skills = skills
+    skills.cfg["skills_port"] = 8097
+    skills.route("0491570156", "13.1")
+    assert skills.app.skills_status() == {"port": 8097, "ava_calls_open": 1, "voice_and_pin": "off"}
+    skills.tap = at.AriTap(skills.cfg, "secret")
+    assert skills.app.skills_status()["voice_and_pin"] == "disconnected"
+    skills.app.skills = None
+    assert skills.app.skills_status() is None
