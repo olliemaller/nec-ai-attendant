@@ -175,3 +175,142 @@ def test_skills_stay_off_without_a_proper_token(tmp_path, monkeypatch, token):
     path.write_text(token)
     skills, _ = skills_for(tmp_path, monkeypatch, skills_port=18097, skills_token_file=str(path))
     assert run(at.start_skills(skills.app)) is None
+
+
+class FakeListening:
+    def __init__(self, answers):
+        self.answers = answers  # shared with the tap: each listen takes the next answer
+
+    async def answer(self, since, within):
+        return self.answers.pop(0)
+
+    async def pin(self, since):
+        return self.answers.pop(0)
+
+
+class FakeTap:
+    def __init__(self, *answers):
+        self.answers, self.stopped, self.listened = list(answers), 0, []
+
+    async def listen(self, call_id, digits=False):
+        self.listened.append((call_id, digits))
+        return FakeListening(self.answers)
+
+    async def stop(self, listening):
+        self.stopped += 1
+
+
+def voice_ready(skills, monkeypatch, verdicts):
+    """Alex enrolled; judge_voice returns the given (passed, words_ok) in turn."""
+    monkeypatch.setattr(skills.app, "voice", type("V", (), {
+        "enrolled_people": lambda self: ["Alex"], "locked": lambda self, p, k: False,
+        "has_pin": lambda self, p: True})())
+    monkeypatch.setattr(skills.app.store, "voiceprint", lambda person: [1.0])
+    seen = []
+
+    async def judge(app, info, person, phrase, text, utt, started, late):
+        seen.append((person, utt, late))
+        return verdicts.pop(0)
+
+    monkeypatch.setattr(at, "judge_voice", judge)
+    return seen
+
+
+def test_voice_check_on_an_ava_call(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    seen = voice_ready(skills, monkeypatch, [(False, False), (True, True)])
+    skills.tap = FakeTap("not_said", (b"\0\0" * 800, 1.2), (b"\1\0" * 800, 0.8))
+    assert "verify_caller" in [t["name"] for t in skills.tools()]
+    skills.route("0491570156", "8.1")
+    m = meta("8.1", "It's Alex, can you read my messages?")
+
+    started = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert started["ok"] and started["say"].startswith("To check it's you")
+    assert skills.tap.listened == [("8.1", False)]
+    early = run(skills.call_tool("voice_result", {}, m))
+    assert "say the words" in early["error"]  # AVA hadn't said the prompt yet: still listening
+    wrong = run(skills.call_tool("voice_result", {}, m))
+    assert "verify_caller again" in wrong["error"]  # wrong words: one more go with new words
+    again = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert again["say"].startswith("Let's try different words")
+    passed = run(skills.call_tool("voice_result", {}, m))
+    assert passed["ok"], passed
+    assert passed["ok"] and "the caller is Alex" in passed["status"]
+    assert skills.calls["8.1"].voice_person == "Alex" and skills.tap.stopped == 2
+    assert [late for _, _, late in seen] == [False, False]
+
+
+def test_voice_check_fails_closed(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [(False, True)])
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9))
+    skills.route("0491570156", "9.1")
+    m = meta("9.1", "It's Alex.")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    failed = run(skills.call_tool("voice_result", {}, m))
+    assert failed["ok"] is False and "failed" in failed["status"]  # right words, wrong voice: no second go
+    assert skills.calls["9.1"].voice_person == "" and ("voice_failed", {"person": "Alex"}) in events
+    assert run(skills.call_tool("voice_result", {}, m))["ok"] is False  # nothing running any more
+    assert run(skills.call_tool("read_messages", {}, m))["ok"] is False
+
+
+def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [(True, True)])
+    import voiceid
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": "ring me"}])
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9), "1357", "2468")
+    skills.route("0491570156", "10.1")
+    m = meta("10.1", "It's Alex, read my messages please.")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    run(skills.call_tool("voice_result", {}, m))
+    asked = run(skills.call_tool("read_messages", {}, m))
+    assert asked["ok"] and "PIN" in asked["say"] and skills.tap.listened[-1] == ("10.1", True)
+    wrong = run(skills.call_tool("pin_result", {}, m))
+    assert wrong["ok"] is False and "wrong" in wrong["error"]
+    run(skills.call_tool("read_messages", {}, m))
+    right = run(skills.call_tool("pin_result", {}, m))
+    assert right["ok"], right
+    assert right["ok"] and right["messages"] == [{"from": "Sam", "message": "ring me"}]
+
+    run(skills.pin_start(skills.calls["10.1"], {"then": "messages"}))  # a check left running...
+    stopped = skills.tap.stopped
+    run(skills.call_ended({"call_id": "10.1:3f2c"}))  # ...is stopped when the call ends
+    assert skills.tap.stopped == stopped + 1 and "10.1" not in skills.checks
+
+
+def test_no_voice_tools_without_the_tap(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    names = [t["name"] for t in skills.tools()]
+    assert names == ["take_message", "read_messages", "house_control"]
+
+
+def test_listening_finds_the_answer_after_the_prompt():
+    async def go():
+        lst = at.Listening("1.1", 500)
+        loud, quiet = at.np.full(160, 4000, at.np.int16), at.np.zeros(160, at.np.int16)
+        now = at.time.monotonic()
+        assert await lst.answer(now, 3.5) == "not_said"  # nothing said to the caller yet
+        t0 = at.time.monotonic()
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(50)]  # AVA speaks for a second
+        lst.caller += [(t0 + 1.5 + i * 0.02, loud) for i in range(40)]  # the caller answers 0.5 s later
+        lst.caller += [(t0 + 2.3 + i * 0.02, quiet) for i in range(5)]
+        await asyncio.sleep(max(0, t0 + 2.6 - at.time.monotonic()))
+        pcm, started = await lst.answer(now, 3.5)
+        assert 0.4 < started < 0.6 and len(pcm) >= 40 * 320
+        lst.digits += [(at.time.monotonic(), d) for d in "2468#"]
+        assert await lst.pin(now) == "2468"
+    run(go())
+
+
+def test_a_long_answer_is_cut_at_six_seconds():
+    async def go():
+        lst = at.Listening("1.2", 500)
+        loud = at.np.full(160, 4000, at.np.int16)
+        t0 = at.time.monotonic() - 8
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(25)]
+        lst.caller += [(t0 + 1.0 + i * 0.02, loud) for i in range(350)]  # 7 s of talk, still going
+        pcm, started = await lst.answer(t0, 3.5)
+        assert 0.4 < started < 0.6 and len(pcm) <= 7 * 16000
+    run(go())
