@@ -316,15 +316,56 @@ def test_a_long_answer_is_cut_at_six_seconds():
     run(go())
 
 
+def ended(skills, body):
+    async def go():
+        await skills.call_ended(body)
+        await asyncio.sleep(0)  # the after-call message runs as a task
+        await asyncio.gather(*[t for t in asyncio.all_tasks() if t is not asyncio.current_task()])
+    run(go())
+
+
+def fake_llm(skills, monkeypatch, args=None, fail=False):
+    async def chat(messages, tools=None, max_tokens=None, tool_choice="auto"):
+        if fail:
+            raise RuntimeError("llm down")
+        assert [t["function"]["name"] for t in tools] == ["take_message"] and tool_choice == "required"
+        return {"tool_calls": [{"function": {"name": "take_message", "arguments": json.dumps(args)}}]}
+    monkeypatch.setattr(skills.app.brain, "_chat", chat)
+
+
+CHAT = [
+    {"role": "assistant", "content": "Can I take a message?"},
+    {"role": "user", "content": "Yes, I'm Alex Taylor."},
+    {"role": "user", "content": "Ask Sam to call me back about Saturday."},
+    {"role": "assistant", "content": "I've noted that for Sam."},
+]
+
+
+def test_after_the_call_the_model_fills_in_a_missed_message(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    fake_llm(skills, monkeypatch, {"caller_name": "Alex Taylor", "for_person": "Sam",
+                                   "message": "Ask Sam to call me back about Saturday."})
+    skills.route("0491570156", "12.1")
+    ended(skills, {"call_id": "12.1:a", "outcome": "completed", "transcript": CHAT})
+    saved = skills.app.store.list_messages()
+    assert len(saved) == 1 and saved[0]["caller_name"] == "Alex Taylor" and saved[0]["for_person"] == "Sam"
+
+    fake_llm(skills, monkeypatch, {"caller_name": "Jordan Lee", "message": "Buy shares now."})  # guards still apply
+    skills.route("0491570157", "12.2")
+    ended(skills, {"call_id": "12.2:a", "outcome": "completed", "transcript": CHAT})
+    assert skills.app.store.list_messages()[0]["message"].startswith("(Not confirmed")
+
+
 def test_a_message_the_model_never_saved_is_kept_unconfirmed(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
+    fake_llm(skills, monkeypatch, fail=True)
     skills.route("0491570156", "11.1")
-    run(skills.call_ended({"call_id": "11.1:a", "outcome": "completed", "transcript": [
+    ended(skills, {"call_id": "11.1:a", "outcome": "completed", "transcript": [
         {"role": "assistant", "content": "Can I take a message?"},
         {"role": "user", "content": "Yes, I'm Alex Taylor."},
         {"role": "user", "content": "Ask Sam to call me back about Saturday."},
         {"role": "assistant", "content": "I've noted that for Sam."},
-    ]}))
+    ]})
     saved = skills.app.store.list_messages()
     assert len(saved) == 1 and saved[0]["message"].startswith("(Not confirmed")
     assert "call me back about Saturday" in saved[0]["message"]
@@ -332,7 +373,7 @@ def test_a_message_the_model_never_saved_is_kept_unconfirmed(tmp_path, monkeypat
     skills.route("0491570156", "11.2")  # a saved message, or a call with no message talk: nothing extra
     run(skills.call_tool("take_message", {"caller_name": "Alex Taylor", "message": "Call me back."},
                          meta("11.2", "I'm Alex Taylor.", "Call me back.")))
-    run(skills.call_ended({"call_id": "11.2:a", "transcript": [{"role": "user", "content": "Leave a message: call me back."}]}))
+    ended(skills, {"call_id": "11.2:a", "transcript": [{"role": "user", "content": "Leave a message: call me back."}]})
     skills.route("0491570156", "11.3")
-    run(skills.call_ended({"call_id": "11.3:a", "transcript": [{"role": "user", "content": "What time do you open today?"}]}))
+    ended(skills, {"call_id": "11.3:a", "transcript": [{"role": "user", "content": "What time do you open today?"}]})
     assert len(skills.app.store.list_messages()) == 2

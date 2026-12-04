@@ -4023,9 +4023,9 @@ class Skills:
                 history.append({"role": role, "text": str(msg["content"])[:2000]})
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
-        if outcome != "transferred" and not info.message_for:
-            await self.save_unconfirmed(info, history)
         self.app.log_call(info, history)
+        if outcome != "transferred" and not info.message_for:
+            self.app.spawn(self.save_unconfirmed(info, history))  # an LLM call: don't hold up AVA's webhook
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]]) -> None:
@@ -4033,6 +4033,28 @@ class Skills:
         said = [t["text"] for t in history if t["role"] == "caller"]
         if not any(MESSAGE_TALK.search(t["text"]) for t in history) or len(" ".join(said).split()) < 4:
             return
+        info.heard = said  # the attendant's own guards check the model's fields against these words
+        try:
+            # No caller is waiting now: the model fills in the message from the transcript, then the usual guards run.
+            lines = "\n".join(f"{t['role'].title()}: {t['text']}" for t in history)
+            msg = await self.app.brain._chat(
+                [{"role": "system", "content": "The phone call below ended without the caller's message being saved. "
+                  "Save it with take_message: the caller's name as they said it, who it is for, their callback number "
+                  "if they gave one, and the message in the caller's own words."},
+                 {"role": "user", "content": lines[:6000]}],
+                tools=[t for t in TOOLS if t["function"]["name"] == "take_message"], max_tokens=300,
+                tool_choice="required")
+            call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
+            args = json.loads(call.get("arguments") or "{}") if call.get("name") == "take_message" else {}
+            if isinstance(args, dict) and args:
+                result, _ = await self.app.brain.tool(info, "take_message", args)
+                if isinstance(result, dict) and result.get("ok"):
+                    info.flags.append("message_saved_after_call")
+                    LOG.warning("[%s] message never saved during the call: saved from the transcript", info.uuid[:8])
+                    return
+                LOG.info("[%s] after-call message refused: %s", info.uuid[:8], (result or {}).get("error"))
+        except Exception as exc:  # noqa: BLE001 - the caller's own words are still kept below
+            LOG.warning("[%s] after-call message failed: %s", info.uuid[:8], exc)
         text = " / ".join(said)[:1500]
         LOG.warning("[%s] message talked about but never saved: keeping the caller's words", info.uuid[:8])
         await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
