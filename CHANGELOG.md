@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-04
+
+### Fixed
+
+- **A missed AVA message waits for live calls.** Filling it in from the transcript runs on the same LLM, which
+  slowed a live call's reply to six seconds; it now waits (up to ten minutes) until no call is in progress.
+- **The call shows its message.** A call whose message was saved after it ended now shows as a message on the
+  dashboard, with who it's for, keeping its real end time.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added: skills for an AVA voice agent
