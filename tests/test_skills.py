@@ -349,6 +349,8 @@ def test_after_the_call_the_model_fills_in_a_missed_message(tmp_path, monkeypatc
     ended(skills, {"call_id": "12.1:a", "outcome": "completed", "transcript": CHAT})
     saved = skills.app.store.list_messages()
     assert len(saved) == 1 and saved[0]["caller_name"] == "Alex Taylor" and saved[0]["for_person"] == "Sam"
+    call = skills.app.store.get_call("12.1")
+    assert call["outcome"] == "message" and call["target_name"] == "Sam"  # the dashboard row shows the message
 
     fake_llm(skills, monkeypatch, {"caller_name": "Alex Taylor", "message": "Ask Sam to call me back about Saturday."})
     skills.route("0491570158", "12.3")
@@ -359,6 +361,35 @@ def test_after_the_call_the_model_fills_in_a_missed_message(tmp_path, monkeypatc
     skills.route("0491570157", "12.2")
     ended(skills, {"call_id": "12.2:a", "outcome": "completed", "transcript": CHAT})
     assert skills.app.store.list_messages()[0]["message"].startswith("(Not confirmed")
+
+
+def test_the_after_call_message_waits_for_live_calls(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    asked = []
+
+    async def chat(messages, tools=None, max_tokens=None, tool_choice="auto"):
+        asked.append(set(skills.calls))
+        return {}
+    monkeypatch.setattr(skills.app.brain, "_chat", chat)
+    monkeypatch.setattr(at.asyncio, "sleep", _fast_sleep)
+    skills.route("0491570156", "14.1")
+    skills.route("0491570157", "14.2")  # another AVA call is still talking
+    async def go():
+        await skills.call_ended({"call_id": "14.1:a", "outcome": "completed", "transcript": CHAT})
+        await _real_sleep(0.05)
+        assert asked == []
+        await skills.call_ended({"call_id": "14.2:a", "outcome": "completed", "transcript": []})
+        for _ in range(50):
+            await _real_sleep(0.01)
+    run(go())
+    assert asked == [set()]
+
+
+_real_sleep = asyncio.sleep
+
+
+async def _fast_sleep(seconds, *a):
+    await _real_sleep(0.001)
 
 
 def test_a_message_the_model_never_saved_is_kept_unconfirmed(tmp_path, monkeypatch):
