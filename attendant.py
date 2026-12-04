@@ -4037,16 +4037,23 @@ class Skills:
         try:
             # No caller is waiting now: the model fills in the message from the transcript, then the usual guards run.
             lines = "\n".join(f"{t['role'].title()}: {t['text']}" for t in history)
+            people = [v for v in self.cfg.directory.values() if not v.lower().startswith("the ")]
             msg = await self.app.brain._chat(
                 [{"role": "system", "content": "The phone call below ended without the caller's message being saved. "
                   "Save it with take_message: the caller's name as they said it, who it is for, their callback number "
-                  "if they gave one, and the message in the caller's own words."},
+                  "if they gave one, and the message in the caller's own words. People here: "
+                 f"{', '.join(people) or 'none listed'}."},
                  {"role": "user", "content": lines[:6000]}],
                 tools=[t for t in TOOLS if t["function"]["name"] == "take_message"], max_tokens=300,
                 tool_choice="required")
             call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
             args = json.loads(call.get("arguments") or "{}") if call.get("name") == "take_message" else {}
             if isinstance(args, dict) and args:
+                caller = clean_arg(args.get("caller_name")).lower()
+                named = {p for p in people if re.search(rf"\b{re.escape(p)}\b", lines, re.I)
+                         and p.lower() not in caller}  # the caller's own name isn't who it's for
+                if not clean_arg(args.get("for_person")) and len(named) == 1:
+                    args["for_person"] = named.pop()  # the one person the call was about
                 result, _ = await self.app.brain.tool(info, "take_message", args)
                 if isinstance(result, dict) and result.get("ok"):
                     info.flags.append("message_saved_after_call")

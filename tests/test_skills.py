@@ -350,6 +350,11 @@ def test_after_the_call_the_model_fills_in_a_missed_message(tmp_path, monkeypatc
     saved = skills.app.store.list_messages()
     assert len(saved) == 1 and saved[0]["caller_name"] == "Alex Taylor" and saved[0]["for_person"] == "Sam"
 
+    fake_llm(skills, monkeypatch, {"caller_name": "Alex Taylor", "message": "Ask Sam to call me back about Saturday."})
+    skills.route("0491570158", "12.3")
+    ended(skills, {"call_id": "12.3:a", "outcome": "completed", "transcript": CHAT})
+    assert skills.app.store.list_messages()[0]["for_person"] == "Sam"  # the only person named on the call
+
     fake_llm(skills, monkeypatch, {"caller_name": "Jordan Lee", "message": "Buy shares now."})  # guards still apply
     skills.route("0491570157", "12.2")
     ended(skills, {"call_id": "12.2:a", "outcome": "completed", "transcript": CHAT})
