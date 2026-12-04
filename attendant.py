@@ -4035,15 +4035,19 @@ class Skills:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
         if outcome != "transferred" and not info.message_for:
-            self.app.spawn(self.save_unconfirmed(info, history))  # an LLM call: don't hold up AVA's webhook
+            self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
-    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]]) -> None:
+    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
         """The model talked about a message but never saved one: keep the caller's own words, marked as such."""
         said = [t["text"] for t in history if t["role"] == "caller"]
         if not any(MESSAGE_TALK.search(t["text"]) for t in history) or len(" ".join(said).split()) < 4:
             return
         info.heard = said  # the attendant's own guards check the model's fields against these words
+        for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
+            if not self.calls and not self.app.guard.active:
+                break
+            await asyncio.sleep(5)
         try:
             # No caller is waiting now: the model fills in the message from the transcript, then the usual guards run.
             lines = "\n".join(f"{t['role'].title()}: {t['text']}" for t in history)
@@ -4068,6 +4072,7 @@ class Skills:
                 if isinstance(result, dict) and result.get("ok"):
                     info.flags.append("message_saved_after_call")
                     LOG.warning("[%s] message never saved during the call: saved from the transcript", info.uuid[:8])
+                    self._mark_message(info, ended)
                     return
                 LOG.info("[%s] after-call message refused: %s", info.uuid[:8], (result or {}).get("error"))
         except Exception as exc:  # noqa: BLE001 - the caller's own words are still kept below
@@ -4076,6 +4081,14 @@ class Skills:
         LOG.warning("[%s] message talked about but never saved: keeping the caller's words", info.uuid[:8])
         await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
                                                       f"everything the caller said) {text}"})
+        info.flags.append("message_unconfirmed")
+        self._mark_message(info, ended)
+
+    def _mark_message(self, info: CallInfo, ended: float) -> None:
+        """The call already ended as a plain hangup on the dashboard: show it as a message, keeping its end time."""
+        if info.call_id and not info.test:
+            self.app._store("end", "call_ended", info.call_id, "message", "", info.message_for, info.caller_name,
+                            info.flags, epoch=ended or None)
 
     # ---- HTTP ----------------------------------------------------------------------------------------------
     def web_app(self) -> Any:
