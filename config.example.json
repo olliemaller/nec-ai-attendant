@@ -47,5 +47,16 @@
   "retention_days": 90,
   "api_listen": "127.0.0.1",
   "api_port": 8099,
-  "api_token_file": "/etc/nec-ai-attendant.api-token"
+  "api_token_file": "/etc/nec-ai-attendant.api-token",
+  "skills_port": 0,
+  "skills_listen": "0.0.0.0",
+  "skills_token_file": "/etc/nec-ai-attendant.skills-token",
+  "skills_peers": [
+    "192.0.2.60",
+    "192.0.2.28"
+  ],
+  "ari_url": "",
+  "ari_user": "attendant",
+  "ari_secret_file": "/etc/nec-ai-attendant.ari-secret",
+  "skills_rtp_host": ""
 }
