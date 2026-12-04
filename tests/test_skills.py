@@ -425,3 +425,16 @@ def test_status_shows_the_skills_server(tmp_path, monkeypatch):
     assert skills.app.skills_status()["voice_and_pin"] == "disconnected"
     skills.app.skills = None
     assert skills.app.skills_status() is None
+
+
+def test_a_call_that_skipped_routing_is_still_logged_and_kept(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    fake_llm(skills, monkeypatch, fail=True)
+    body = {"call_id": "15.1:a", "caller_number": "0491570156", "outcome": "completed", "transcript": [
+        {"role": "assistant", "content": "Sorry, they're not answering. Can I take a message?"},
+        {"role": "user", "content": "Could you ask them to call me back about Saturday?"}]}
+    ended(skills, body)
+    assert skills.app.store.get_call("15.1")["status"] == "done"
+    assert skills.app.store.list_messages()[0]["message"].startswith("(Not confirmed")
+    ended(skills, body)  # the same webhook again: nothing twice
+    assert len(skills.app.store.list_messages()) == 1

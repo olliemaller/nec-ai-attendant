@@ -3808,6 +3808,7 @@ class Skills:
         self.calls: dict[str, CallInfo] = {}
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started: two at most
+        self.ended: dict[str, float] = {}  # call ids already logged: AVA's webhook can come twice
         self.tap: AriTap | None = None
 
     # ---- who is calling ------------------------------------------------------------------------------------
@@ -4021,7 +4022,16 @@ class Skills:
         if check and self.tap is not None:
             await self.tap.stop(check["listening"])
         if info is None:
-            return
+            if not uid or uid in self.ended or not body.get("transcript"):
+                return
+            # A call that never came through /ava/route (the message Agent after an unanswered transfer runs as
+            # a new call): log it and keep its message like any other.
+            info = self.classify(body.get("caller_number"), uid)
+            self.app.call_started(info)
+        self.ended[uid] = time.time()
+        if len(self.ended) > 500:
+            cutoff = time.time() - 3600
+            self.ended = {k: v for k, v in self.ended.items() if v > cutoff}
         outcome = str(body.get("outcome") or "")
         if outcome == "transferred":
             info.action = "transfer"
