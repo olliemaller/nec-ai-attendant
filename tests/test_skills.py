@@ -1,0 +1,396 @@
+"""Skills for AVA: routing by caller class, MCP tools keyed on the engine's call id, and the end-of-call log."""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+import attendant as at
+
+TOKEN = "t" * 32
+
+
+def skills_for(tmp_path, monkeypatch, **over):
+    cfg = at.load_config(None)
+    cfg["directory"] = {"103": "Alex", "104": "Sam", "101": "the kitchen"}
+    cfg["db_file"] = str(tmp_path / "attendant.db")
+    cfg["messages_file"] = str(tmp_path / "m.jsonl")
+    cfg["calls_file"] = str(tmp_path / "c.jsonl")
+    cfg["recordings_dir"] = str(tmp_path / "rec")
+    cfg["skills_peers"] = ["127.0.0.1"]
+    cfg.update(over)
+    app = at.App(cfg, load_models=False)
+    events = []
+
+    async def ha_event(info, stage, **extra):
+        events.append((stage, extra))
+
+    monkeypatch.setattr(app, "ha_event", ha_event)
+    monkeypatch.setattr(at, "after_hours_now", lambda cfg, when=None: False)
+    return at.Skills(app, TOKEN), events
+
+
+def meta(uid, *heard, caller="0491570156"):
+    return {at.AVA_CALL_META: {"call_id": f"{uid}:3f2c", "caller_number": caller, "heard": list(heard)}}
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_route_picks_the_agent_for_each_caller_class(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    skills.app.store.set_numbers("block", ["0491570199"])
+    assert skills.route("103", "1.1") == "household_internal"
+    assert skills.route("0491570100", "1.2") == "receptionist"
+    assert skills.route("0491570156", "1.3") == "receptionist_screen"
+    assert skills.route("0491570199", "1.4") == "block"
+    assert skills.app.store.get_call("1.3")["caller"] == "0491570156"  # on the dashboard from the first ring
+
+    skills.cfg["withheld_policy"] = "message_only"
+    assert skills.route("", "1.5") == "messages_only"
+    skills.cfg["unknown_caller_policy"] = "message_only"
+    assert skills.route("0491570157", "1.6") == "messages_only"
+    assert skills.route("0491570100", "1.7") == "receptionist"  # allowlisted callers are not screened
+
+    monkeypatch.setattr(at, "after_hours_now", lambda cfg, when=None: True)
+    assert skills.route("0491570158", "1.8") == "after_hours"
+    assert skills.route("0491570100", "1.9") == "receptionist"  # allowlisted: no after-hours limit
+    assert skills.route("104", "1.10") == "household_internal"
+    assert skills.route("x", "bad id/..") == "messages_only"  # nothing to key on: the safest Agent
+
+
+def test_take_message_runs_the_attendant_guards(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("0491570156", "2.1")
+    said = ("Is Sam there?", "My name is Alex Taylor.", "Could Sam call me back about Saturday?")
+
+    made_up = run(skills.call_tool("take_message", {"caller_name": "Jordan Lee", "message": "call back",
+                                                    "for_person": "Sam"}, meta("2.1", *said)))
+    assert made_up["ok"] is False and "hasn't said that name" in made_up["error"]
+
+    ok = run(skills.call_tool("take_message", {
+        "caller_name": "Alex Taylor", "for_person": "Sam", "callback_number": "0491 570 999",
+        "message": "Could Sam call me back about Saturday?"}, meta("2.1", *said)))
+    assert ok["ok"] is True and ok["saved"] is True and "call back" in ok["say"]
+    saved = json.loads((tmp_path / "m.jsonl").read_text().splitlines()[0])
+    assert saved["caller_id"] == "0491570156"  # the real caller ID, not anything the model wrote
+    assert saved["callback_number"] == "0491570156"  # a number the caller never said isn't trusted
+    assert saved["callback_number_unverified"] == "0491 570 999"
+    assert ("message", {"for_person": "Sam", "callback_number": "0491570156",
+                        "message": "Could Sam call me back about Saturday?"}) in events
+    assert skills.app.store.list_messages()[0]["call_id"] == "2.1"
+
+
+def test_tools_need_the_engines_call_id(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    for bad in (None, {}, {"ava/call": {"call_id": ""}}, {"ava/call": "x"}):
+        result = run(skills.call_tool("take_message", {"caller_name": "A", "message": "b"}, bad))
+        assert result["ok"] is False and "which call" in result["error"]
+    assert run(skills.call_tool("transfer_call", {"extension": "103"}, meta("3.1")))["ok"] is False
+
+
+def test_outside_callers_get_no_messages_or_house_control(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0491570156", "4.1")
+    assert run(skills.call_tool("read_messages", {}, meta("4.1")))["ok"] is False
+    house = run(skills.call_tool("house_control", {"request": "turn on the kitchen light"}, meta("4.1")))
+    assert house["ok"] is False
+    skills.app.store.set_numbers("block", ["0491570199"])
+    skills.route("0491570199", "4.2")
+    assert run(skills.call_tool("take_message", {"caller_name": "A", "message": "b"},
+                                meta("4.2", caller="0491570199")))["error"] == "not available on this call"
+
+
+def test_house_control_from_a_house_phone(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    asked = []
+
+    async def ha_converse(info, request, home=""):
+        asked.append((info.mode, request, home))
+        return {"ok": True, "speech": "Turned on the kitchen light."}
+
+    monkeypatch.setattr(skills.app, "ha_converse", ha_converse)
+    skills.route("103", "5.1")
+    result = run(skills.call_tool("house_control", {"request": "turn on the kitchen light"}, meta("5.1", caller="103")))
+    assert result["ok"] is True and asked == [("internal", "turn on the kitchen light", "")]
+    blocked = run(skills.call_tool("house_control", {"request": "unlock the front door"}, meta("5.1", caller="103")))
+    assert blocked["ok"] is False and "Home Assistant app" in blocked["error"]
+
+
+def test_call_end_is_logged_for_the_dashboard(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("0491570156", "6.1")
+    run(skills.call_ended({"call_id": "6.1:abc", "outcome": "completed", "transcript": [
+        {"role": "assistant", "content": "Hi, how can I help?"},
+        {"role": "user", "content": "Is Sam there?"},
+        {"role": "tool", "content": "{}"},
+    ]}))
+    call = skills.app.store.get_call("6.1")
+    assert call["status"] == "done" and call["outcome"] == "hangup"
+    assert [t["role"] for t in call["turns"]] == ["attendant", "caller"]
+    assert ("ended", {"outcome": "hangup"}) in events
+    run(skills.call_ended({"call_id": "6.1"}))  # a second webhook for the same call does nothing
+    assert "6.1" not in skills.calls
+
+
+def test_http_needs_peer_and_token_and_speaks_mcp(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+
+    async def go():
+        async with TestClient(TestServer(skills.web_app())) as client:
+            assert (await client.get("/ava/route", params={"caller": "103", "uid": "7.1"})).status == 401
+            r = await client.get("/ava/route", params={"caller": "103", "uid": "7.1", "token": TOKEN})
+            assert r.status == 200 and await r.text() == "household_internal"
+            auth = {"Authorization": f"Bearer {TOKEN}"}
+            init = await (await client.post("/mcp", headers=auth, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}})).json()
+            assert init["result"]["protocolVersion"] == "2025-06-18"
+            note = await client.post("/mcp", headers=auth, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            assert note.status == 202
+            listed = await (await client.post("/mcp", headers=auth, json={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json()
+            assert [t["name"] for t in listed["result"]["tools"]] == ["take_message", "read_messages", "house_control"]
+            called = await (await client.post("/mcp", headers=auth, json={
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "read_messages", "arguments": {}, "_meta": meta("7.1", caller="103")}})).json()
+            assert called["result"]["isError"] is False
+            assert json.loads(called["result"]["content"][0]["text"])["ok"] is False
+
+        skills.cfg["skills_peers"] = ["192.0.2.60"]
+        async with TestClient(TestServer(skills.web_app())) as client:
+            r = await client.get("/ava/route", params={"caller": "103", "uid": "7.2", "token": TOKEN})
+            assert r.status == 403
+
+    run(go())
+
+
+@pytest.mark.parametrize("token", ["", "short"])
+def test_skills_stay_off_without_a_proper_token(tmp_path, monkeypatch, token):
+    path = tmp_path / "skills.token"
+    path.write_text(token)
+    skills, _ = skills_for(tmp_path, monkeypatch, skills_port=18097, skills_token_file=str(path))
+    assert run(at.start_skills(skills.app)) is None
+
+
+class FakeListening:
+    def __init__(self, answers):
+        self.answers = answers  # shared with the tap: each listen takes the next answer
+
+    async def answer(self, since, within):
+        return self.answers.pop(0)
+
+    async def pin(self, since):
+        return self.answers.pop(0)
+
+
+class FakeTap:
+    def __init__(self, *answers):
+        self.answers, self.stopped, self.listened = list(answers), 0, []
+
+    async def listen(self, call_id, digits=False):
+        self.listened.append((call_id, digits))
+        return FakeListening(self.answers)
+
+    async def stop(self, listening):
+        self.stopped += 1
+
+
+def voice_ready(skills, monkeypatch, verdicts):
+    """Alex enrolled; judge_voice returns the given (passed, words_ok) in turn."""
+    monkeypatch.setattr(skills.app, "voice", type("V", (), {
+        "enrolled_people": lambda self: ["Alex"], "locked": lambda self, p, k: False,
+        "has_pin": lambda self, p: True})())
+    monkeypatch.setattr(skills.app.store, "voiceprint", lambda person: [1.0])
+    seen = []
+
+    async def judge(app, info, person, phrase, text, utt, started, late):
+        seen.append((person, utt, late))
+        return verdicts.pop(0)
+
+    monkeypatch.setattr(at, "judge_voice", judge)
+    return seen
+
+
+def test_voice_check_on_an_ava_call(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    seen = voice_ready(skills, monkeypatch, [(False, False), (True, True)])
+    skills.tap = FakeTap("not_said", (b"\0\0" * 800, 1.2), (b"\1\0" * 800, 0.8))
+    assert "verify_caller" in [t["name"] for t in skills.tools()]
+    skills.route("0491570156", "8.1")
+    m = meta("8.1", "It's Alex, can you read my messages?")
+
+    started = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert started["ok"] and started["say"].startswith("To check it's you")
+    assert skills.tap.listened == [("8.1", False)]
+    early = run(skills.call_tool("voice_result", {}, m))
+    assert "say the words" in early["error"]  # AVA hadn't said the prompt yet: still listening
+    wrong = run(skills.call_tool("voice_result", {}, m))
+    assert "verify_caller again" in wrong["error"]  # wrong words: one more go with new words
+    again = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert again["say"].startswith("Let's try different words")
+    passed = run(skills.call_tool("voice_result", {}, m))
+    assert passed["ok"], passed
+    assert passed["ok"] and "the caller is Alex" in passed["status"]
+    assert skills.calls["8.1"].voice_person == "Alex" and skills.tap.stopped == 2
+    assert [late for _, _, late in seen] == [False, False]
+
+
+def test_voice_check_fails_closed(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [(False, True)])
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9))
+    skills.route("0491570156", "9.1")
+    m = meta("9.1", "It's Alex.")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    failed = run(skills.call_tool("voice_result", {}, m))
+    assert failed["ok"] is False and "failed" in failed["status"]  # right words, wrong voice: no second go
+    assert skills.calls["9.1"].voice_person == "" and ("voice_failed", {"person": "Alex"}) in events
+    assert run(skills.call_tool("voice_result", {}, m))["ok"] is False  # nothing running any more
+    assert run(skills.call_tool("read_messages", {}, m))["ok"] is False
+
+
+def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [(True, True)])
+    import voiceid
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": "ring me"}])
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9), "1357", "2468")
+    skills.route("0491570156", "10.1")
+    m = meta("10.1", "It's Alex, read my messages please.")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    run(skills.call_tool("voice_result", {}, m))
+    asked = run(skills.call_tool("read_messages", {}, m))
+    assert asked["ok"] and "PIN" in asked["say"] and skills.tap.listened[-1] == ("10.1", True)
+    wrong = run(skills.call_tool("pin_result", {}, m))
+    assert wrong["ok"] is False and "wrong" in wrong["error"]
+    run(skills.call_tool("read_messages", {}, m))
+    right = run(skills.call_tool("pin_result", {}, m))
+    assert right["ok"], right
+    assert right["ok"] and right["messages"] == [{"from": "Sam", "message": "ring me"}]
+
+    run(skills.pin_start(skills.calls["10.1"], {"then": "messages"}))  # a check left running...
+    stopped = skills.tap.stopped
+    run(skills.call_ended({"call_id": "10.1:3f2c"}))  # ...is stopped when the call ends
+    assert skills.tap.stopped == stopped + 1 and "10.1" not in skills.checks
+
+
+def test_no_voice_tools_without_the_tap(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    names = [t["name"] for t in skills.tools()]
+    assert names == ["take_message", "read_messages", "house_control"]
+
+
+def test_listening_finds_the_answer_after_the_prompt():
+    async def go():
+        lst = at.Listening("1.1", 500)
+        loud, quiet = at.np.full(160, 4000, at.np.int16), at.np.zeros(160, at.np.int16)
+        now = at.time.monotonic()
+        assert await lst.answer(now, 3.5) == "not_said"  # nothing said to the caller yet
+        t0 = at.time.monotonic()
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(50)]  # AVA speaks for a second
+        lst.caller += [(t0 + 1.5 + i * 0.02, loud) for i in range(40)]  # the caller answers 0.5 s later
+        lst.caller += [(t0 + 2.3 + i * 0.02, quiet) for i in range(5)]
+        await asyncio.sleep(max(0, t0 + 2.6 - at.time.monotonic()))
+        pcm, started = await lst.answer(now, 3.5)
+        assert 0.4 < started < 0.6 and len(pcm) >= 40 * 320
+        lst.digits += [(at.time.monotonic(), d) for d in "2468#"]
+        assert await lst.pin(now) == "2468"
+    run(go())
+
+
+def test_a_long_answer_is_cut_at_six_seconds():
+    async def go():
+        lst = at.Listening("1.2", 500)
+        loud = at.np.full(160, 4000, at.np.int16)
+        t0 = at.time.monotonic() - 8
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(25)]
+        lst.caller += [(t0 + 1.0 + i * 0.02, loud) for i in range(350)]  # 7 s of talk, still going
+        pcm, started = await lst.answer(t0, 3.5)
+        assert 0.4 < started < 0.6 and len(pcm) <= 7 * 16000
+    run(go())
+
+
+def ended(skills, body):
+    async def go():
+        await skills.call_ended(body)
+        await asyncio.sleep(0)  # the after-call message runs as a task
+        await asyncio.gather(*[t for t in asyncio.all_tasks() if t is not asyncio.current_task()])
+    run(go())
+
+
+def fake_llm(skills, monkeypatch, args=None, fail=False):
+    async def chat(messages, tools=None, max_tokens=None, tool_choice="auto"):
+        if fail:
+            raise RuntimeError("llm down")
+        assert [t["function"]["name"] for t in tools] == ["take_message"] and tool_choice == "required"
+        return {"tool_calls": [{"function": {"name": "take_message", "arguments": json.dumps(args)}}]}
+    monkeypatch.setattr(skills.app.brain, "_chat", chat)
+
+
+CHAT = [
+    {"role": "assistant", "content": "Can I take a message?"},
+    {"role": "user", "content": "Yes, I'm Alex Taylor."},
+    {"role": "user", "content": "Ask Sam to call me back about Saturday."},
+    {"role": "assistant", "content": "I've noted that for Sam."},
+]
+
+
+def test_after_the_call_the_model_fills_in_a_missed_message(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    fake_llm(skills, monkeypatch, {"caller_name": "Alex Taylor", "for_person": "Sam",
+                                   "message": "Ask Sam to call me back about Saturday."})
+    skills.route("0491570156", "12.1")
+    ended(skills, {"call_id": "12.1:a", "outcome": "completed", "transcript": CHAT})
+    saved = skills.app.store.list_messages()
+    assert len(saved) == 1 and saved[0]["caller_name"] == "Alex Taylor" and saved[0]["for_person"] == "Sam"
+
+    fake_llm(skills, monkeypatch, {"caller_name": "Alex Taylor", "message": "Ask Sam to call me back about Saturday."})
+    skills.route("0491570158", "12.3")
+    ended(skills, {"call_id": "12.3:a", "outcome": "completed", "transcript": CHAT})
+    assert skills.app.store.list_messages()[0]["for_person"] == "Sam"  # the only person named on the call
+
+    fake_llm(skills, monkeypatch, {"caller_name": "Jordan Lee", "message": "Buy shares now."})  # guards still apply
+    skills.route("0491570157", "12.2")
+    ended(skills, {"call_id": "12.2:a", "outcome": "completed", "transcript": CHAT})
+    assert skills.app.store.list_messages()[0]["message"].startswith("(Not confirmed")
+
+
+def test_a_message_the_model_never_saved_is_kept_unconfirmed(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    fake_llm(skills, monkeypatch, fail=True)
+    skills.route("0491570156", "11.1")
+    ended(skills, {"call_id": "11.1:a", "outcome": "completed", "transcript": [
+        {"role": "assistant", "content": "Can I take a message?"},
+        {"role": "user", "content": "Yes, I'm Alex Taylor."},
+        {"role": "user", "content": "Ask Sam to call me back about Saturday."},
+        {"role": "assistant", "content": "I've noted that for Sam."},
+    ]})
+    saved = skills.app.store.list_messages()
+    assert len(saved) == 1 and saved[0]["message"].startswith("(Not confirmed")
+    assert "call me back about Saturday" in saved[0]["message"]
+
+    skills.route("0491570156", "11.2")  # a saved message, or a call with no message talk: nothing extra
+    run(skills.call_tool("take_message", {"caller_name": "Alex Taylor", "message": "Call me back."},
+                         meta("11.2", "I'm Alex Taylor.", "Call me back.")))
+    ended(skills, {"call_id": "11.2:a", "transcript": [{"role": "user", "content": "Leave a message: call me back."}]})
+    skills.route("0491570156", "11.3")
+    ended(skills, {"call_id": "11.3:a", "transcript": [{"role": "user", "content": "What time do you open today?"}]})
+    assert len(skills.app.store.list_messages()) == 2
+
+
+def test_status_shows_the_skills_server(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.skills = skills
+    skills.cfg["skills_port"] = 8097
+    skills.route("0491570156", "13.1")
+    assert skills.app.skills_status() == {"port": 8097, "ava_calls_open": 1, "voice_and_pin": "off"}
+    skills.tap = at.AriTap(skills.cfg, "secret")
+    assert skills.app.skills_status()["voice_and_pin"] == "disconnected"
+    skills.app.skills = None
+    assert skills.app.skills_status() is None

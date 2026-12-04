@@ -90,6 +90,8 @@ All JSON. Times ISO 8601 with offset.
         llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
         retention_days. Saved settings live in the engine's database and override the config file.
 - GET  /api/status also has "restart_needed": [setting names that wait for a restart] and "updater": bool.
+        "skills": null when Skills for AVA are off, else {"port", "ava_calls_open", "voice_and_pin":
+        "off" | "connected" | "disconnected"}.
 - GET  /api/v1/homes -> [{key, name, ha_url, ..., "token_set": bool}] (tokens are never returned).
 - PUT  /api/v1/homes/{key}/token {"token": "..."} | {"token": null} -> the list above; stored in the engine's
         data folder, mode 600. 404 for an unknown key.

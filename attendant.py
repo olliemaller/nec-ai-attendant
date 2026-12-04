@@ -218,6 +218,24 @@ DEFAULTS: dict[str, Any] = {
     "presence_reply": "They can't come to the phone right now, but I'm happy to take a message.",
     "emergency_reply": "If this is an emergency, please hang up and call triple zero straight away. "
                        "Otherwise, who would you like to speak to?",
+    # Skills for AVA (MCP over Streamable HTTP + call routing). Off unless skills_port is set and the token file exists.
+    "skills_listen": "0.0.0.0",
+    "skills_port": 0,  # e.g. 8097
+    "skills_token_file": "/etc/nec-ai-attendant.skills-token",
+    "skills_peers": ["192.0.2.60", "192.0.2.28"],  # AVA and the PBX: nobody else may use the skills port
+    # Voice ID and keypad PIN on AVA calls: this box listens to the call through FreePBX's ARI (snoop channels
+    # into externalMedia RTP here, keypad digits from ARI events). Off while ari_url or skills_rtp_host is empty.
+    "ari_url": "",  # e.g. http://192.0.2.28:8088/ari
+    "ari_user": "attendant",
+    "ari_secret_file": "/etc/nec-ai-attendant.ari-secret",
+    "ari_app": "attendant-skills",
+    "skills_rtp_host": "",  # this box's address as the PBX reaches it
+    "skills_rtp_ports": [40000, 40039],  # two per call being checked
+    "skills_speech_rms": 500,  # 20 ms frames louder than this count as speech when listening to a call
+    "ava_agents": {  # AVA Agent per caller class: each Agent only has the tools that class may use
+        "internal": "household_internal", "allowlisted": "receptionist", "screen": "receptionist_screen",
+        "message_only": "messages_only", "after_hours": "after_hours",
+    },
 }
 
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
@@ -1864,6 +1882,9 @@ class Guard:
         return " ".join(out)
 
 
+# Talk of a message in an AVA call: if none was saved by the end, the caller's words are kept (Skills.save_unconfirmed).
+MESSAGE_TALK = re.compile(r"\b(message|pass (it|that|this) on|let \w+ know|call (me|you|him|her|them) back|get back to)\b",
+                          re.I)
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
 
@@ -2661,14 +2682,11 @@ class CallSession:
         return await self._turn(info, loop.time())
 
     async def voice_check(self, info: CallInfo, person: str) -> str:
-        from voiceid import challenge_ok, challenge_phrase, cosine, pass_mark
+        from voiceid import challenge_phrase
 
-        voice, store, cfg = self.app.voice, self.app.store, self.cfg
-        voiceprint = store.voiceprint(person)
-        if voiceprint is None:
+        store, cfg = self.app.store, self.cfg
+        if store.voiceprint(person) is None:
             return f"{person} has no voice ID. Offer to take a message or put them through instead."
-        needed = pass_mark(float(cfg.voice_threshold), store.voice_people().get(person, {}).get("consistency"))
-        others = {p: v for p, v in store.voiceprints().items() if p != person}
         loop = asyncio.get_running_loop()
         for attempt in range(2):
             phrase = challenge_phrase()
@@ -2682,43 +2700,16 @@ class CallSession:
             started = loop.time() - asked - len(utt) / (2 * RATE) - self.seg.last_silence_ms / 1000
             late = started > float(cfg.get("voice_answer_within", 3.5))
             text, _ = await self._transcribe(utt)
-            words_ok = challenge_ok(phrase, text)
             try:
-                emb = await voice.embed(utt)
+                passed, words_ok = await judge_voice(self.app, info, person, phrase, text, utt, started, late)
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("voice ID model failed: %s", exc)
-                return "the voice check isn't working right now. Offer to take a message instead."
-            score = cosine(emb, voiceprint)
-            rival, rival_score = max(((p, cosine(emb, v)) for p, v in others.items()), key=lambda x: x[1],
-                                     default=("", None))
-            # Closer to someone else in the house than to the person they say they are: not them.
-            margin_ok = rival_score is None or score - rival_score >= float(cfg.get("voice_margin", 0.05))
-            passed = words_ok and not late and score >= needed and margin_ok
+                return VOICE_BROKEN
             if passed:
-                detail = "ok"
-            elif not words_ok:
-                detail = "wrong words"
-            elif late:
-                detail = f"answered after {started:.1f} s"
-            elif not margin_ok:
-                detail = f"sounded more like {rival}"
-            else:
-                detail = "voice didn't match"
-            LOG.info("[%s] voice check %s: words %s, started %.1f s, score %.3f (needs %.3f, nearest other %s) -> %s",
-                     info.uuid[:8], person, words_ok, started, score, needed,
-                     "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail)
-            store.log_voice_check(info.call_id, person, "voice", score, passed, detail)
-            if passed:
-                info.voice_person = person
-                info.flags.append("voice_verified")
-                return (f"voice check passed: the caller is {person}. Tell them briefly, then help with what they "
-                        "asked for.")
+                return voice_passed(info, person)
             if words_ok:
                 break  # the words were right but the voice or timing wasn't: no second go
-        info.flags.append("voice_failed")
-        self.app.spawn(self.app.ha_event(info, "voice_failed", person=person))
-        return (f"the voice check failed, so you can't confirm the caller is {person}. Don't read messages or "
-                "control anything; offer to take a message or put them through.")
+        return voice_failed(self.app, info, person)
 
     async def pin_check(self, info: CallInfo, request: str, home: str, then: str = "house") -> str:
         from voiceid import check_pin, spoken_digits
@@ -2907,6 +2898,57 @@ class CallSession:
             self.app.spawn(learning.learn_caller(info.caller, said, replies, info.action or ""))
 
 
+VOICE_BROKEN = "the voice check isn't working right now. Offer to take a message instead."
+
+
+async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: str, utt: bytes, started: float,
+                      late: bool) -> tuple[bool, bool]:
+    """One spoken answer to a voice challenge: (passed, words_ok). Logged and stored either way. Raises when the
+    voice model fails. Used by calls answered here and by AVA calls (Skills)."""
+    from voiceid import challenge_ok, cosine, pass_mark
+
+    store, cfg = app.store, app.cfg
+    voiceprint = store.voiceprint(person)
+    needed = pass_mark(float(cfg.voice_threshold), store.voice_people().get(person, {}).get("consistency"))
+    others = {p: v for p, v in store.voiceprints().items() if p != person}
+    words_ok = challenge_ok(phrase, text)
+    emb = await app.voice.embed(utt)
+    score = cosine(emb, voiceprint)
+    rival, rival_score = max(((p, cosine(emb, v)) for p, v in others.items()), key=lambda x: x[1],
+                             default=("", None))
+    # Closer to someone else in the house than to the person they say they are: not them.
+    margin_ok = rival_score is None or score - rival_score >= float(cfg.get("voice_margin", 0.05))
+    passed = words_ok and not late and score >= needed and margin_ok
+    if passed:
+        detail = "ok"
+    elif not words_ok:
+        detail = "wrong words"
+    elif late:
+        detail = f"answered after {started:.1f} s"
+    elif not margin_ok:
+        detail = f"sounded more like {rival}"
+    else:
+        detail = "voice didn't match"
+    LOG.info("[%s] voice check %s: words %s, started %.1f s, score %.3f (needs %.3f, nearest other %s) -> %s",
+             info.uuid[:8], person, words_ok, started, score, needed,
+             "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail)
+    store.log_voice_check(info.call_id, person, "voice", score, passed, detail)
+    return passed, words_ok
+
+
+def voice_passed(info: CallInfo, person: str) -> str:
+    info.voice_person = person
+    info.flags.append("voice_verified")
+    return f"voice check passed: the caller is {person}. Tell them briefly, then help with what they asked for."
+
+
+def voice_failed(app: Any, info: CallInfo, person: str) -> str:
+    info.flags.append("voice_failed")
+    app.spawn(app.ha_event(info, "voice_failed", person=person))
+    return (f"the voice check failed, so you can't confirm the caller is {person}. Don't read messages or "
+            "control anything; offer to take a message or put them through.")
+
+
 class VoiceControl:
     """Voice ID for the dashboard API and the calls: who can enrol, the armed enrolment, PINs and lockouts."""
 
@@ -3045,6 +3087,7 @@ class App:
     def __init__(self, cfg: Config, load_models: bool = True) -> None:
         self.cfg = cfg
         self.calls: dict[str, CallInfo] = {}
+        self.skills: Any = None  # Skills for AVA, when skills_port is set (start_skills)
         self.recent: dict[str, tuple[float, CallInfo, list[dict[str, Any]]]] = {}  # transferred calls
         self.bg: set[asyncio.Task[Any]] = set()
         self.brain = Brain(self)
@@ -3257,7 +3300,16 @@ class App:
             "last_call_at": self._store("status", "last_call_at"),
             "restart_needed": self.restart_needed(),
             "updater": self.updater_dir() is not None,
+            "skills": self.skills_status(),
         }
+
+    def skills_status(self) -> dict[str, Any] | None:
+        """Skills for AVA: None when off; otherwise its port, AVA calls open now and whether voice ID/PIN can run."""
+        if self.skills is None:
+            return None
+        tap = self.skills.tap
+        return {"port": int(self.cfg.get("skills_port") or 0), "ava_calls_open": len(self.skills.calls),
+                "voice_and_pin": "off" if tap is None else ("connected" if tap.connected else "disconnected")}
 
     # ---- test calls (asked for from the dashboard): the whole call path, with nothing saved or done ----
     async def test_call(self, lines: list[str], caller: str = "outside", extension: str = "",
@@ -3725,6 +3777,610 @@ class App:
         return servers
 
 
+MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+AVA_CALL_META = "ava/call"
+SKILL_NAMES = ("take_message", "read_messages", "house_control", "verify_caller", "voice_result", "pin_result")
+VOICE_RESULT_TOOL = {"type": "function", "function": {
+    "name": "voice_result",
+    "description": "After the caller has repeated the voice-check words, get the result of the voice check.",
+    "parameters": {"type": "object", "properties": {}}}}
+PIN_RESULT_TOOL = {"type": "function", "function": {
+    "name": "pin_result",
+    "description": "After asking the caller to type their PIN and the hash key, get the result (and, if it was "
+                   "right, the result of what they asked for).",
+    "parameters": {"type": "object", "properties": {}}}}
+
+
+def mcp_tool(openai_tool: dict[str, Any]) -> dict[str, Any]:
+    fn = openai_tool["function"]
+    return {"name": fn["name"], "description": fn.get("description", ""),
+            "inputSchema": fn.get("parameters") or {"type": "object", "properties": {}}}
+
+
+class Skills:
+    """The attendant's house skills for AVA, on one port: MCP tools (Streamable HTTP, JSON responses, stateless),
+    the dialplan's routing lookup and AVA's end-of-call webhook. AVA owns the conversation; the attendant keeps
+    the rules. Per-call state is keyed on the call id AVA's engine sends in tools/call _meta (never on LLM
+    arguments), and every tool runs through Brain.tool with the same guards as a call answered here."""
+
+    def __init__(self, app: App, token: str) -> None:
+        self.app, self.cfg, self.token = app, app.cfg, token
+        self.calls: dict[str, CallInfo] = {}
+        self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
+        self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started: two at most
+        self.tap: AriTap | None = None
+
+    # ---- who is calling ------------------------------------------------------------------------------------
+    def classify(self, caller_raw: Any, uid: str) -> CallInfo:
+        caller = phone_number(caller_raw)
+        internal = bool(caller) and caller in self.cfg.directory
+        allowlisted = bool(caller) and caller in self.app.numbers("allow")
+        info = CallInfo(uid, caller=caller, allowlisted=allowlisted, mode="internal" if internal else "outside",
+                        call_id=uid)
+        info.after_hours = not internal and not allowlisted and after_hours_now(self.cfg)
+        return info
+
+    def agent_for(self, info: CallInfo) -> str:
+        agents = {**DEFAULTS["ava_agents"], **(self.cfg.get("ava_agents") or {})}
+        if info.mode == "internal":
+            return agents["internal"]
+        if info.blocked:
+            return "block"
+        if info.after_hours:
+            return agents["after_hours"]
+        if info.allowlisted:
+            return agents["allowlisted"]
+        if self.cfg.unknown_caller_policy == "message_only" or (
+                not info.caller and self.cfg.withheld_policy == "message_only"):
+            return agents["message_only"]
+        return agents["screen"]
+
+    def route(self, caller_raw: Any, uid: str) -> str:
+        """Called by the dialplan before AVA answers: which Agent takes this call ('block' = hang up)."""
+        uid = self._uid(uid)
+        if not uid:
+            return agent_safe(self.cfg)
+        info = self.classify(caller_raw, uid)
+        info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
+        agent = self.agent_for(info)
+        if len(self.calls) > 200:
+            cutoff = time.time() - 3600
+            self.calls = {k: v for k, v in self.calls.items() if v.created > cutoff}
+        self.calls[uid] = info
+        self.app.call_started(info)
+        if info.blocked:
+            info.flags.append(f"blocked:{info.blocked}")
+        LOG.info("[ava %s] call from %s: %s", uid, info.caller or "withheld", agent)
+        return agent
+
+    @staticmethod
+    def _uid(raw: Any) -> str:
+        """The caller channel's Asterisk id: AVA's call id is '<channel id>' or '<channel id>:<uuid>'."""
+        uid = str(raw or "").split(":", 1)[0].strip()
+        return uid if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,63}", uid) else ""
+
+    def info_for(self, ctx: dict[str, Any]) -> CallInfo | None:
+        uid = self._uid(ctx.get("call_id"))
+        if not uid:
+            return None
+        info = self.calls.get(uid)
+        if info is None:  # the call didn't come through /ava/route: classify it from the engine's caller ID
+            info = self.calls[uid] = self.classify(ctx.get("caller_number"), uid)
+            info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
+            self.app.call_started(info)
+        heard = ctx.get("heard")
+        if isinstance(heard, list):
+            info.heard = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+        return info
+
+    # ---- MCP tools -----------------------------------------------------------------------------------------
+    def tools(self) -> list[dict[str, Any]]:
+        take = next(t for t in TOOLS if t["function"]["name"] == "take_message")
+        tools = [mcp_tool(take), mcp_tool(READ_MESSAGES_TOOL), mcp_tool(self.app.house_tool)]
+        people = self.app.voice.enrolled_people() if self.app.voice is not None else []
+        if self.tap is not None:
+            if people:
+                tools += [mcp_tool(verify_tool_for(people)), mcp_tool(VOICE_RESULT_TOOL)]
+            tools.append(mcp_tool(PIN_RESULT_TOOL))
+        return tools
+
+    async def call_tool(self, name: str, args: Any, meta: Any) -> dict[str, Any]:
+        """The result the LLM sees (JSON text). Refusals are ordinary results so the LLM can act on the reason."""
+        if name not in SKILL_NAMES:
+            return {"ok": False, "error": f"unknown tool {name}"}
+        ctx = meta.get(AVA_CALL_META) if isinstance(meta, dict) else None
+        info = self.info_for(ctx) if isinstance(ctx, dict) else None
+        if info is None:
+            return {"ok": False, "error": "this phone system didn't say which call this is, so nothing was done"}
+        if info.blocked:
+            return {"ok": False, "error": "not available on this call"}
+        args = args if isinstance(args, dict) else {}
+        if name == "voice_result":
+            result = await self.voice_result(info)
+        elif name == "pin_result":
+            result = await self.pin_result(info)
+        else:
+            result, _say = await self.app.brain.tool(info, name, args)
+            if name == "take_message" and isinstance(result, dict) and result.get("ok"):
+                # The model reads this just before it replies: callers must never be promised a callback.
+                result = {**result, "say": "Tell the caller their message has been saved. Don't say anyone will "
+                                           "call back, be told or get back to them."}
+            if info.pending == "verify":
+                result = await self.voice_start(info, str(info.pending_args.get("person", "")))
+            elif info.pending == "pin":
+                result = await self.pin_start(info, dict(info.pending_args))
+            info.pending = ""
+        self.app.log_turn(info, "tool", "", tool=name, args=args, result=result)
+        return result
+
+    # ---- voice ID and PIN on AVA calls (this box listens through ARI) --------------------------------------
+    async def voice_start(self, info: CallInfo, person: str) -> dict[str, Any]:
+        from voiceid import challenge_phrase
+
+        if self.tap is None or not person:
+            return {"ok": False, "error": "the voice check isn't available on this line: offer to take a message"}
+        tries = self.tries.get((info.call_id, person), 0)
+        if tries >= 2:
+            return {"ok": False, "status": voice_failed(self.app, info, person)}
+        try:
+            listening = await self.tap.listen(info.call_id)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
+            return {"ok": False, "error": VOICE_BROKEN}
+        phrase = challenge_phrase()
+        self.tries[(info.call_id, person)] = tries + 1
+        self.checks[info.call_id] = {"kind": "voice", "person": person, "phrase": phrase, "since": time.monotonic(),
+                                     "listening": listening, "tries": tries + 1}
+        lead = "To check it's you, please say these words after me." if tries == 0 else "Let's try different words."
+        return {"ok": True, "say": f"{lead} {phrase}.",
+                "next": "Say exactly that to the caller and wait for them to repeat it, then call voice_result."}
+
+    async def voice_result(self, info: CallInfo) -> dict[str, Any]:
+        check = self.checks.get(info.call_id)
+        if not check or check["kind"] != "voice":
+            return {"ok": False, "error": "no voice check is running: call verify_caller first"}
+        heard = await check["listening"].answer(check["since"], float(self.cfg.get("voice_answer_within", 3.5)))
+        if heard == "not_said":
+            return {"ok": False, "error": "say the words to the caller first, then call voice_result once they've "
+                                          "repeated them"}
+        self.checks.pop(info.call_id, None)
+        await self.tap.stop(check["listening"])
+        person = check["person"]
+        if heard is None:
+            if check["tries"] < 2:
+                return {"ok": False, "error": "the caller didn't say anything: call verify_caller again for new words"}
+            return {"ok": False, "status": voice_failed(self.app, info, person)}
+        utt, started = heard
+        late = started > float(self.cfg.get("voice_answer_within", 3.5))
+        text = ""
+        if self.app.stt is not None:
+            try:
+                text, _ = await self.app.stt.transcribe_detail(utt)
+            except Exception:  # noqa: BLE001
+                LOG.exception("speech recognition failed")
+        try:
+            passed, words_ok = await judge_voice(self.app, info, person, check["phrase"], text, utt, started, late)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("voice ID model failed: %s", exc)
+            return {"ok": False, "error": VOICE_BROKEN}
+        if passed:
+            return {"ok": True, "status": voice_passed(info, person)}
+        if not words_ok and check["tries"] < 2:
+            return {"ok": False, "error": "the words didn't match: call verify_caller again for new words"}
+        return {"ok": False, "status": voice_failed(self.app, info, person)}
+
+    async def pin_start(self, info: CallInfo, then: dict[str, Any]) -> dict[str, Any]:
+        if self.tap is None:
+            return {"ok": False, "error": "PIN entry isn't available on this line, so that can't be done on this call"}
+        try:
+            listening = await self.tap.listen(info.call_id, digits=True)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
+            return {"ok": False, "error": "PIN entry isn't working right now: try again later"}
+        self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening}
+        return {"ok": True, "say": "Please type your PIN on the keypad, then the hash key.",
+                "next": "Say exactly that to the caller, then call pin_result."}
+
+    async def pin_result(self, info: CallInfo) -> dict[str, Any]:
+        from voiceid import check_pin
+
+        check = self.checks.get(info.call_id)
+        if not check or check["kind"] != "pin":
+            return {"ok": False, "error": "no PIN is being asked for: call read_messages or house_control first"}
+        pin = await check["listening"].pin(check["since"])
+        if pin == "not_said":
+            return {"ok": False, "error": "ask the caller to type their PIN first, then call pin_result"}
+        self.checks.pop(info.call_id, None)
+        await self.tap.stop(check["listening"])
+        person, store = info.voice_person, self.app.store
+        passed = bool(pin) and check_pin(pin, store.pin_hash(person) or "")
+        store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
+                              ("no PIN given" if not pin else "wrong PIN"))
+        LOG.info("[ava %s] PIN check %s: %s", info.call_id, person, "pass" if passed else "fail")
+        if not passed:
+            locked = self.app.voice.locked(person, "pin")
+            return {"ok": False, "error": "the PIN was wrong" + (
+                ", and there have been too many tries this hour" if locked else "") +
+                ". Don't read messages or control anything."}
+        info.pin_ok = True
+        then = check["then"]
+        if then.get("then") == "messages":
+            return {"ok": True, "status": "PIN correct", "messages": self.app.messages_for(person)}
+        home = str(then.get("home") or "")
+        request = str(then.get("request") or "")
+        result = await (self.app.ha_converse(info, request, home=home) if home not in ("", "here")
+                        else self.app.ha_converse(info, request))
+        return {"ok": True, "status": "PIN correct", "house_control": result}
+
+    # ---- end of call ---------------------------------------------------------------------------------------
+    async def call_ended(self, body: dict[str, Any]) -> None:
+        uid = self._uid(body.get("call_id"))
+        info = self.calls.pop(uid, None) if uid else None
+        check = self.checks.pop(uid, None) if uid else None
+        self.tries = {k: v for k, v in self.tries.items() if k[0] != uid}
+        if check and self.tap is not None:
+            await self.tap.stop(check["listening"])
+        if info is None:
+            return
+        outcome = str(body.get("outcome") or "")
+        if outcome == "transferred":
+            info.action = "transfer"
+            info.name = str(body.get("transfer_target") or "")[:80]
+        history = []
+        for msg in body.get("transcript") or []:
+            if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
+                role = "caller" if msg["role"] == "user" else "attendant"
+                history.append({"role": role, "text": str(msg["content"])[:2000]})
+        for turn in history:
+            self.app.log_turn(info, turn["role"], turn["text"])
+        self.app.log_call(info, history)
+        if outcome != "transferred" and not info.message_for:
+            self.app.spawn(self.save_unconfirmed(info, history))  # an LLM call: don't hold up AVA's webhook
+        await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
+
+    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]]) -> None:
+        """The model talked about a message but never saved one: keep the caller's own words, marked as such."""
+        said = [t["text"] for t in history if t["role"] == "caller"]
+        if not any(MESSAGE_TALK.search(t["text"]) for t in history) or len(" ".join(said).split()) < 4:
+            return
+        info.heard = said  # the attendant's own guards check the model's fields against these words
+        try:
+            # No caller is waiting now: the model fills in the message from the transcript, then the usual guards run.
+            lines = "\n".join(f"{t['role'].title()}: {t['text']}" for t in history)
+            people = [v for v in self.cfg.directory.values() if not v.lower().startswith("the ")]
+            msg = await self.app.brain._chat(
+                [{"role": "system", "content": "The phone call below ended without the caller's message being saved. "
+                  "Save it with take_message: the caller's name as they said it, who it is for, their callback number "
+                  "if they gave one, and the message in the caller's own words. People here: "
+                 f"{', '.join(people) or 'none listed'}."},
+                 {"role": "user", "content": lines[:6000]}],
+                tools=[t for t in TOOLS if t["function"]["name"] == "take_message"], max_tokens=300,
+                tool_choice="required")
+            call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
+            args = json.loads(call.get("arguments") or "{}") if call.get("name") == "take_message" else {}
+            if isinstance(args, dict) and args:
+                caller = clean_arg(args.get("caller_name")).lower()
+                named = {p for p in people if re.search(rf"\b{re.escape(p)}\b", lines, re.I)
+                         and p.lower() not in caller}  # the caller's own name isn't who it's for
+                if not clean_arg(args.get("for_person")) and len(named) == 1:
+                    args["for_person"] = named.pop()  # the one person the call was about
+                result, _ = await self.app.brain.tool(info, "take_message", args)
+                if isinstance(result, dict) and result.get("ok"):
+                    info.flags.append("message_saved_after_call")
+                    LOG.warning("[%s] message never saved during the call: saved from the transcript", info.uuid[:8])
+                    return
+                LOG.info("[%s] after-call message refused: %s", info.uuid[:8], (result or {}).get("error"))
+        except Exception as exc:  # noqa: BLE001 - the caller's own words are still kept below
+            LOG.warning("[%s] after-call message failed: %s", info.uuid[:8], exc)
+        text = " / ".join(said)[:1500]
+        LOG.warning("[%s] message talked about but never saved: keeping the caller's words", info.uuid[:8])
+        await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
+                                                      f"everything the caller said) {text}"})
+
+    # ---- HTTP ----------------------------------------------------------------------------------------------
+    def web_app(self) -> Any:
+        from aiohttp import web
+
+        peers = set(self.cfg.get("skills_peers") or [])
+
+        @web.middleware
+        async def guard(request: Any, handler: Any) -> Any:
+            if request.remote not in peers:
+                return web.Response(status=403)
+            auth = request.headers.get("Authorization", "")
+            given = auth[7:] if auth.startswith("Bearer ") else request.query.get("token", "")
+            if not hmac.compare_digest(given.encode(), self.token.encode()):
+                return web.Response(status=401)
+            return await handler(request)
+
+        async def route(request: Any) -> Any:
+            return web.Response(text=self.route(request.query.get("caller"), request.query.get("uid")))
+
+        async def ended(request: Any) -> Any:
+            try:
+                body = await request.json()
+            except ValueError:
+                return web.Response(status=400)
+            if isinstance(body, dict):
+                await self.call_ended(body)
+            return web.json_response({"ok": True})
+
+        async def mcp(request: Any) -> Any:
+            try:
+                msg = await request.json()
+            except ValueError:
+                return web.json_response(rpc_error(None, -32700, "parse error"), status=400)
+            if not isinstance(msg, dict) or "method" not in msg:
+                return web.json_response(rpc_error(None, -32600, "invalid request"), status=400)
+            if "id" not in msg:  # a notification (initialized, cancelled): nothing to answer
+                return web.Response(status=202)
+            reply = await self.rpc(msg)
+            return web.json_response(reply, headers={"MCP-Protocol-Version": MCP_PROTOCOLS[0]})
+
+        async def no_get(request: Any) -> Any:  # no server-initiated stream: stateless, JSON responses only
+            return web.Response(status=405, headers={"Allow": "POST"})
+
+        app = web.Application(middlewares=[guard], client_max_size=256 * 1024)
+        app.router.add_get("/ava/route", route)
+        app.router.add_post("/ava/call-ended", ended)
+        app.router.add_post("/mcp", mcp)
+        app.router.add_get("/mcp", no_get)
+        app.router.add_delete("/mcp", no_get)
+        return app
+
+    async def rpc(self, msg: dict[str, Any]) -> dict[str, Any]:
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if method == "initialize":
+            asked = str(params.get("protocolVersion") or "")
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": asked if asked in MCP_PROTOCOLS else MCP_PROTOCOLS[0],
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "nec-ai-attendant", "version": attendant_version()}}}
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": mid, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": self.tools()}}
+        if method == "tools/call":
+            try:
+                result = await self.call_tool(str(params.get("name") or ""), params.get("arguments"),
+                                              params.get("_meta"))
+            except Exception:  # noqa: BLE001  a bug here must not leave AVA waiting
+                LOG.exception("skills tool %r failed", params.get("name"))
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "The phone system had a problem with that."}],
+                    "isError": True}}
+            return {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                "structuredContent": result, "isError": False}}
+        return rpc_error(mid, -32601, f"method not found: {method}")
+
+
+def ulaw_to_pcm(data: bytes) -> np.ndarray:
+    u = ~np.frombuffer(data, dtype=np.uint8).astype(np.int32) & 0xFF
+    mag = (((u & 0x0F) << 3) + 0x84) << ((u & 0x70) >> 4)
+    return np.where(u & 0x80, 0x84 - mag, mag - 0x84).astype(np.int16)
+
+
+class _Rtp(asyncio.DatagramProtocol):
+    def __init__(self, sink: list[tuple[float, np.ndarray]]) -> None:
+        self.sink = sink
+
+    def datagram_received(self, data: bytes, addr: Any) -> None:
+        if len(data) > 12 and len(self.sink) < 60 * 50:  # at most a minute of 20 ms packets
+            self.sink.append((time.monotonic(), ulaw_to_pcm(data[12 + 4 * (data[0] & 0x0F):])))
+
+
+class Listening:
+    """One call being listened to: the caller's side, what the caller hears, and their keypad digits."""
+
+    def __init__(self, call_id: str, speech_rms: float) -> None:
+        self.call_id, self.speech_rms = call_id, speech_rms
+        self.caller: list[tuple[float, np.ndarray]] = []
+        self.heard: list[tuple[float, np.ndarray]] = []
+        self.digits: list[tuple[float, str]] = []
+        self.made: list[tuple[str, str]] = []  # ARI resources to delete: ("channels"|"bridges", id)
+        self.transports: list[Any] = []
+        self.ports: list[int] = []
+        self.subscribed = False  # to this channel's ARI events (keypad digits)
+
+    def _loud(self, frames: list[tuple[float, np.ndarray]], since: float) -> list[float]:
+        return [t for t, f in frames if t >= since and f.size and
+                float(np.sqrt(np.mean(f.astype(np.float64) ** 2))) > self.speech_rms]
+
+    async def _after_prompt(self, since: float, wait: float = 3.0) -> float | None:
+        """When AVA finished saying the prompt (the caller-heard side goes quiet), or None if it never spoke."""
+        loop_end = time.monotonic() + 20
+        while time.monotonic() < loop_end:
+            loud = self._loud(self.heard, since)
+            now = time.monotonic()
+            if not loud and now - since > wait:
+                return None
+            if loud and now - loud[-1] > 0.5:
+                return loud[-1]
+            await asyncio.sleep(0.1)
+        return None
+
+    async def answer(self, since: float, within: float) -> tuple[bytes, float] | str | None:
+        """The caller's spoken answer after the prompt: (8 kHz PCM, seconds until they started), None for no
+        answer, 'not_said' when AVA hasn't said the prompt yet."""
+        prompt_end = await self._after_prompt(since)
+        if prompt_end is None:
+            return "not_said"
+        # shortcut: energy VAD on 20 ms frames, fine for one short phrase; webrtcvad if noisy lines misfire
+        start_by = prompt_end + max(8.0, within + 4.0)  # they must start by then (late starts fail the check)
+        while True:
+            loud = self._loud(self.caller, prompt_end)
+            now = time.monotonic()
+            # done when they pause, or 6 s after they started (a challenge phrase is short)
+            if loud and (now - loud[-1] > 0.7 or now - loud[0] > 6.0):
+                start, end = loud[0], loud[-1]
+                pcm = np.concatenate([f for t, f in self.caller if start - 0.25 <= t <= end + 0.1])
+                return pcm.astype("<i2").tobytes(), start - prompt_end
+            if not loud and now > start_by:
+                return None
+            await asyncio.sleep(0.1)
+
+    async def pin(self, since: float) -> str:
+        """Digits typed after the prompt up to #, '' for none within 15 s, 'not_said' when AVA hasn't asked."""
+        prompt_end = await self._after_prompt(since)
+        if prompt_end is None:
+            return "not_said"
+        deadline = prompt_end + 15
+        while time.monotonic() < deadline:
+            typed = "".join(d for t, d in self.digits if t >= since)
+            if "#" in typed or len(re.sub(r"\D", "", typed)) >= 6:
+                return re.sub(r"\D", "", typed.split("#")[0])
+            await asyncio.sleep(0.1)
+        return ""
+
+
+class AriTap:
+    """Listens to AVA calls from here through FreePBX's ARI: snoop channels (spy only, never whisper) bridged to
+    externalMedia RTP into this process, and keypad digits from ARI events. Nothing is ever played to a call."""
+
+    def __init__(self, cfg: Config, secret: str) -> None:
+        self.cfg, self.url, self.app_name = cfg, str(cfg.ari_url).rstrip("/"), str(cfg.ari_app)
+        self.auth = {"Authorization": "Basic " + __import__("base64").b64encode(
+            f"{cfg.ari_user}:{secret}".encode()).decode()}
+        lo, hi = (cfg.get("skills_rtp_ports") or [40000, 40039])[:2]
+        self.free = list(range(int(lo), int(hi) + 1))
+        self.by_channel: dict[str, Listening] = {}
+        self.session: Any = None
+        self.task: asyncio.Task[Any] | None = None
+        self.connected = False  # the ARI event stream is up (for the status page)
+
+    async def start(self) -> None:
+        import aiohttp
+
+        self.session = aiohttp.ClientSession(headers=self.auth, timeout=aiohttp.ClientTimeout(total=10))
+        self.task = asyncio.create_task(self._events())
+
+    async def _events(self) -> None:
+        ws_url = self.url.replace("http", "ws", 1) + f"/events?app={self.app_name}&subscribeAll=false"
+        while True:
+            try:
+                async with self.session.ws_connect(ws_url, heartbeat=20, timeout=10) as ws:
+                    LOG.info("ARI connected for voice ID and PIN (%s)", self.app_name)
+                    self.connected = True
+                    async for msg in ws:
+                        try:
+                            event = json.loads(msg.data)
+                        except (TypeError, ValueError):
+                            continue
+                        if event.get("type") == "ChannelDtmfReceived":
+                            listening = self.by_channel.get(event.get("channel", {}).get("id", ""))
+                            if listening is not None and len(listening.digits) < 40:
+                                listening.digits.append((time.monotonic(), str(event.get("digit", ""))[:1]))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("ARI events lost (%s): retrying", type(exc).__name__)
+            self.connected = False
+            await asyncio.sleep(5)
+
+    async def _req(self, method: str, path: str, **params: str) -> Any:
+        async with self.session.request(method, self.url + path, params=params) as r:
+            if r.status >= 300:
+                raise RuntimeError(f"ARI {method} {path.split('?')[0]}: {r.status}")
+            return await r.json() if r.content_type == "application/json" else None
+
+    async def listen(self, call_id: str, digits: bool = False) -> Listening:
+        """Starts listening to the caller channel `call_id` (its Asterisk id)."""
+        if call_id in self.by_channel:
+            await self.stop(self.by_channel[call_id])
+        if len(self.free) < 2:
+            raise RuntimeError("no RTP ports free")
+        listening = Listening(call_id, float(self.cfg.get("skills_speech_rms", 500)))
+        loop = asyncio.get_running_loop()
+        try:
+            for spy, sink in (("in", listening.caller), ("out", listening.heard)):
+                port = self.free.pop(0)
+                listening.ports.append(port)
+                transport, _ = await loop.create_datagram_endpoint(lambda s=sink: _Rtp(s), local_addr=("0.0.0.0", port))
+                listening.transports.append(transport)
+                snoop = await self._req("POST", f"/channels/{call_id}/snoop", spy=spy, app=self.app_name)
+                listening.made.append(("channels", snoop["id"]))
+                media = await self._req("POST", "/channels/externalMedia", app=self.app_name, format="ulaw",
+                                        external_host=f"{self.cfg.skills_rtp_host}:{port}")
+                listening.made.append(("channels", media["id"]))
+                bridge = await self._req("POST", "/bridges", type="mixing")
+                listening.made.append(("bridges", bridge["id"]))
+                await self._req("POST", f"/bridges/{bridge['id']}/addChannel", channel=f"{snoop['id']},{media['id']}")
+            if digits:
+                await self._req("POST", f"/applications/{self.app_name}/subscription", eventSource=f"channel:{call_id}")
+                listening.subscribed = True
+        except Exception:
+            await self.stop(listening)
+            raise
+        self.by_channel[call_id] = listening
+        asyncio.get_running_loop().call_later(90, lambda: asyncio.ensure_future(self.stop(listening)))
+        return listening
+
+    async def stop(self, listening: Listening) -> None:
+        if self.by_channel.get(listening.call_id) is listening:
+            del self.by_channel[listening.call_id]
+        made, listening.made = listening.made, []
+        for kind, rid in reversed(made):
+            try:
+                await self._req("DELETE", f"/{kind}/{rid}")
+            except Exception:  # noqa: BLE001  already gone with the call
+                pass
+        for transport in listening.transports:
+            transport.close()
+        listening.transports = []
+        self.free.extend(p for p in listening.ports if p not in self.free)
+        listening.ports = []
+        if listening.subscribed:
+            listening.subscribed = False
+            try:
+                await self._req("DELETE", f"/applications/{self.app_name}/subscription",
+                                eventSource=f"channel:{listening.call_id}")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def rpc_error(mid: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+
+
+def agent_safe(cfg: Config) -> str:
+    return {**DEFAULTS["ava_agents"], **(cfg.get("ava_agents") or {})}["message_only"]
+
+
+def attendant_version() -> str:
+    try:
+        from attendant_store import VERSION
+        return VERSION
+    except ImportError:
+        return "unknown"
+
+
+async def start_skills(app: App) -> Any:
+    """Skills for AVA, when skills_port is set and the token file exists."""
+    port = int(app.cfg.get("skills_port") or 0)
+    path = Path(str(app.cfg.get("skills_token_file") or ""))
+    if not port:
+        return None
+    token = path.read_text().strip() if path.is_file() else ""
+    if len(token) < 24:
+        LOG.warning("skills_port is set but %s is missing or too short: skills for AVA are off", path)
+        return None
+    from aiohttp import web
+
+    skills = app.skills = Skills(app, token)
+    secret_file = Path(str(app.cfg.get("ari_secret_file") or ""))
+    if app.cfg.get("ari_url") and app.cfg.get("skills_rtp_host") and secret_file.is_file():
+        skills.tap = AriTap(app.cfg, secret_file.read_text().strip())
+        await skills.tap.start()
+    else:
+        LOG.info("skills for AVA: no ari_url, skills_rtp_host or ARI secret, so no voice ID or PIN on AVA calls")
+    runner = web.AppRunner(skills.web_app(), access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, app.cfg.get("skills_listen") or "0.0.0.0", port).start()
+    LOG.info("skills for AVA on %s:%d", app.cfg.get("skills_listen"), port)
+    return runner
+
+
 def fixed_phrases(cfg: Config) -> list[str]:
     """Everything the attendant says word for word: pre-spoken at start so it plays without a synthesis wait."""
     personal = [opening_for(cfg, CallInfo("warm", caller=ext, mode="internal")) for ext in cfg.directory]
@@ -3746,6 +4402,7 @@ async def serve(cfg: Config) -> None:
     fixed = app.fixed = fixed_phrases(cfg)
     # Answer calls straight away; the fixed phrases are pre-spoken in the background.
     servers = await app.start(cfg.listen, cfg.audiosocket_port, cfg.agi_port)
+    skills_runner = await start_skills(app)  # noqa: F841  kept alive with the event loop
     if app.store is not None and cfg.get("api_port"):
         token = app.api_token()
         if token:
