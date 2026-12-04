@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.2] - 2026-12-04
+
+### Fixed
+
+- **AVA calls that skipped the route lookup are logged too.** AVA's message Agent after an unanswered transfer
+  runs as a new call: it now goes on the dashboard and its message is kept like any other. A repeated end-of-call
+  webhook is ignored.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed
