@@ -314,3 +314,25 @@ def test_a_long_answer_is_cut_at_six_seconds():
         pcm, started = await lst.answer(t0, 3.5)
         assert 0.4 < started < 0.6 and len(pcm) <= 7 * 16000
     run(go())
+
+
+def test_a_message_the_model_never_saved_is_kept_unconfirmed(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0491570156", "11.1")
+    run(skills.call_ended({"call_id": "11.1:a", "outcome": "completed", "transcript": [
+        {"role": "assistant", "content": "Can I take a message?"},
+        {"role": "user", "content": "Yes, I'm Alex Taylor."},
+        {"role": "user", "content": "Ask Sam to call me back about Saturday."},
+        {"role": "assistant", "content": "I've noted that for Sam."},
+    ]}))
+    saved = skills.app.store.list_messages()
+    assert len(saved) == 1 and saved[0]["message"].startswith("(Not confirmed")
+    assert "call me back about Saturday" in saved[0]["message"]
+
+    skills.route("0491570156", "11.2")  # a saved message, or a call with no message talk: nothing extra
+    run(skills.call_tool("take_message", {"caller_name": "Alex Taylor", "message": "Call me back."},
+                         meta("11.2", "I'm Alex Taylor.", "Call me back.")))
+    run(skills.call_ended({"call_id": "11.2:a", "transcript": [{"role": "user", "content": "Leave a message: call me back."}]}))
+    skills.route("0491570156", "11.3")
+    run(skills.call_ended({"call_id": "11.3:a", "transcript": [{"role": "user", "content": "What time do you open today?"}]}))
+    assert len(skills.app.store.list_messages()) == 2

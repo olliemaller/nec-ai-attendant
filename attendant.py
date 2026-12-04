@@ -1882,6 +1882,9 @@ class Guard:
         return " ".join(out)
 
 
+# Talk of a message in an AVA call: if none was saved by the end, the caller's words are kept (Skills.save_unconfirmed).
+MESSAGE_TALK = re.compile(r"\b(message|pass (it|that|this) on|let \w+ know|call (me|you|him|her|them) back|get back to)\b",
+                          re.I)
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
 
@@ -4020,8 +4023,20 @@ class Skills:
                 history.append({"role": role, "text": str(msg["content"])[:2000]})
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
+        if outcome != "transferred" and not info.message_for:
+            await self.save_unconfirmed(info, history)
         self.app.log_call(info, history)
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
+
+    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]]) -> None:
+        """The model talked about a message but never saved one: keep the caller's own words, marked as such."""
+        said = [t["text"] for t in history if t["role"] == "caller"]
+        if not any(MESSAGE_TALK.search(t["text"]) for t in history) or len(" ".join(said).split()) < 4:
+            return
+        text = " / ".join(said)[:1500]
+        LOG.warning("[%s] message talked about but never saved: keeping the caller's words", info.uuid[:8])
+        await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
+                                                      f"everything the caller said) {text}"})
 
     # ---- HTTP ----------------------------------------------------------------------------------------------
     def web_app(self) -> Any:
