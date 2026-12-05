@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.3] - 2026-12-05
+
+### Fixed
+
+- **Voice ID waits while the caller repeats the words.** A pause before the digits ("pink koala ... eight nine two
+  seven") ended the answer early, so a right answer failed as "wrong words". A challenge answer now runs until
+  1.5 s of silence, on calls answered here and on AVA calls.
+- **A failed word check logs what was asked and what was heard**, so a wrong-words failure can be checked.
+
 ## [0.7.2] - 2026-12-04
 
 ### Fixed

@@ -296,23 +296,25 @@ def test_listening_finds_the_answer_after_the_prompt():
         lst.heard += [(t0 + i * 0.02, loud) for i in range(50)]  # AVA speaks for a second
         lst.caller += [(t0 + 1.5 + i * 0.02, loud) for i in range(40)]  # the caller answers 0.5 s later
         lst.caller += [(t0 + 2.3 + i * 0.02, quiet) for i in range(5)]
-        await asyncio.sleep(max(0, t0 + 2.6 - at.time.monotonic()))
+        lst.caller += [(t0 + 3.3 + i * 0.02, loud) for i in range(40)]  # a 1 s pause, then the digits
+        await asyncio.sleep(max(0, t0 + 5.0 - at.time.monotonic()))
         pcm, started = await lst.answer(now, 3.5)
-        assert 0.4 < started < 0.6 and len(pcm) >= 40 * 320
+        assert 0.4 < started < 0.6 and len(pcm) >= 80 * 320  # both halves, not cut at the pause
         lst.digits += [(at.time.monotonic(), d) for d in "2468#"]
         assert await lst.pin(now) == "2468"
     run(go())
 
 
-def test_a_long_answer_is_cut_at_six_seconds():
+def test_a_long_answer_stops_waiting_at_eight_seconds():
     async def go():
         lst = at.Listening("1.2", 500)
         loud = at.np.full(160, 4000, at.np.int16)
-        t0 = at.time.monotonic() - 8
+        t0 = at.time.monotonic() - 10
         lst.heard += [(t0 + i * 0.02, loud) for i in range(25)]
-        lst.caller += [(t0 + 1.0 + i * 0.02, loud) for i in range(350)]  # 7 s of talk, still going
-        pcm, started = await lst.answer(t0, 3.5)
-        assert 0.4 < started < 0.6 and len(pcm) <= 7 * 16000
+        lst.caller += [(t0 + 1.0 + i * 0.02, loud) for i in range(450)]  # 9 s of talk, no pause yet
+        # 8 s after they started, the answer is taken without waiting for a pause, and none of it is lost
+        pcm, started = await asyncio.wait_for(lst.answer(t0, 3.5), 1.0)
+        assert 0.4 < started < 0.6 and len(pcm) == 450 * 320
     run(go())
 
 
