@@ -502,6 +502,11 @@ def test_handover_carries_the_verification_to_the_new_leg(tmp_path, monkeypatch)
     # ... and on to house control from the concierge leg.
     assert skills.route("0491570100", "21.3", "house_control", "21.2") == "house_control"
     assert skills.calls["21.3"].voice_person == "Alex" and skills.calls["21.3"].pin_ok
+    # Back to reception: the usual Agent, still verified.
+    assert skills.route("0491570100", "21.4", "reception", "21.3") == "receptionist"
+    assert skills.calls["21.4"].voice_person == "Alex"
+    assert skills.route("0491570156", "21.5", "reception", "21.3") == "receptionist_screen"
+    assert skills.calls["21.5"].voice_person == ""
 
 
 def test_a_forged_handover_from_another_callers_call_is_refused(tmp_path, monkeypatch):
@@ -562,3 +567,30 @@ def test_announce_and_shopping_list_follow_the_look_up_rule(tmp_path, monkeypatc
     assert run(skills.call_tool("shopping_list", {"action": "add"}, h))["ok"] is False
     items[:] = [f"thing {n}" for n in range(12)]
     assert run(skills.call_tool("shopping_list", {"action": "read"}, h))["result"].endswith("and 2 more.")
+
+
+def test_the_concierge_briefing_is_only_for_the_household(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.ha_token = "fake-token"
+
+    async def weather(when, days):
+        return "Today, sunny, with a top of 24 and a low of 12 degrees."
+
+    async def calendar(when, days):
+        return "Today: Recycling bin."
+
+    monkeypatch.setattr(skills.app, "weather", weather)
+    monkeypatch.setattr(skills.app, "calendar", calendar)
+    skills.route("103", "24.1")
+    assert run(skills.briefing("24.1:9a")) == ("Today, sunny, with a top of 24 and a low of 12 degrees. "
+                                               "Today: Recycling bin. There are no new messages.")
+    skills.route("0491570156", "24.2")
+    assert run(skills.briefing("24.2")) == ""  # not verified: nothing about the house
+    assert run(skills.briefing("24.9")) == ""  # no such call
+
+    async def slow(when, days):
+        raise TimeoutError
+
+    monkeypatch.setattr(skills.app, "weather", slow)
+    skills.calls["24.2"].voice_person = "Alex"
+    assert run(skills.briefing("24.2")) == "Today: Recycling bin. There are no new messages."

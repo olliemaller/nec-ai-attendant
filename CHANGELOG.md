@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] - 2026-12-05
+
+### Added
+
+- **`GET /ava/briefing?uid=`** for an AVA pre-call lookup: the concierge greets a house phone or a
+  verified caller with today's weather, today's calendar (bin day) and how many new messages there are.
+  Anyone else gets an empty briefing. Each part waits 3 s at most and is left out if it fails.
+- **Back to reception keeps the verification.** `/ava/route` with `agent=reception` returns the
+  caller's usual Agent, and a verified caller stays verified.
+
 ## [0.9.0] - 2026-12-05
 
 ### Added: handover to the concierge and house control
