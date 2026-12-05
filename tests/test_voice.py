@@ -509,3 +509,29 @@ def test_a_spoken_pin_is_ignored_unless_allowed(tmp_path):
     note = asyncio.run(s.pin_check(info, "turn on the lights", ""))
     assert not info.pin_ok and "wrong" in note and "say it" not in sc.said[0].lower()
     assert app.store.voice_checks()[0]["detail"] == "no PIN given"
+
+
+def test_challenge_answer_waits_through_a_pause(tmp_path, monkeypatch):
+    """Repeating the words, people pause before the digits: the answer must not end at an ordinary turn gap."""
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)
+    monkeypatch.setattr(vid, "challenge_phrase", lambda rng=None: "pink koala eight nine")
+
+    async def embed_me(pcm):
+        return ME
+
+    info = at.CallInfo("u9", caller="0491570157", mode="outside", call_id="c9")
+    s = session_for(app, info)
+    Script(s, ["pink koala 8 9"])
+    seen = []
+    answer = s._answer
+
+    async def watching(timeout):
+        seen.append(s.seg.end_frames * at.FRAME_MS)
+        return await answer(timeout)
+
+    s._answer = watching
+    before = s.seg.end_frames
+    app.voice.embed = embed_me
+    assert "passed" in asyncio.run(s.voice_check(info, "Alex"))
+    assert seen == [int(at.CHALLENGE_PAUSE_S * 1000)] and s.seg.end_frames == before
