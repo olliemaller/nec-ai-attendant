@@ -18,8 +18,9 @@ Assistant events so you can announce calls on speakers or get a notification.
 
 Everything runs on your own hardware. Speech-to-text (faster-whisper), the language model
 (any OpenAI-compatible server, such as llama.cpp) and the voice (Kokoro or Piper) are local, and
-the service never contacts the internet while it runs. The only network check is the
-"Check for updates" button in the dashboard.
+the service never contacts the internet while it runs. The only network calls are the
+"Check for updates" button in the dashboard and, if you add a share watchlist (`lookup_stocks`),
+delayed share prices (only the ticker is sent).
 
 - **Answers on the first ring** and keeps the waits short: it starts transcribing at the caller's
   first pause, speaks the first words of a reply while the rest is still being written, and
@@ -35,6 +36,9 @@ the service never contacts the internet while it runs. The only network check is
   six random words straight away and must sound like themselves, by their own pass mark, and more like
   themselves than anyone else in the house. Then they can hear their messages (from an unlisted number
   only with their keypad PIN) and, with the PIN, control the house. Failed checks go to Home Assistant.
+- **Information for the household:** house phones and voice-verified callers can ask for the
+  weather, what's on the calendar, who's home, bin day and share prices (`look_up`, from Home
+  Assistant). Outside callers who haven't been verified are told it isn't available.
 - **More than one home:** house phones (and verified callers) can ask about or control another
   home's Home Assistant, and announce calls and messages there.
 - **Test calls** from the dashboard: a scripted caller runs through the whole call path and every
@@ -113,6 +117,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. |
 | `record_calls`, `retention_days` | Recording on or off, and how long recordings are kept. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
+| `lookup_weather_entity`, `lookup_calendars`, `lookup_entities`, `lookup_stocks` | What `look_up` reads: the weather entity (default: the first `weather.*`), calendars (default: all), other entities read out by name and state (such as a bin day sensor), and a share watchlist (empty by default; ASX unless a ticker has its own suffix, about 15 minutes delayed, cached 5 minutes). |
 | `learn_callers`, `learn_lessons`, `review_time` | What it learns between calls (see above). |
 | `fast_transfer`, `first_clause` | Answer "Can I speak to Alex?" without the model; speak a reply's first words early. |
 | `stt_early_ms`, `turn_extend_ms` | Start transcribing at the first pause (200 ms); wait up to 1.2 s more when the caller sounds unfinished. |
@@ -131,7 +136,7 @@ addresses in `skills_peers`) it offers:
 
 - `GET /ava/route?caller=&uid=`: which AVA Agent takes the call, by caller class (house phone,
   allowlisted, unknown, withheld, after hours) or `block`. The dialplan asks this before AVA answers.
-- `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, voice and PIN checks), each
+- `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, voice and PIN checks), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
   name or message is refused, a number the caller never said is stored as unverified.
 - `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.

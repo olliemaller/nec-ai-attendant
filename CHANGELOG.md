@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-05
+
+### Added: information for the household
+
+- **`look_up`** answers in a sentence or two from this home's Home Assistant: the weather (today,
+  tomorrow, a weekday, a date or the week, from `weather.get_forecasts`), what's on the calendar
+  (`calendar.get_events`), who's home (`person.*`), other entities you list (such as bin day) and
+  share prices on a watchlist (empty by default; Yahoo's free chart API, about 15 minutes delayed,
+  cached 5 minutes, only the ticker is sent).
+- **Only for the household.** House phones and callers who passed voice ID can use it; anyone else is
+  told politely it isn't available. The rule is in code as well as the prompt. A verified caller can
+  now be told who's home.
+- New config keys, all optional: `lookup_weather_entity`, `lookup_calendars`, `lookup_entities`,
+  `lookup_stocks`. `look_up` is also an MCP tool for AVA.
+
+### Fixed
+
+- **One message per call, not two.** When the model called `take_message` again (often as the caller
+  said goodbye), a second message was saved. The second call now updates the first: what the caller
+  added is appended, a new callback number replaces the old one, and nothing is announced twice.
+  A message for a different person is still its own message.
+
 ## [0.7.3] - 2026-12-05
 
 ### Fixed
