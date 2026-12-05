@@ -121,6 +121,25 @@ def test_house_control_from_a_house_phone(tmp_path, monkeypatch):
     assert blocked["ok"] is False and "Home Assistant app" in blocked["error"]
 
 
+def test_look_up_only_for_house_phones_and_verified_callers(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    asked = []
+
+    async def look_up(info, topic, day=""):
+        asked.append((info.mode, topic, day))
+        return {"ok": True, "result": "Today, sunny, with a top of 24 degrees."}
+
+    monkeypatch.setattr(skills.app, "look_up", look_up)
+    skills.route("103", "7.1")
+    assert run(skills.call_tool("look_up", {"topic": "weather"}, meta("7.1", caller="103")))["ok"] is True
+    skills.route("0491570156", "7.2")
+    refused = run(skills.call_tool("look_up", {"topic": "who_is_home"}, meta("7.2")))
+    assert refused["ok"] is False and "not available" in refused["error"]
+    skills.calls["7.2"].voice_person = "Alex"  # passed the voice check
+    assert run(skills.call_tool("look_up", {"topic": "calendar", "day": "Tomorrow"}, meta("7.2")))["ok"] is True
+    assert asked == [("internal", "weather", ""), ("outside", "calendar", "tomorrow")]
+
+
 def test_call_end_is_logged_for_the_dashboard(tmp_path, monkeypatch):
     skills, events = skills_for(tmp_path, monkeypatch)
     skills.route("0491570156", "6.1")
@@ -154,7 +173,8 @@ def test_http_needs_peer_and_token_and_speaks_mcp(tmp_path, monkeypatch):
             assert note.status == 202
             listed = await (await client.post("/mcp", headers=auth, json={
                 "jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json()
-            assert [t["name"] for t in listed["result"]["tools"]] == ["take_message", "read_messages", "house_control"]
+            assert [t["name"] for t in listed["result"]["tools"]] == ["take_message", "read_messages",
+                                                                      "house_control", "look_up"]
             called = await (await client.post("/mcp", headers=auth, json={
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "read_messages", "arguments": {}, "_meta": meta("7.1", caller="103")}})).json()
@@ -283,7 +303,7 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
 def test_no_voice_tools_without_the_tap(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     names = [t["name"] for t in skills.tools()]
-    assert names == ["take_message", "read_messages", "house_control"]
+    assert names == ["take_message", "read_messages", "house_control", "look_up"]
 
 
 def test_listening_finds_the_answer_after_the_prompt():

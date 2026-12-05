@@ -767,14 +767,46 @@ def test_messages_are_capped_per_call(tmp_path):
         app, _ = make_app([], [])
         app.cfg["messages_file"] = str(tmp_path / "m.jsonl")
         said = "It's Sam, the parcel is at the post office, the car is at the garage, the dog is at the vet"
+        app.cfg["directory"].update({"104": "Jo", "105": "Kim"})
         info = guard_info(heard=[said])
         out = []
-        for msg in ["the parcel is at the post office", "the car is at the garage", "the dog is at the vet"]:
-            out.append((await app.brain.tool(info, "take_message", {"caller_name": "Sam", "message": msg}))[0])
+        for who, msg in [("Alex", "the parcel is at the post office"), ("Jo", "the car is at the garage"),
+                         ("Kim", "the dog is at the vet")]:
+            out.append((await app.brain.tool(info, "take_message",
+                                             {"caller_name": "Sam", "message": msg, "for_person": who}))[0])
         return out
 
-    first, second, third = asyncio.run(go())
+    first, second, third = asyncio.run(go())  # one message each for two people; a third person is refused
     assert first["ok"] and second["ok"] and third["ok"] is False
+
+
+def test_second_take_message_updates_the_first(tmp_path):
+    """The model called take_message again at goodbye: one message, with what the caller added."""
+    from attendant_store import Store
+
+    async def go():
+        app, _ = make_app([], [])
+        app.cfg["messages_file"] = str(tmp_path / "m.jsonl")
+        app.store = Store(str(tmp_path / "a.db"), str(tmp_path), "Australia/Melbourne")
+        app.store.call_started("c1", "0491570157", "outside", False)
+        info = guard_info(heard=["It's Sam, the parcel is at the post office",
+                                 "can she call me back on oh four nine one five seven oh one five nine, bye"])
+        info.call_id = "c1"
+        first = await app.brain.tool(info, "take_message", {"caller_name": "Sam", "for_person": "Alex",
+                                                            "message": "The parcel is at the post office"})
+        second = await app.brain.tool(info, "take_message", {"caller_name": "Sam", "message": "Call me back",
+                                                             "callback_number": "0491570159"})
+        await asyncio.sleep(0)
+        return app, first, second
+
+    app, first, second = asyncio.run(go())
+    assert first[0]["ok"] and second[0]["ok"]
+    msgs = app.store.list_messages("all")
+    assert len(msgs) == 1
+    assert msgs[0]["for_person"] == "Alex" and msgs[0]["callback_number"] == "0491570159"
+    assert msgs[0]["message"] == "The parcel is at the post office. Call me back"
+    assert [e[0] for e in app.events].count("message") == 1  # announced once
+    assert at.merge_message("the parcel came", "The parcel came, thanks") == "The parcel came, thanks"
 
 
 def test_house_control_refuses_locks_and_alarm():
@@ -2042,3 +2074,120 @@ def test_noise_on_the_line_raises_the_gate():
     s._drain_input(0)   # listening: learns the line noise
     noise = float(np.percentile(s.noise_hist, 20))
     assert s._echo_gate(0, 0) >= int(2.5 * noise) > 0
+
+
+def _lookup_app(monkeypatch):
+    """An app whose Home Assistant is fake (fictional entities and events)."""
+    app, _ = make_app([], [])
+    app.ha_token = "fake-token"
+    app.cfg["timezone"] = "Australia/Melbourne"
+    states = [
+        {"entity_id": "weather.forecast_home", "state": "sunny", "attributes": {}},
+        {"entity_id": "calendar.family", "state": "off", "attributes": {}},
+        {"entity_id": "calendar.school", "state": "off", "attributes": {}},
+        {"entity_id": "person.alex", "state": "home", "attributes": {"friendly_name": "Alex"}},
+        {"entity_id": "person.jo", "state": "not_home", "attributes": {"friendly_name": "Jo"}},
+        {"entity_id": "person.kim", "state": "Work", "attributes": {"friendly_name": "Kim"}},
+        {"entity_id": "sensor.bin_day", "state": "Tuesday", "attributes": {"friendly_name": "Bin day"}},
+    ]
+    posts = []
+
+    async def get(path):
+        assert path == "/api/states"
+        return states
+
+    async def post(path, payload, home=""):
+        posts.append((path, payload))
+        if path.startswith("/api/services/weather/get_forecasts"):
+            return {"service_response": {"weather.forecast_home": {"forecast": [
+                {"datetime": "2026-12-05T00:00:00+11:00", "condition": "sunny", "temperature": 27.6, "templow": 14,
+                 "precipitation_probability": 5},
+                {"datetime": "2026-12-06T00:00:00", "condition": "lightning-rainy", "temperature": 21,
+                 "templow": 15.2, "precipitation_probability": 80}]}}}
+        if path.startswith("/api/services/calendar/get_events"):
+            return {"service_response": {
+                "calendar.family": {"events": [{"start": "2026-12-06T16:00:00+11:00", "summary": "Soccer"},
+                                               {"start": "2026-12-06", "summary": "Market day"}]},
+                "calendar.school": {"events": [{"start": "2026-12-06T09:30:00+11:00", "summary": "Dentist"}]}}}
+        raise AssertionError(path)
+
+    app._ha_get, app._ha_post = get, post
+
+    class Fixed(at.dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.dt.datetime(2026, 12, 5, 9, 0, tzinfo=tz)
+
+    monkeypatch.setattr(at.dt, "datetime", Fixed)
+    return app, posts
+
+
+def test_look_up_reads_home_assistant(monkeypatch):
+    app, posts = _lookup_app(monkeypatch)
+    app.cfg["lookup_entities"] = ["sensor.bin_day", "sensor.missing"]
+    house = at.CallInfo("u1", caller="103", mode="internal")
+
+    def ask(topic, day=""):
+        return asyncio.run(app.brain.tool(house, "look_up", {"topic": topic, "day": day}))[0]
+
+    assert ask("weather", "tomorrow")["result"] == ("Tomorrow, stormy with rain, with a top of 21 and a low of 15 "
+                                                    "degrees, 80 per cent chance of rain.")
+    assert posts[-1][1] == {"entity_id": "weather.forecast_home", "type": "daily"}
+    assert ask("weather", "week")["result"].startswith("Today, sunny, with a top of 28 and a low of 14 degrees")
+    assert ask("calendar", "Sunday")["result"] == "Tomorrow: Market day, Dentist at 9:30 am, Soccer at 4 pm."
+    assert posts[-1][1]["entity_id"] == ["calendar.family", "calendar.school"]
+    assert posts[-1][1]["start_date_time"].startswith("2026-12-06T00:00:00")
+    assert ask("who_is_home")["result"] == "Alex is home. Jo and Kim (at Work) are out."
+    assert ask("house_info")["result"] == "Bin day: Tuesday."
+    assert ask("stocks")["result"] == "There are no shares on the watchlist."
+    assert ask("weather", "someday")["ok"] is False
+    app.ha_token = ""
+    assert ask("weather")["ok"] is False
+
+
+def test_look_up_is_refused_to_unverified_outside_callers(monkeypatch):
+    app, posts = _lookup_app(monkeypatch)
+    outside = at.CallInfo("u2", caller="0491570157", mode="outside")
+    res = asyncio.run(app.brain.tool(outside, "look_up", {"topic": "who_is_home"}))[0]
+    assert res["ok"] is False and "not available" in res["error"] and not posts
+    assert "look_up" not in [t["function"]["name"] for t in app.brain.tools_for(outside)]
+    assert "look_up" in [t["function"]["name"] for t in app.brain.tools_for(at.CallInfo("u3", caller="103",
+                                                                                           mode="internal"))]
+    outside.voice_person = "Alex"
+    assert asyncio.run(app.brain.tool(outside, "look_up", {"topic": "who_is_home"}))[0]["ok"] is True
+    # A verified household member may hear who's home; anyone else still gets the presence line.
+    assert app.guard.filter_output(outside, "Alex is home.") == "Alex is home."
+    assert app.guard.filter_output(at.CallInfo("u4", mode="outside"), "Alex is home.") == app.cfg.presence_reply
+
+
+def test_share_prices_are_cached_and_fail_politely(monkeypatch):
+    import httpx
+
+    app, _ = make_app([], [])
+    app.cfg["lookup_stocks"] = ["xyz", "QQQ.NZ", "bad ticker!"]
+    asked = []
+
+    class Client:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, params=None):
+            asked.append(url.rsplit("/", 1)[1])
+            if "QQQ" in url:
+                raise httpx.ConnectError("no route")
+            return httpx.Response(200, json={"chart": {"result": [{"meta": {
+                "regularMarketPrice": 12.34, "chartPreviousClose": 12.0}}]}}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    first = asyncio.run(app.stock_prices())
+    assert first == ("XYZ is 12 dollars 34, up 2.8 per cent today. I couldn't get QQQ right now. "
+                     "Prices are delayed about 15 minutes.")
+    asyncio.run(app.stock_prices())
+    assert asked == ["XYZ.AX", "QQQ.NZ", "QQQ.NZ"]  # XYZ came from the cache; only tickers are sent
+    assert at.stock_ticker("../etc") == "" and at.stock_ticker("^axjo") == "^AXJO"

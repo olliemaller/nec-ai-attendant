@@ -34,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.7.3"
+VERSION = "0.8.0"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -397,6 +397,13 @@ class Store:
         msg = self.get_message(cur.lastrowid) or {}
         self.publish("message", msg)
         return int(cur.lastrowid)
+
+    def update_message(self, msg_id: int, rec: dict[str, Any]) -> dict[str, Any] | None:
+        """A message saved earlier on the same call, with what the caller added (one message, not two)."""
+        self.db.execute("UPDATE messages SET for_person = ?, caller_name = ?, callback_number = ?, message = ? "
+                        "WHERE id = ?", (rec.get("for_person", ""), rec.get("caller_name", ""),
+                                         rec.get("callback_number", ""), rec.get("message", ""), msg_id))
+        return self.get_message(msg_id)
 
     def purge(self, days: int) -> int:
         """Removes calls (with their turns) older than `days`; messages stay until marked done and old."""
