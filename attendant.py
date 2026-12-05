@@ -100,7 +100,8 @@ DEFAULTS: dict[str, Any] = {
     # Said straight away when a message can't be saved yet because the caller hasn't said what it is.
     "ask_message_prompt": "Sure. What would you like me to pass on?",
     "fallback_prompt": "Sorry, I'm having a bit of trouble, so I'll ring the house for you now.",
-    "tool_acks": {"take_message": "Sure, one moment.", "house_control": "Let me check."},
+    "tool_acks": {"take_message": "Sure, one moment.", "house_control": "Let me check.",
+                  "look_up": "Let me check."},
     "silence_prompt": "Hello? Are you still there?",
     "filler": "Sure, just a sec.",
     "filler_after": 2.0,
@@ -118,6 +119,11 @@ DEFAULTS: dict[str, Any] = {
     "ha_agent_id": "conversation.extended_openai_conversation",
     "ha_event_type": "nec_ai_attendant_call",  # HA automations trigger on this name
     "ha_timeout": 8,
+    # ---- look_up: information for house phones and voice-verified household members (read-only) ----
+    "lookup_weather_entity": "",  # e.g. "weather.forecast_home"; empty = this home's first weather.* entity
+    "lookup_calendars": [],  # calendar.* entities to read; empty = all of them
+    "lookup_entities": [],  # other entities read out by name and state when asked (e.g. a bin day sensor)
+    "lookup_stocks": [],  # share tickers, e.g. ["BHP", "CBA"] (ASX unless the ticker has its own .XX suffix)
     # ---- voice ID: household members enrol by phone (voiceid.py); outside calls can then verify them ----
     "voice_id": True,
     "voice_model": "/opt/nec-ai-attendant/voices/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
@@ -466,7 +472,8 @@ def config_problems(cfg: Config) -> list[str]:
         problems.append("review_time must be a 24-hour time such as 03:30")
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
         problems.append("vad_aggressiveness must be 0, 1, 2 or 3")
-    for key in ("blocklist", "allowed_peers", "blocked_words"):
+    for key in ("blocklist", "allowed_peers", "blocked_words", "lookup_calendars", "lookup_entities",
+                "lookup_stocks"):
         if not isinstance(cfg.get(key), list):
             problems.append(f"{key} must be a list")
     problems += other_home_problems(cfg.get("other_homes"))
@@ -650,6 +657,7 @@ class CallInfo:
     created: float = field(default_factory=time.time)
     heard: list[str] = field(default_factory=list)
     saved: list[str] = field(default_factory=list)  # messages saved on this call (normalised text)
+    messages: dict[str, dict[str, Any]] = field(default_factory=dict)  # who for -> {"id", "record"} on this call
     call_id: str = ""  # Asterisk UNIQUEID: one id for the whole call, across missed-transfer returns
     recorded: bool = False  # the dialplan records this call (decided at FastAGI start)
     after_hours: bool = False  # an outside, not allowlisted call inside the after-hours window: messages only
@@ -1038,6 +1046,31 @@ READ_MESSAGES_TOOL = {
 }
 
 
+LOOKUP_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "look_up",
+        "description": "Look up information for the caller: the weather forecast, what's on the household "
+                       "calendar, who's home, other house information such as bin day (house_info), or share "
+                       "prices on the household's watchlist (stocks). The result is a short answer to say.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string",
+                          "enum": ["weather", "calendar", "who_is_home", "house_info", "stocks"]},
+                "day": {"type": "string", "description": "For weather or calendar: today (the default), tomorrow, "
+                                                         "a weekday name, a date as YYYY-MM-DD, or week"},
+            },
+            "required": ["topic"],
+        },
+    },
+}
+# Home Assistant's weather conditions, as spoken.
+CONDITIONS = {"clear-night": "clear", "partlycloudy": "partly cloudy", "lightning": "stormy",
+              "lightning-rainy": "stormy with rain", "snowy-rainy": "sleety", "windy-variant": "windy and cloudy",
+              "exceptional": "wild weather"}
+
+
 def house_tool_for(homes: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """HOUSE_TOOL, plus a home choice when other homes are set up. Built once, so the tool list stays
     byte-identical between calls (llama's prompt cache)."""
@@ -1077,6 +1110,107 @@ def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]
     return env_ok and files_ok, files
 
 
+def lookup_day(day: str, now: dt.datetime) -> tuple[dt.date, int] | None:
+    """(first day, number of days) for look_up's day: today, tomorrow, a weekday, YYYY-MM-DD or week."""
+    today = now.date()
+    day = day.strip().lower().removeprefix("on ").removeprefix("this ").removeprefix("next ")
+    if day in ("", "today", "tonight"):
+        return today, 1
+    if day == "tomorrow":
+        return today + dt.timedelta(days=1), 1
+    if day in ("week", "the week", "the next few days", "next few days", "weekend", "the weekend"):
+        if "weekend" in day:
+            return today + dt.timedelta(days=(5 - today.weekday()) % 7), 2
+        return today, 3
+    names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    if day in names:
+        return today + dt.timedelta(days=(names.index(day) - today.weekday()) % 7), 1
+    try:
+        return dt.date.fromisoformat(day), 1
+    except ValueError:
+        return None
+
+
+def local_time(value: str, tz: ZoneInfo) -> dt.datetime:
+    """A Home Assistant time in the home's time zone (a time with no zone is already the home's)."""
+    t = dt.datetime.fromisoformat(value)
+    return t.astimezone(tz) if t.tzinfo else t.replace(tzinfo=tz)
+
+
+def day_label(d: dt.date, today: dt.date) -> str:
+    if d == today:
+        return "Today"
+    if d == today + dt.timedelta(days=1):
+        return "Tomorrow"
+    return d.strftime("%A") if 0 < (d - today).days < 7 else d.strftime("%A %-d %B")
+
+
+def weather_words(f: dict[str, Any], d: dt.date, today: dt.date) -> str:
+    """One forecast day as a short spoken sentence (Home Assistant's own units: degrees for an Australian home)."""
+    cond = str(f.get("condition") or "")
+    words = [f"{day_label(d, today)}, {CONDITIONS.get(cond, cond.replace('-', ' '))}" if cond else day_label(d, today)]
+    if f.get("temperature") is not None:
+        words.append(f"a top of {round(float(f['temperature']))}")
+    if f.get("templow") is not None:
+        words.append(f"a low of {round(float(f['templow']))}")
+    rain = f.get("precipitation_probability")
+    tail = f", {round(float(rain))} per cent chance of rain" if rain is not None else ""
+    if len(words) == 1:
+        return f"{words[0]}{tail}."
+    return f"{words[0]}, with {' and '.join(words[1:])} degrees{tail}."
+
+
+def who_is_home(states: list[dict[str, Any]]) -> str:
+    home, away = [], []
+    for e in states:
+        if not str(e.get("entity_id", "")).startswith("person."):
+            continue
+        name = str((e.get("attributes") or {}).get("friendly_name") or e["entity_id"].split(".", 1)[1].title())
+        state = str(e.get("state", ""))
+        if state == "home":
+            home.append(name)
+        elif state not in ("unknown", "unavailable"):
+            away.append(name if state == "not_home" else f"{name} (at {state})")
+    if not home and not away:
+        return "I can't tell who's home right now."
+    out = f"{and_list(home)} {'is' if len(home) == 1 else 'are'} home." if home else "Nobody's home."
+    return out + (f" {and_list(away)} {'is' if len(away) == 1 else 'are'} out." if away else "")
+
+
+def house_info(states: list[dict[str, Any]], wanted: list[Any]) -> str:
+    by_id = {e.get("entity_id"): e for e in states}
+    said = []
+    for entity in wanted:
+        e = by_id.get(str(entity))
+        if not e or e.get("state") in (None, "unknown", "unavailable"):
+            continue
+        attrs = e.get("attributes") or {}
+        unit = f" {attrs['unit_of_measurement']}" if attrs.get("unit_of_measurement") else ""
+        said.append(f"{attrs.get('friendly_name') or entity}: {e['state']}{unit}.")
+    return " ".join(said) or "There's no house information set up."
+
+
+def and_list(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def stock_ticker(raw: Any) -> str:
+    """A safe ticker for the quote URL: ASX unless it has its own exchange suffix ('' when it isn't a ticker)."""
+    t = str(raw or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9^][A-Z0-9-]{0,9}(\.[A-Z]{1,3})?", t):
+        return ""
+    return t if "." in t or t.startswith("^") else f"{t}.AX"
+
+
+def money(price: float) -> str:
+    dollars, cents = int(price), round((price - int(price)) * 100)
+    if cents == 100:
+        dollars, cents = dollars + 1, 0
+    if dollars == 0:
+        return f"{cents} cents"
+    return f"{dollars} dollars" + (f" {cents}" if cents else "")
+
+
 class Brain:
     def __init__(self, app: App) -> None:
         self.app = app
@@ -1103,8 +1237,9 @@ class Brain:
             policy = (
                 "This call is from a phone inside the house. For anything about the house (lights, temperature, "
                 "blinds, air conditioning, alarm status, doors, media), call house_control with the request and "
-                "then tell the caller the result in a short sentence. You can still put them through to another "
-                "room or take a message."
+                "then tell the caller the result in a short sentence. For the weather, the calendar, who's home, "
+                "bin day or share prices, call look_up. You can still put them through to another room or take a "
+                "message."
             )
             if self.app.homes:
                 others = "; ".join(f"home=\"{k}\" for {h['name']}" for k, h in self.app.homes.items())
@@ -1131,7 +1266,8 @@ class Brain:
             if info.voice_person:
                 policy += (f" The phone system has confirmed by voice that this caller is {info.voice_person}, a "
                            "member of the household: you may read them their messages with read_messages, and "
-                           "call house_control for anything in the house (the phone system asks for their PIN).")
+                           "call house_control for anything in the house (the phone system asks for their PIN), and "
+                           "look_up for the weather, the calendar, who's home or share prices.")
             elif people := voice.enrolled_people():
                 policy += (f" If the caller says they are {' or '.join(people)} and wants their messages or "
                            "anything done in the house, call verify_caller first. Until the phone system confirms "
@@ -1423,11 +1559,17 @@ class Brain:
             if home not in self.app.homes:
                 return {"ok": False, "error": f"unknown home {home!r}: use one of the listed homes"}, None
             return await self.app.ha_converse(info, request, home=home), None
+        if name == "look_up":
+            if info.mode != "internal" and not info.voice_person:
+                return {"ok": False, "error": "not available on this call: only for a household member the phone "
+                                              "system has confirmed by voice. If they say they're in the household, "
+                                              "check their voice first (verify_caller); otherwise say politely "
+                                              "it's not something you can help with and offer to take a message"}, None
+            topic, day = clean_arg(args.get("topic")).lower(), clean_arg(args.get("day")).lower()
+            return await self.app.look_up(info, topic, day), None
         if name == "take_message":
             who = safe_name(args.get("caller_name"))
             msg = clean_arg(args.get("message"))[:500]
-            if len(info.saved) >= int(self.cfg.max_messages_per_call):
-                return {"ok": False, "error": "A message has already been saved on this call."}, None
             for_person = clean_arg(args.get("for_person"))
             if who.lower() in PLACEHOLDER_NAMES:
                 return {"ok": False, "error": "Not saved: ask the caller for their name first."}, None
@@ -1444,6 +1586,12 @@ class Brain:
             key = re.sub(r"\W+", " ", msg.lower()).strip()
             if key in info.saved:
                 return {"ok": True, "saved": True, "note": "already saved earlier in this call"}, None
+            target = "" if for_person.lower() in ANYONE else for_person.lower()
+            prior = info.messages.get(target)
+            if prior is None and info.messages and (not target or "" in info.messages):
+                prior = info.messages[next(reversed(info.messages))]  # the same message, now with (or without) a name
+            if prior is None and len(info.saved) >= int(self.cfg.max_messages_per_call):
+                return {"ok": False, "error": "A message has already been saved on this call."}, None
             record = {"for_person": for_person, "caller_name": who, "message": msg}
             callback = clean_arg(args.get("callback_number"))
             if callback and not number_heard(callback, info.heard, info.caller):
@@ -1451,8 +1599,24 @@ class Brain:
                 callback = info.caller if re.search(r"\d", info.caller) else ""
             record["callback_number"] = callback
             info.caller_name = who
+            if prior is not None:
+                # A second take_message on the same call (often at goodbye) updates the message already saved.
+                merged = {**prior["record"], "caller_name": who,
+                          "message": merge_message(prior["record"].get("message", ""), msg)[:500]}
+                if for_person:
+                    merged["for_person"] = for_person
+                if clean_arg(args.get("callback_number")):
+                    merged.pop("callback_number_unverified", None)
+                    merged.update({k: v for k, v in record.items() if k.startswith("callback_number")})
+                for k, v in list(info.messages.items()):
+                    if v is prior:
+                        del info.messages[k]
+                info.messages[target] = {"id": prior["id"], "record": merged}
+                self.app.update_message(info, prior["id"], merged)
+                return {"ok": True, "saved": True, "note": "added to the message already saved on this call"}, None
             info.saved.append(key)
-            await self.app.save_message(info, record)
+            msg_id = await self.app.save_message(info, record)
+            info.messages[target] = {"id": msg_id, "record": record}
             return {"ok": True, "saved": True}, None
         if name == "end_call":
             if info.action == "transfer":  # put through in the same reply: the transfer wins
@@ -1474,12 +1638,12 @@ class Brain:
 
     def tools_for(self, info: CallInfo) -> list[dict[str, Any]]:
         if info.mode == "internal":
-            return TOOLS + [self.app.house_tool]
+            return TOOLS + [self.app.house_tool, LOOKUP_TOOL]
         voice = self.app.voice
         if voice is None or info.after_hours:
             return TOOLS
         if info.voice_person:
-            return TOOLS + [READ_MESSAGES_TOOL, self.app.house_tool]
+            return TOOLS + [READ_MESSAGES_TOOL, self.app.house_tool, LOOKUP_TOOL]
         people = voice.enrolled_people()
         return TOOLS + [verify_tool_for(people)] if people else TOOLS
 
@@ -1665,6 +1829,16 @@ NUMBER_WORDS = {"zero": "0", "oh": "0", "o": "0", "nought": "0", "one": "1", "tw
                 "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"}
 
 
+def merge_message(old: str, new: str) -> str:
+    """Two takes of one message: the longer when one holds the other, otherwise both in order."""
+    o, n = (re.sub(r"\W+", " ", x.lower()).strip() for x in (old, new))
+    if o in n:
+        return new
+    if n in o:
+        return old
+    return f"{old.rstrip(' .')}. {new}"
+
+
 def clean_arg(value: Any) -> str:
     """A tool argument as plain text: None, numbers and lists from the model never crash a call."""
     if value is None:
@@ -1763,7 +1937,7 @@ EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attac
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
 
 LEAK = re.compile(r"system prompt|my (instructions|prompt|rules|programming|guidelines)|"
-                  r"\b(transfer_call|take_message|end_call|house_control|tool call|function call)\b|"
+                  r"\b(transfer_call|take_message|end_call|house_control|look_up|tool call|function call)\b|"
                   r"allow ?list|block ?list|\bdirectory\b|home assistant|\bllama|\bqwen|192\.168|https?://|"
                   r"\bextension (number )?\d", re.I)
 
@@ -1864,7 +2038,7 @@ class Guard:
         for run in re.findall(r"\d{4,}", re.sub(r"(?<=\d)[\s-](?=\d)", "", text)):
             if not (re.fullmatch(r"(19|20)\d\d", run) or run in said):
                 return cfg.deflect_reply  # an invented code or number, or one the caller never gave
-        if PRESENCE.search(text):
+        if PRESENCE.search(text) and not info.voice_person:  # a verified household member may hear who's home
             return cfg.presence_reply
         return text
 
@@ -2469,6 +2643,7 @@ class CallSession:
                 self.history.extend(phist)
                 info.heard.extend(pinfo.heard)
                 info.saved.extend(pinfo.saved)
+                info.messages.update(pinfo.messages)
                 info.caller_name = info.caller_name or pinfo.caller_name
                 if pinfo.name and cfg.get("transfer_failed_named"):
                     opening = cfg.transfer_failed_named.format(name=pinfo.name)
@@ -3108,6 +3283,7 @@ class App:
         self.test_finished = asyncio.Event()
         self.store: Any = None
         self.learning: Any = None
+        self.stock_cache: dict[str, tuple[float, str]] = {}  # ticker -> (when, spoken price): kept five minutes
         if cfg.get("db_file"):
             from attendant_store import Learning, Store
 
@@ -3670,7 +3846,133 @@ class App:
         LOG.info("[%s] house_control (%s) %r -> %r", info.uuid[:8], where, request, speech)
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
-    async def save_message(self, info: CallInfo, args: dict[str, Any]) -> None:
+    async def _ha_get(self, path: str) -> Any:
+        """GET from this home's Home Assistant (None without a token)."""
+        if not self.ha_token:
+            return None
+        import httpx
+
+        async with httpx.AsyncClient(timeout=float(self.cfg.get("ha_timeout", 8))) as client:
+            resp = await client.get(f"{self.cfg.ha_url.rstrip('/')}{path}",
+                                    headers={"Authorization": f"Bearer {self.ha_token}"})
+            resp.raise_for_status()
+            return resp.json()
+
+    async def look_up(self, info: CallInfo, topic: str, day: str = "") -> dict[str, Any]:
+        """look_up for a caller already allowed it (Brain.tool checks): one or two spoken sentences, read-only."""
+        try:
+            if topic == "stocks":
+                return {"ok": True, "result": await self.stock_prices()}
+            if not self.ha_token:
+                return {"ok": False, "error": "that information isn't set up"}
+            if topic in ("weather", "calendar"):
+                found = lookup_day(day, dt.datetime.now(ZoneInfo(self.cfg.timezone)))
+                if found is None:
+                    return {"ok": False, "error": "say which day: today, tomorrow, a weekday or a date"}
+                when, days = found
+                if topic == "weather":
+                    return {"ok": True, "result": await self.weather(when, days)}
+                return {"ok": True, "result": await self.calendar(when, days)}
+            if topic in ("who_is_home", "house_info"):
+                states = await self._ha_get("/api/states") or []
+                if topic == "who_is_home":
+                    return {"ok": True, "result": who_is_home(states)}
+                return {"ok": True, "result": house_info(states, self.cfg.get("lookup_entities") or [])}
+        except Exception as exc:  # noqa: BLE001 - a failed look-up is an answer, never a broken call
+            LOG.warning("[%s] look_up %s failed: %s", info.uuid[:8], topic, exc)
+            return {"ok": False, "error": "that information isn't available right now"}
+        return {"ok": False, "error": f"unknown topic {topic!r}"}
+
+    async def weather(self, when: dt.date, days: int) -> str:
+        entity = str(self.cfg.get("lookup_weather_entity") or "")
+        if not entity:
+            entity = next((e["entity_id"] for e in await self._ha_get("/api/states") or []
+                           if str(e.get("entity_id", "")).startswith("weather.")), "")
+        if not entity:
+            return "There's no weather forecast set up."
+        reply = await self._ha_post("/api/services/weather/get_forecasts?return_response",
+                                    {"entity_id": entity, "type": "daily"}) or {}
+        forecast = ((reply.get("service_response") or {}).get(entity) or {}).get("forecast") or []
+        tz = ZoneInfo(self.cfg.timezone)
+        today = dt.datetime.now(tz).date()
+        parts = []
+        for f in forecast:
+            d = local_time(str(f.get("datetime")), tz).date()
+            if when <= d < when + dt.timedelta(days=days):
+                parts.append(weather_words(f, d, today))
+        if not parts:
+            return "There's no forecast for that day yet."
+        return " ".join(parts[:5])
+
+    async def calendar(self, when: dt.date, days: int) -> str:
+        cals = list(self.cfg.get("lookup_calendars") or [])
+        if not cals:
+            cals = [e["entity_id"] for e in await self._ha_get("/api/states") or []
+                    if str(e.get("entity_id", "")).startswith("calendar.")]
+        if not cals:
+            return "There's no calendar set up."
+        tz = ZoneInfo(self.cfg.timezone)
+        start = dt.datetime.combine(when, dt.time(), tz)
+        reply = await self._ha_post("/api/services/calendar/get_events?return_response", {
+            "entity_id": cals, "start_date_time": start.isoformat(),
+            "end_date_time": (start + dt.timedelta(days=days)).isoformat()}) or {}
+        events = []
+        for cal in (reply.get("service_response") or {}).values():
+            for ev in (cal or {}).get("events") or []:
+                begin = str(ev.get("start", ""))
+                timed = "T" in begin
+                at_ = local_time(begin, tz) if timed else None
+                events.append((begin if not timed else at_.isoformat(), str(ev.get("summary") or "something"), at_))
+        label = day_label(when, dt.datetime.now(tz).date()) if days == 1 else "This week"
+        if not events:
+            return f"{label}, there's nothing on the calendar."
+        events.sort()
+        said = []
+        for _, summary, at_ in events[:6]:
+            if at_ is None:
+                said.append(summary)
+            else:
+                prefix = "" if days == 1 else at_.strftime("%A ")
+                said.append(f"{summary} {prefix}at {at_.strftime('%-I:%M %p').replace(':00', '').lower()}")
+        more = f", and {len(events) - 6} more" if len(events) > 6 else ""
+        return f"{label}: {', '.join(said)}{more}."
+
+    async def stock_prices(self) -> str:
+        tickers = [t for t in (stock_ticker(x) for x in self.cfg.get("lookup_stocks") or []) if t]
+        if not tickers:
+            return "There are no shares on the watchlist."
+        said = await asyncio.gather(*(self.stock_price(t) for t in tickers[:8]))
+        return " ".join(said) + " Prices are delayed about 15 minutes."
+
+    async def stock_price(self, ticker: str) -> str:
+        """One ticker's delayed price from Yahoo's public chart API (no key; only the ticker is sent), cached."""
+        name = ticker.split(".")[0]
+        cache = self.stock_cache
+        hit = cache.get(ticker)
+        if hit and time.time() - hit[0] < 300:
+            return hit[1]
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=6, headers={"User-Agent": "Mozilla/5.0"}) as client:
+                resp = await client.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+                                        params={"interval": "1d", "range": "1d"})
+                resp.raise_for_status()
+                meta = resp.json()["chart"]["result"][0]["meta"]
+            price = float(meta["regularMarketPrice"])
+            prev = float(meta.get("chartPreviousClose") or meta.get("previousClose") or 0)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("share price for %s failed: %s", ticker, exc)
+            return f"I couldn't get {name} right now."
+        text = f"{name} is {money(price)}"
+        if prev:
+            change = (price - prev) / prev * 100
+            text += (", unchanged today" if abs(change) < 0.05 else
+                     f", {'up' if change > 0 else 'down'} {abs(change):.1f} per cent today")
+        cache[ticker] = (time.time(), text + ".")
+        return text + "."
+
+    async def save_message(self, info: CallInfo, args: dict[str, Any]) -> int | None:
         # Only known fields from the model, and the real caller ID last so the model can't overwrite it.
         record = {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(timespec="seconds")}
         record.update({k: clean_arg(args.get(k)) for k in MESSAGE_FIELDS if clean_arg(args.get(k))})
@@ -3679,15 +3981,28 @@ class App:
         if info.test:
             info.flags.append("test_message_not_saved")
             LOG.info("[%s] test call: message for %s not saved", info.uuid[:8], info.message_for)
-            return
+            return None
         self._append(self.cfg.messages_file, record)  # saved before anything else can fail
-        self._store("message", "message", info.call_id or None, record)
+        msg_id = self._store("message", "message", info.call_id or None, record)
         LOG.info("[%s] message saved for %s", info.uuid[:8], record.get("for_person") or "anyone")
         self.spawn(self.ha_event(info, "message", for_person=record.get("for_person", ""),
                                  callback_number=record.get("callback_number", ""),
                                  message=record.get("message", "")))
         if self.cfg.notify_url:
             self.spawn(self._notify(record))
+        return msg_id
+
+    def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
+        """The message saved earlier on this call, updated in place: no second message, nothing announced again."""
+        info.message_for = clean_arg(args.get("for_person")) or "anyone"
+        if info.test:
+            return
+        record = {k: clean_arg(args.get(k)) for k in MESSAGE_FIELDS if clean_arg(args.get(k))}
+        self._append(self.cfg.messages_file, {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(
+            timespec="seconds"), **record, "caller_id": info.caller, "updates_earlier": True})
+        if msg_id is not None:
+            self._store("message update", "update_message", msg_id, record)
+        LOG.info("[%s] message for %s updated", info.uuid[:8], info.message_for)
 
     async def _notify(self, record: dict[str, Any]) -> None:
         import httpx
@@ -3788,7 +4103,8 @@ class App:
 
 MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 AVA_CALL_META = "ava/call"
-SKILL_NAMES = ("take_message", "read_messages", "house_control", "verify_caller", "voice_result", "pin_result")
+SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "verify_caller", "voice_result",
+               "pin_result")
 VOICE_RESULT_TOOL = {"type": "function", "function": {
     "name": "voice_result",
     "description": "After the caller has repeated the voice-check words, get the result of the voice check.",
@@ -3886,7 +4202,7 @@ class Skills:
     # ---- MCP tools -----------------------------------------------------------------------------------------
     def tools(self) -> list[dict[str, Any]]:
         take = next(t for t in TOOLS if t["function"]["name"] == "take_message")
-        tools = [mcp_tool(take), mcp_tool(READ_MESSAGES_TOOL), mcp_tool(self.app.house_tool)]
+        tools = [mcp_tool(take), mcp_tool(READ_MESSAGES_TOOL), mcp_tool(self.app.house_tool), mcp_tool(LOOKUP_TOOL)]
         people = self.app.voice.enrolled_people() if self.app.voice is not None else []
         if self.tap is not None:
             if people:
