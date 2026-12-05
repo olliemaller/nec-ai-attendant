@@ -2693,7 +2693,12 @@ class CallSession:
             await self.say(("To check it's you, please say these words after me. " if attempt == 0 else
                             "Let's try different words. ") + f"{phrase}.", barge=False)
             asked = loop.time()
-            utt = await self._answer(8)
+            seg, saved = self.seg, (self.seg.base_end, self.seg.end_frames)
+            seg.base_end = seg.end_frames = max(saved[1], int(CHALLENGE_PAUSE_S * 1000) // FRAME_MS)
+            try:
+                utt = await self._answer(8)
+            finally:
+                seg.base_end, seg.end_frames = saved
             if utt is None:
                 continue
             # When they started talking: the end of the utterance, less its length and the silence after it.
@@ -2898,6 +2903,9 @@ class CallSession:
             self.app.spawn(learning.learn_caller(info.caller, said, replies, info.action or ""))
 
 
+# People pause while repeating a challenge ("pink koala ... eight nine two seven"): don't end their answer
+# at the first gap, as an ordinary turn would.
+CHALLENGE_PAUSE_S = 1.5
 VOICE_BROKEN = "the voice check isn't working right now. Offer to take a message instead."
 
 
@@ -2929,9 +2937,10 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
         detail = f"sounded more like {rival}"
     else:
         detail = "voice didn't match"
-    LOG.info("[%s] voice check %s: words %s, started %.1f s, score %.3f (needs %.3f, nearest other %s) -> %s",
+    LOG.info("[%s] voice check %s: words %s, started %.1f s, score %.3f (needs %.3f, nearest other %s) -> %s%s",
              info.uuid[:8], person, words_ok, started, score, needed,
-             "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail)
+             "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail,
+             "" if words_ok else f" (asked {phrase!r}, heard {text!r})")
     store.log_voice_check(info.call_id, person, "voice", score, passed, detail)
     return passed, words_ok
 
@@ -4234,8 +4243,8 @@ class Listening:
         while True:
             loud = self._loud(self.caller, prompt_end)
             now = time.monotonic()
-            # done when they pause, or 6 s after they started (a challenge phrase is short)
-            if loud and (now - loud[-1] > 0.7 or now - loud[0] > 6.0):
+            # done when they pause, or 8 s after they started (a challenge phrase is short)
+            if loud and (now - loud[-1] > CHALLENGE_PAUSE_S or now - loud[0] > 8.0):
                 start, end = loud[0], loud[-1]
                 pcm = np.concatenate([f for t, f in self.caller if start - 0.25 <= t <= end + 0.1])
                 return pcm.astype("<i2").tobytes(), start - prompt_end
