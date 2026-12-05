@@ -173,7 +173,7 @@ def test_http_needs_peer_and_token_and_speaks_mcp(tmp_path, monkeypatch):
             assert note.status == 202
             listed = await (await client.post("/mcp", headers=auth, json={
                 "jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json()
-            assert [t["name"] for t in listed["result"]["tools"]] == ["take_message", "read_messages",
+            assert [t["name"] for t in listed["result"]["tools"]][:4] == ["take_message", "read_messages",
                                                                       "house_control", "look_up"]
             called = await (await client.post("/mcp", headers=auth, json={
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -303,7 +303,7 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
 def test_no_voice_tools_without_the_tap(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     names = [t["name"] for t in skills.tools()]
-    assert names == ["take_message", "read_messages", "house_control", "look_up"]
+    assert names == ["take_message", "read_messages", "house_control", "look_up", "announce", "shopping_list"]
 
 
 def test_listening_finds_the_answer_after_the_prompt():
@@ -460,3 +460,105 @@ def test_a_call_that_skipped_routing_is_still_logged_and_kept(tmp_path, monkeypa
     assert skills.app.store.list_messages()[0]["message"].startswith("(Not confirmed")
     ended(skills, body)  # the same webhook again: nothing twice
     assert len(skills.app.store.list_messages()) == 1
+
+
+def test_handover_to_the_concierge_is_only_for_the_household(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    # House phones may always be handed over.
+    assert skills.route("103", "20.1") == "household_internal"
+    assert skills.route("103", "20.2", "concierge", "20.1") == "concierge"
+    assert skills.route("104", "20.3", "house_control") == "house_control"
+    # An unknown caller asking for house control keeps their normal Agent.
+    assert skills.route("0491570156", "20.4") == "receptionist_screen"
+    assert skills.route("0491570156", "20.5", "house_control", "20.4") == "receptionist_screen"
+    # Allowlisted but not verified: no handover either.
+    assert skills.route("0491570100", "20.6") == "receptionist"
+    assert skills.route("0491570100", "20.7", "concierge", "20.6") == "receptionist"
+    # Only the two handover Agents can be asked for.
+    skills.calls["20.6"].voice_person = "Alex"
+    assert skills.route("0491570100", "20.8", "household_internal", "20.6") == "receptionist"
+
+
+def test_handover_carries_the_verification_to_the_new_leg(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    asked = []
+
+    async def ha_converse(info, request, home=""):
+        asked.append(request)
+        return {"ok": True, "result": "Done."}
+
+    monkeypatch.setattr(skills.app, "ha_converse", ha_converse)
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    skills.route("0491570100", "21.1")
+    first = skills.calls["21.1"]
+    first.voice_person, first.pin_ok = "Alex", True  # passed voice ID and the PIN on the receptionist leg
+    # AVA's end-of-call webhook for the first leg can land before the handover's route lookup.
+    run(skills.call_ended({"call_id": "21.1", "outcome": "transferred", "transfer_target": "the concierge"}))
+    assert skills.route("0491570100", "21.2", "concierge", "21.1") == "concierge"
+    m = meta("21.2", "Turn on the porch light please", caller="0491570100")
+    assert run(skills.call_tool("house_control", {"request": "turn on the porch light"}, m))["ok"] is True
+    assert asked == ["turn on the porch light"]  # no second PIN: it was carried over
+    # ... and on to house control from the concierge leg.
+    assert skills.route("0491570100", "21.3", "house_control", "21.2") == "house_control"
+    assert skills.calls["21.3"].voice_person == "Alex" and skills.calls["21.3"].pin_ok
+
+
+def test_a_forged_handover_from_another_callers_call_is_refused(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0491570100", "22.1")
+    skills.calls["22.1"].voice_person = "Alex"  # someone else's verified call
+    assert skills.route("0491570156", "22.2", "concierge", "22.1") == "receptionist_screen"
+    assert skills.calls["22.2"].voice_person == ""
+    refused = run(skills.call_tool("look_up", {"topic": "who_is_home"}, meta("22.2")))
+    assert refused["ok"] is False
+    # Too old: a verified call from long ago doesn't count.
+    skills.calls["22.1"].created -= at.HANDOFF_WITHIN + 1
+    assert skills.route("0491570100", "22.3", "concierge", "22.1") == "receptionist_screen"
+
+
+def test_announce_and_shopping_list_follow_the_look_up_rule(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.ha_token = "fake-token"
+    items = ["Milk", "Bread"]
+    posts = []
+
+    async def get(path):
+        return [{"entity_id": "todo.chores", "attributes": {"friendly_name": "Chores"}},
+                {"entity_id": "todo.groceries", "attributes": {"friendly_name": "Shopping"}}]
+
+    async def post(path, payload, home=""):
+        posts.append((path, payload))
+        if path.startswith("/api/services/todo/get_items"):
+            return {"service_response": {payload["entity_id"]: {"items": [{"summary": i} for i in items]}}}
+        return []
+
+    skills.app._ha_get, skills.app._ha_post = get, post
+    names = [t["name"] for t in skills.tools()]
+    assert "announce" in names and "shopping_list" in names
+    skills.route("0491570156", "23.1")
+    m = meta("23.1")
+    assert run(skills.call_tool("announce", {"message": "Dinner's ready"}, m))["ok"] is False
+    assert run(skills.call_tool("shopping_list", {"action": "read"}, m))["ok"] is False
+    assert posts == []
+
+    skills.route("103", "23.2")
+    h = meta("23.2", caller="103")
+    assert run(skills.call_tool("announce", {"message": "  "}, h))["ok"] is False
+    assert run(skills.call_tool("announce", {"message": "x" * (at.ANNOUNCE_MAX + 1)}, h))["ok"] is False
+    said = run(skills.call_tool("announce", {"message": "Dinner's ready", "where": "rumpus room"}, h))
+    assert said["ok"] is True
+    path, data = posts[-1]
+    assert path.startswith("/api/events/") and data["stage"] == "announce" and data["where"] == "rumpus room"
+
+    read = run(skills.call_tool("shopping_list", {"action": "read"}, h))
+    assert read["result"] == "On the shopping list: Milk and Bread."
+    assert posts[-1][1]["entity_id"] == "todo.groceries"  # the list named "shopping"
+    assert run(skills.call_tool("shopping_list", {"action": "add", "item": "eggs"}, h))["ok"] is True
+    assert posts[-1] == ("/api/services/todo/add_item", {"entity_id": "todo.groceries", "item": "eggs"})
+    assert run(skills.call_tool("shopping_list", {"action": "remove", "item": "milk"}, h))["ok"] is True
+    assert posts[-1] == ("/api/services/todo/remove_item", {"entity_id": "todo.groceries", "item": "Milk"})
+    assert run(skills.call_tool("shopping_list", {"action": "remove", "item": "cheese"}, h))["ok"] is False
+    assert run(skills.call_tool("shopping_list", {"action": "add"}, h))["ok"] is False
+    items[:] = [f"thing {n}" for n in range(12)]
+    assert run(skills.call_tool("shopping_list", {"action": "read"}, h))["result"].endswith("and 2 more.")

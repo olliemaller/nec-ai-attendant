@@ -118,6 +118,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `record_calls`, `retention_days` | Recording on or off, and how long recordings are kept. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
 | `lookup_weather_entity`, `lookup_calendars`, `lookup_entities`, `lookup_stocks` | What `look_up` reads: the weather entity (default: the first `weather.*`), calendars (default: all), other entities read out by name and state (such as a bin day sensor), and a share watchlist (empty by default; ASX unless a ticker has its own suffix, about 15 minutes delayed, cached 5 minutes). |
+| `shopping_list_entity` | The `todo.*` list `shopping_list` uses (default: the first one named "shopping", else `todo.shopping_list`). `announce` fires the Home Assistant event with stage `announce` (`message`, `where`); an automation speaks it. |
 | `learn_callers`, `learn_lessons`, `review_time` | What it learns between calls (see above). |
 | `fast_transfer`, `first_clause` | Answer "Can I speak to Alex?" without the model; speak a reply's first words early. |
 | `stt_early_ms`, `turn_extend_ms` | Start transcribing at the first pause (200 ms); wait up to 1.2 s more when the caller sounds unfinished. |
@@ -136,7 +137,11 @@ addresses in `skills_peers`) it offers:
 
 - `GET /ava/route?caller=&uid=`: which AVA Agent takes the call, by caller class (house phone,
   allowlisted, unknown, withheld, after hours) or `block`. The dialplan asks this before AVA answers.
-- `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, voice and PIN checks), each
+  `&agent=concierge|house_control&from_uid=<earlier leg>` asks for a handover mid-call: given to house
+  phones, and to a caller verified (voice, PIN) on that earlier leg from the same number, whose
+  verification carries over; anyone else gets their usual Agent.
+- `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,
+  `shopping_list`, voice and PIN checks), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
   name or message is refused, a number the caller never said is stored as unverified.
 - `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.
