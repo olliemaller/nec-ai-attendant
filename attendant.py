@@ -4614,7 +4614,7 @@ class Skills:
             if request.remote not in peers:
                 return web.Response(status=403)
             auth = request.headers.get("Authorization", "")
-            given = auth[7:] if auth.startswith("Bearer ") else request.query.get("token", "")
+            given = auth[7:] if auth.startswith("Bearer ") else ""  # header only: a ?token= ends up in logs
             if not hmac.compare_digest(given.encode(), self.token.encode()):
                 return web.Response(status=401)
             return await handler(request)

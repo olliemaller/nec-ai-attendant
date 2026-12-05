@@ -66,12 +66,22 @@ class Failed(Exception):
     """A step failed; the message is shown on the dashboard."""
 
 
+def state_file(name: str, mode: int = 0o644) -> Any:
+    """Opens STATE/<name> for writing without following a link. STATE is group-writable by the engine's user, so
+    a planted symlink there must not let this root process write (or chmod) a file elsewhere."""
+    path = STATE / name
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    os.fchmod(fd, mode)  # whatever the umask
+    return os.fdopen(fd, "w")
+
+
 # ---- status and log --------------------------------------------------------------------------------------
 class Run:
     def __init__(self, component: str, version: str) -> None:
         self.status: dict[str, Any] = {"state": "running", "component": component, "version": version,
                                        "started_at": time.time(), "steps": [], "message": ""}
-        self.log = (STATE / "updater.log").open("w")
+        self.log = state_file("updater.log")
 
     def step(self, text: str) -> None:
         self.status["steps"].append(text)
@@ -84,10 +94,9 @@ class Run:
         self.log.flush()
 
     def write(self) -> None:
-        tmp = STATE / "status.json.tmp"
-        tmp.write_text(json.dumps(self.status))
-        tmp.chmod(0o644)
-        tmp.replace(STATE / "status.json")
+        with state_file("status.json.tmp") as fh:
+            fh.write(json.dumps(self.status))
+        (STATE / "status.json.tmp").replace(STATE / "status.json")
 
     def finish(self, state: str, message: str, **extra: Any) -> None:
         self.status.update(state=state, message=message, finished_at=time.time(), **extra)
@@ -118,6 +127,8 @@ def take_request() -> tuple[str, str] | None:
         data = json.loads(req.read_text()[:2000])
     finally:
         req.unlink(missing_ok=True)
+    if not isinstance(data, dict):
+        raise Failed("the request wasn't for a known component and version")
     comp, ver = str(data.get("component", "")), str(data.get("version", ""))
     if comp not in COMPONENTS or not VERSION_RE.fullmatch(ver):
         raise Failed("the request wasn't for a known component and version")
