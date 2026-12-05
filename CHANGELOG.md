@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-05
+
+### Added: handover to the concierge and house control
+
+- **`/ava/route` hands a call over mid-call.** With `agent=concierge` or `agent=house_control` and
+  `from_uid` (the earlier leg's call id), it returns that Agent for house phones, and for a caller who
+  was verified by voice (and PIN) on the earlier leg from the same number within 30 minutes. Their
+  verification carries over, so `look_up`, `house_control` and the new tools keep working without a
+  second check. Anyone else gets their usual Agent: a handover never gives more than the caller had.
+  The Agent names are `ava_agents` keys `concierge` and `house_control`.
+- **`announce`**: a short announcement (200 characters at most) on the home's speakers. It fires the
+  Home Assistant event with stage `announce` (`message`, `where`); an HA automation speaks it.
+- **`shopping_list`**: add, read (up to 10 items, spoken as a sentence) or remove items on the Home
+  Assistant shopping list (`todo.*`; `shopping_list_entity`, default the first list named "shopping").
+- Both are MCP tools, for house phones and verified callers only (the `look_up` rule, in code). Test
+  calls change nothing.
+
 ## [0.8.0] - 2026-12-05
 
 ### Added: information for the household
