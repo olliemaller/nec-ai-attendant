@@ -74,6 +74,22 @@ def test_request_is_checked(env):
     (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
     assert up.take_request() == ("engine", "0.3.0")
     assert up.take_request() is None
+    (env["state"] / "request.json").write_text("[]")
+    with pytest.raises(up.Failed):
+        up.take_request()
+
+
+def test_status_and_log_dont_follow_links(env, tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    for name in ("updater.log", "status.json.tmp"):
+        (env["state"] / name).symlink_to(victim)
+    run = up.Run("engine", "0.3.0")
+    run.step("hello")
+    run.finish("done", "ok")
+    assert victim.read_text() == "keep"
+    assert json.loads((env["state"] / "status.json").read_text())["state"] == "done"
+    assert not (env["state"] / "updater.log").is_symlink()
 
 
 def test_install_and_health(env, monkeypatch):
