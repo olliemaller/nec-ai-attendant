@@ -163,8 +163,10 @@ def test_http_needs_peer_and_token_and_speaks_mcp(tmp_path, monkeypatch):
         async with TestClient(TestServer(skills.web_app())) as client:
             assert (await client.get("/ava/route", params={"caller": "103", "uid": "7.1"})).status == 401
             r = await client.get("/ava/route", params={"caller": "103", "uid": "7.1", "token": TOKEN})
-            assert r.status == 200 and await r.text() == "household_internal"
+            assert r.status == 401  # the token only counts in the header
             auth = {"Authorization": f"Bearer {TOKEN}"}
+            r = await client.get("/ava/route", params={"caller": "103", "uid": "7.1"}, headers=auth)
+            assert r.status == 200 and await r.text() == "household_internal"
             init = await (await client.post("/mcp", headers=auth, json={
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t"}}})).json()
@@ -183,7 +185,8 @@ def test_http_needs_peer_and_token_and_speaks_mcp(tmp_path, monkeypatch):
 
         skills.cfg["skills_peers"] = ["192.0.2.60"]
         async with TestClient(TestServer(skills.web_app())) as client:
-            r = await client.get("/ava/route", params={"caller": "103", "uid": "7.2", "token": TOKEN})
+            r = await client.get("/ava/route", params={"caller": "103", "uid": "7.2"},
+                                 headers={"Authorization": f"Bearer {TOKEN}"})
             assert r.status == 403
 
     run(go())

@@ -132,8 +132,8 @@ The API and the Home Assistant events are described in [docs/API.md](docs/API.md
 ### Skills for AVA
 
 The attendant can back an [AVA](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk) voice agent
-instead of answering itself. On one port (`skills_port`, token in `skills_token_file`, only from the
-addresses in `skills_peers`) it offers:
+instead of answering itself. On one port (`skills_port`, token in `skills_token_file` sent as an
+`Authorization: Bearer` header, never in the URL; only from the addresses in `skills_peers`) it offers:
 
 - `GET /ava/route?caller=&uid=`: which AVA Agent takes the call, by caller class (house phone,
   allowlisted, unknown, withheld, after hours) or `block`. The dialplan asks this before AVA answers.
