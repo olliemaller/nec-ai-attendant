@@ -4281,7 +4281,7 @@ class Skills:
     def handoff_from(self, info: CallInfo, want: str, from_uid: str) -> CallInfo | None:
         """The earlier leg a handover to Agent want may continue, or None when it isn't allowed: house phones,
         or a caller verified on that leg, from the same number and recently. Never more than they had."""
-        if want not in HANDOFF_AGENTS:
+        if want not in (*HANDOFF_AGENTS, "reception"):
             return None
         prev = self.calls.get(from_uid) or self.recent.get(from_uid) if from_uid else None
         if info.mode == "internal":
@@ -4304,9 +4304,11 @@ class Skills:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
             info.flags.append(f"handoff:{want}")
-            agent = {**DEFAULTS["ava_agents"], **(self.cfg.get("ava_agents") or {})}[want]
+            # reception: back to the caller's usual Agent, still verified.
+            agent = self.agent_for(info) if want == "reception" else {
+                **DEFAULTS["ava_agents"], **(self.cfg.get("ava_agents") or {})}[want]
         else:
-            if want:
+            if want and want != "reception":
                 LOG.warning("[ava %s] handover to %s refused for %s", uid, want, info.caller or "withheld")
                 info.flags.append(f"handoff_refused:{want}")
             info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
@@ -4340,6 +4342,35 @@ class Skills:
         if isinstance(heard, list):
             info.heard = [str(h)[:500] for h in heard if str(h).strip()][-30:]
         return info
+
+    async def briefing(self, uid: Any) -> str:
+        """The concierge's opening lines (AVA pre-call lookup): today's weather and calendar and new messages,
+        only for a house phone or a verified caller on this call; empty for anyone else or when nothing answers."""
+        info = self.calls.get(self._uid(uid))
+        if info is None or (info.mode != "internal" and not info.voice_person):
+            return ""
+        app = self.app
+        today = dt.datetime.now(ZoneInfo(self.cfg.timezone)).date()
+
+        async def said(coro: Any) -> str:
+            try:
+                return str(await asyncio.wait_for(coro, 3) or "")
+            except Exception as exc:  # noqa: BLE001 - a briefing without the weather is still a greeting
+                LOG.warning("[ava %s] briefing: %s", info.call_id, exc or type(exc).__name__)
+                return ""
+
+        async def nothing() -> str:
+            return ""
+
+        weather, calendar = await asyncio.gather(said(app.weather(today, 1) if app.ha_token else nothing()),
+                                                 said(app.calendar(today, 1) if app.ha_token else nothing()))
+        if info.voice_person:
+            count = len(app.messages_for(info.voice_person))
+        else:
+            count = len(app._store("messages", "list_messages", "new") or [])
+        news = ("There are no new messages." if count == 0 else "There's one new message." if count == 1
+                else f"There are {count} new messages.")
+        return " ".join(p for p in (weather, calendar, news) if p)
 
     # ---- MCP tools -----------------------------------------------------------------------------------------
     def tools(self) -> list[dict[str, Any]]:
@@ -4592,6 +4623,9 @@ class Skills:
             q = request.query
             return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", "")))
 
+        async def briefing(request: Any) -> Any:
+            return web.json_response({"briefing": await self.briefing(request.query.get("uid"))})
+
         async def ended(request: Any) -> Any:
             try:
                 body = await request.json()
@@ -4618,6 +4652,7 @@ class Skills:
 
         app = web.Application(middlewares=[guard], client_max_size=256 * 1024)
         app.router.add_get("/ava/route", route)
+        app.router.add_get("/ava/briefing", briefing)
         app.router.add_post("/ava/call-ended", ended)
         app.router.add_post("/mcp", mcp)
         app.router.add_get("/mcp", no_get)

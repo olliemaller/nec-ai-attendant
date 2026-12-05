@@ -139,7 +139,10 @@ addresses in `skills_peers`) it offers:
   allowlisted, unknown, withheld, after hours) or `block`. The dialplan asks this before AVA answers.
   `&agent=concierge|house_control&from_uid=<earlier leg>` asks for a handover mid-call: given to house
   phones, and to a caller verified (voice, PIN) on that earlier leg from the same number, whose
-  verification carries over; anyone else gets their usual Agent.
+  verification carries over; anyone else gets their usual Agent. `agent=reception` goes back to the
+  usual Agent, keeping the verification.
+- `GET /ava/briefing?uid=`: `{"briefing": "..."}`, today's weather, calendar and new-message count for a
+  house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a greeting.
 - `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,
   `shopping_list`, voice and PIN checks), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
