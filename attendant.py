@@ -241,7 +241,10 @@ DEFAULTS: dict[str, Any] = {
     "ava_agents": {  # AVA Agent per caller class: each Agent only has the tools that class may use
         "internal": "household_internal", "allowlisted": "receptionist", "screen": "receptionist_screen",
         "message_only": "messages_only", "after_hours": "after_hours",
+        # Handover only (AVA blind_transfer -> [ava-handoff]): house phones and callers verified on this call.
+        "concierge": "concierge", "house_control": "house_control",
     },
+    "shopping_list_entity": "",  # todo.* for shopping_list; empty = the first todo.* named "shopping"
 }
 
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
@@ -1065,6 +1068,41 @@ LOOKUP_TOOL = {
         },
     },
 }
+ANNOUNCE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "announce",
+        "description": "Say a short announcement on the home's speakers for the caller (for example \"dinner's "
+                       "ready\"). Pass the words to say, and optionally which room.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "The announcement, in a sentence or two"},
+                "where": {"type": "string", "description": "A room, if the caller named one; empty = the usual "
+                                                          "speakers"},
+            },
+            "required": ["message"],
+        },
+    },
+}
+
+SHOPPING_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "shopping_list",
+        "description": "The household's shopping list: add an item, read what's on it, or remove an item.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["add", "read", "remove"]},
+                "item": {"type": "string", "description": "For add or remove: the item, e.g. milk"},
+            },
+            "required": ["action"],
+        },
+    },
+}
+ANNOUNCE_MAX = 200  # characters: an announcement is a sentence or two, not a speech
+
 # Home Assistant's weather conditions, as spoken.
 CONDITIONS = {"clear-night": "clear", "partlycloudy": "partly cloudy", "lightning": "stormy",
               "lightning-rainy": "stormy with rain", "snowy-rainy": "sleety", "windy-variant": "windy and cloudy",
@@ -1559,6 +1597,20 @@ class Brain:
             if home not in self.app.homes:
                 return {"ok": False, "error": f"unknown home {home!r}: use one of the listed homes"}, None
             return await self.app.ha_converse(info, request, home=home), None
+        if name in ("announce", "shopping_list") and info.mode != "internal" and not info.voice_person:
+            return {"ok": False, "error": "not available on this call: only for the household"}, None
+        if name == "announce":
+            msg = re.sub(r"\s+", " ", clean_arg(args.get("message")))
+            if not msg:
+                return {"ok": False, "error": "say what to announce"}, None
+            if len(msg) > ANNOUNCE_MAX:
+                return {"ok": False, "error": "too long: ask for a shorter announcement (a sentence or two)"}, None
+            return await self.app.announce(info, msg, clean_arg(args.get("where"))[:40]), None
+        if name == "shopping_list":
+            action, item = clean_arg(args.get("action")).lower(), clean_arg(args.get("item"))[:80]
+            if action not in ("add", "read", "remove") or (action != "read" and not item):
+                return {"ok": False, "error": "use action add or remove with an item, or read"}, None
+            return await self.app.shopping_list(info, action, item), None
         if name == "look_up":
             if info.mode != "internal" and not info.voice_person:
                 return {"ok": False, "error": "not available on this call: only for a household member the phone "
@@ -3883,6 +3935,68 @@ class App:
             return {"ok": False, "error": "that information isn't available right now"}
         return {"ok": False, "error": f"unknown topic {topic!r}"}
 
+    async def announce(self, info: CallInfo, message: str, where: str = "") -> dict[str, Any]:
+        """An announcement on this home's speakers: the HA event (stage announce); an HA automation speaks it."""
+        LOG.info("[%s] announce (%s): %r", info.uuid[:8], where or "default", message)
+        if info.test:
+            return {"ok": True, "result": "This is a test call, so nothing was announced."}
+        if not self.ha_token:
+            return {"ok": False, "error": "announcements aren't set up"}
+        try:
+            await self._ha_post(f"/api/events/{self.cfg.ha_event_type}", {
+                "stage": "announce", "call_id": info.call_id, "mode": info.mode,
+                "caller_name": info.voice_person or info.caller_name, "message": message, "where": where})
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("[%s] announce failed: %s", info.uuid[:8], exc)
+            return {"ok": False, "error": "the speakers didn't answer: it wasn't announced"}
+        return {"ok": True, "result": "Announced."}
+
+    async def shopping_entity(self) -> str:
+        entity = str(self.cfg.get("shopping_list_entity") or "")
+        if entity:
+            return entity
+        for e in await self._ha_get("/api/states") or []:
+            eid = str(e.get("entity_id", ""))
+            name = str((e.get("attributes") or {}).get("friendly_name") or "")
+            if eid.startswith("todo.") and "shopping" in f"{eid} {name}".lower():
+                return eid
+        return "todo.shopping_list"
+
+    async def shopping_list(self, info: CallInfo, action: str, item: str = "") -> dict[str, Any]:
+        """HA's todo services on the shopping list: add, read (up to 10 open items) or remove."""
+        if not self.ha_token:
+            return {"ok": False, "error": "the shopping list isn't set up"}
+        try:
+            entity = await self.shopping_entity()
+            if action == "add":
+                if info.test:
+                    return {"ok": True, "result": f"This is a test call, so {item} wasn't added."}
+                await self._ha_post("/api/services/todo/add_item", {"entity_id": entity, "item": item})
+                return {"ok": True, "result": f"Added {item} to the shopping list."}
+            reply = await self._ha_post("/api/services/todo/get_items?return_response",
+                                        {"entity_id": entity, "status": "needs_action"}) or {}
+            items = [str(i.get("summary") or "") for i in
+                     ((reply.get("service_response") or {}).get(entity) or {}).get("items") or []]
+            items = [i for i in items if i]
+            if action == "read":
+                if not items:
+                    return {"ok": True, "result": "The shopping list is empty."}
+                said = items[:10]
+                listed = said[0] if len(said) == 1 else ", ".join(said[:-1]) + " and " + said[-1]
+                more = f", and {len(items) - 10} more" if len(items) > 10 else ""
+                return {"ok": True, "result": f"On the shopping list: {listed}{more}."}
+            match = next((i for i in items if i.lower() == item.lower()), "") or next(
+                (i for i in items if item.lower() in i.lower()), "")
+            if not match:
+                return {"ok": False, "error": f"{item} isn't on the shopping list"}
+            if info.test:
+                return {"ok": True, "result": f"This is a test call, so {match} wasn't removed."}
+            await self._ha_post("/api/services/todo/remove_item", {"entity_id": entity, "item": match})
+            return {"ok": True, "result": f"Took {match} off the shopping list."}
+        except Exception as exc:  # noqa: BLE001 - a failed list is an answer, never a broken call
+            LOG.warning("[%s] shopping_list %s failed: %s", info.uuid[:8], action, exc)
+            return {"ok": False, "error": "the shopping list isn't available right now"}
+
     async def weather(self, when: dt.date, days: int) -> str:
         entity = str(self.cfg.get("lookup_weather_entity") or "")
         if not entity:
@@ -4103,8 +4217,10 @@ class App:
 
 MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 AVA_CALL_META = "ava/call"
-SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "verify_caller", "voice_result",
-               "pin_result")
+SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "announce", "shopping_list",
+               "verify_caller", "voice_result", "pin_result")
+HANDOFF_AGENTS = ("concierge", "house_control")  # Agents a call can be handed to mid-call (ava_agents keys)
+HANDOFF_WITHIN = 1800  # seconds: a handover must come from a call that started this recently
 VOICE_RESULT_TOOL = {"type": "function", "function": {
     "name": "voice_result",
     "description": "After the caller has repeated the voice-check words, get the result of the voice check.",
@@ -4134,6 +4250,7 @@ class Skills:
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started: two at most
         self.ended: dict[str, float] = {}  # call ids already logged: AVA's webhook can come twice
+        self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
 
     # ---- who is calling ------------------------------------------------------------------------------------
@@ -4161,14 +4278,39 @@ class Skills:
             return agents["message_only"]
         return agents["screen"]
 
-    def route(self, caller_raw: Any, uid: str) -> str:
-        """Called by the dialplan before AVA answers: which Agent takes this call ('block' = hang up)."""
+    def handoff_from(self, info: CallInfo, want: str, from_uid: str) -> CallInfo | None:
+        """The earlier leg a handover to Agent want may continue, or None when it isn't allowed: house phones,
+        or a caller verified on that leg, from the same number and recently. Never more than they had."""
+        if want not in HANDOFF_AGENTS:
+            return None
+        prev = self.calls.get(from_uid) or self.recent.get(from_uid) if from_uid else None
+        if info.mode == "internal":
+            return prev if prev is not None and prev.caller == info.caller else info
+        if (prev is None or not info.caller or prev.caller != info.caller or not prev.voice_person
+                or time.time() - prev.created > HANDOFF_WITHIN):
+            return None
+        return prev
+
+    def route(self, caller_raw: Any, uid: str, agent: str = "", from_uid: str = "") -> str:
+        """Called by the dialplan before AVA answers: which Agent takes this call ('block' = hang up).
+        agent/from_uid: a handover from the call from_uid to that Agent, given only when allowed."""
         uid = self._uid(uid)
         if not uid:
             return agent_safe(self.cfg)
         info = self.classify(caller_raw, uid)
-        info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
-        agent = self.agent_for(info)
+        want = str(agent or "")
+        prev = self.handoff_from(info, want, self._uid(from_uid)) if want else None
+        if prev is not None:
+            # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
+            info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
+            info.flags.append(f"handoff:{want}")
+            agent = {**DEFAULTS["ava_agents"], **(self.cfg.get("ava_agents") or {})}[want]
+        else:
+            if want:
+                LOG.warning("[ava %s] handover to %s refused for %s", uid, want, info.caller or "withheld")
+                info.flags.append(f"handoff_refused:{want}")
+            info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
+            agent = self.agent_for(info)
         if len(self.calls) > 200:
             cutoff = time.time() - 3600
             self.calls = {k: v for k, v in self.calls.items() if v.created > cutoff}
@@ -4202,7 +4344,8 @@ class Skills:
     # ---- MCP tools -----------------------------------------------------------------------------------------
     def tools(self) -> list[dict[str, Any]]:
         take = next(t for t in TOOLS if t["function"]["name"] == "take_message")
-        tools = [mcp_tool(take), mcp_tool(READ_MESSAGES_TOOL), mcp_tool(self.app.house_tool), mcp_tool(LOOKUP_TOOL)]
+        tools = [mcp_tool(take), mcp_tool(READ_MESSAGES_TOOL), mcp_tool(self.app.house_tool), mcp_tool(LOOKUP_TOOL),
+                 mcp_tool(ANNOUNCE_TOOL), mcp_tool(SHOPPING_TOOL)]
         people = self.app.voice.enrolled_people() if self.app.voice is not None else []
         if self.tap is not None:
             if people:
@@ -4342,6 +4485,10 @@ class Skills:
     async def call_ended(self, body: dict[str, Any]) -> None:
         uid = self._uid(body.get("call_id"))
         info = self.calls.pop(uid, None) if uid else None
+        if info is not None:
+            cutoff = time.time() - HANDOFF_WITHIN
+            self.recent = {k: v for k, v in self.recent.items() if v.created > cutoff}
+            self.recent[uid] = info
         check = self.checks.pop(uid, None) if uid else None
         self.tries = {k: v for k, v in self.tries.items() if k[0] != uid}
         if check and self.tap is not None:
@@ -4442,7 +4589,8 @@ class Skills:
             return await handler(request)
 
         async def route(request: Any) -> Any:
-            return web.Response(text=self.route(request.query.get("caller"), request.query.get("uid")))
+            q = request.query
+            return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", "")))
 
         async def ended(request: Any) -> Any:
             try:

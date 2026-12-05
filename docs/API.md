@@ -130,6 +130,8 @@ event_type `nec_ai_attendant_call` (configurable: ha_event_type), data {"stage":
 "answered|transfer|message|emergency|ended", "call_id","caller","caller_name","mode","target"
 (the extension),"extension","target_name"; message adds "for_person","callback_number","message";
 emergency adds "said"; ended adds "outcome"}. No "transfer" is fired after the caller has hung up.
+The `announce` tool fires stage "announce" with "call_id","mode","caller_name","message","where" (a room
+the caller named, or empty): an HA automation speaks "message" on the right speaker.
 
 ## Recording
 Asterisk MixMonitor writes /var/spool/asterisk/monitor/attendant/<call_id>.wav; the engine
