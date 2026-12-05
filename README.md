@@ -171,6 +171,15 @@ a call.
 
 By hand: `git pull && sudo ./install.sh`.
 
+Each release tarball has a GitHub build provenance attestation. To check one you downloaded was
+built by this repo's release workflow:
+
+```bash
+gh attestation verify nec-ai-attendant.tar.gz -R olliemaller/nec-ai-attendant
+```
+
+`updater.py` doesn't do this on the box; it checks the tarball against the release's `SHA256SUMS`.
+
 ## Develop
 
 ```bash
