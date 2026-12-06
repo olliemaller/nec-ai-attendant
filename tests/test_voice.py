@@ -88,6 +88,7 @@ def make_voice_app(tmp_path, **cfg_over):
     cfg["messages_file"] = str(tmp_path / "messages.jsonl")
     cfg["calls_file"] = str(tmp_path / "calls.jsonl")
     cfg["after_hours"] = {"enabled": False, "start": "22:00", "end": "07:00"}
+    cfg["voice_challenge_rounds"] = 1  # the older tests script one round; the 0.12 tests below set 2
     cfg.update(cfg_over)
     app = at.App(cfg, load_models=False)
     app.voice.model.load = lambda: True  # the real model isn't needed: embeddings are faked below
