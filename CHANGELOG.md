@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.2] - 2026-12-06
+
+### Fixed: asking AVA for "voice setup" could go nowhere
+
+- The voice set-up line from a mobile depended on AVA's model calling its transfer tool. A small local
+  model can say "I'll connect you to voice setup" and never call it, leaving the caller waiting.
+- Now, while a set-up is waiting in the dashboard (`voice_enrol_minutes`, 3 by default), `/ava/route`
+  answers `voice_setup` for an allowlisted outside number, so the dialplan sends the call straight to the
+  set-up line before AVA answers. The line still asks for the code from the dashboard and hangs up
+  without it. Unknown numbers, blocked numbers and house phones are routed as before.
+- Dialplan: after the `/ava/route` lookup, add
+  `same => n,GotoIf($["${ROUTE}" = "voice_setup"]?ava-voice-setup,900,1)` before the Agent is set.
+
 ## [0.11.1] - 2026-12-06
 
 ### Fixed: silent calls hung up after 2 seconds
