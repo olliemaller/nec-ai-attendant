@@ -34,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS voiceprints (      -- voice ID: numbers only, never r
     consistency REAL,                         -- lowest sample-to-voiceprint similarity at enrolment
     enrolled_at TEXT,
     pin_hash    TEXT,                         -- PBKDF2-SHA256; NULL = no PIN
-    pin_set_at  TEXT
+    pin_set_at  TEXT,
+    line        TEXT                          -- the kind of phone the voiceprint came from; NULL = 'house'
 );
 
 CREATE TABLE IF NOT EXISTS voiceprints_extra ( -- a second voiceprint from another kind of phone (a mobile)
@@ -330,6 +331,8 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        if "line" not in {r[1] for r in self.db.execute("PRAGMA table_info(voiceprints)")}:
+            self.db.execute("ALTER TABLE voiceprints ADD COLUMN line TEXT")  # 0.11.1; older rows read as 'house'
         self.recordings = Path(recordings_dir)
         self.tz = ZoneInfo(timezone)
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -465,14 +468,14 @@ class Store:
                 self.db.execute("SELECT person, embedding FROM voiceprints WHERE embedding IS NOT NULL")}
 
     def save_voiceprint(self, person: str, embedding: list[float], model: str, samples: int,
-                        consistency: float) -> None:
+                        consistency: float, line: str = "house") -> None:
         self.db.execute(
-            "INSERT INTO voiceprints (person, embedding, model, samples, consistency, enrolled_at) "
-            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET embedding = excluded.embedding, "
+            "INSERT INTO voiceprints (person, embedding, model, samples, consistency, enrolled_at, line) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (person) DO UPDATE SET embedding = excluded.embedding, "
             "model = excluded.model, samples = excluded.samples, consistency = excluded.consistency, "
-            "enrolled_at = excluded.enrolled_at",
+            "enrolled_at = excluded.enrolled_at, line = excluded.line",
             (person, json.dumps([round(float(x), 6) for x in embedding]), model, samples,
-             round(float(consistency), 4), self.now()))
+             round(float(consistency), 4), self.now(), line))
         self.publish("voice", {"person": person, "enrolled": True})
 
     def save_extra_voiceprint(self, person: str, line: str, embedding: list[float], model: str, samples: int,
@@ -526,9 +529,10 @@ class Store:
             extra.setdefault(person, set()).add(line)
         out = {}
         for r in self.db.execute("SELECT person, embedding IS NOT NULL, model, samples, consistency, enrolled_at, "
-                                 "pin_hash IS NOT NULL, pin_set_at FROM voiceprints"):
-            # phones: which kinds of phone have a voiceprint, "house" for the main one, then the extra lines
-            phones = (["house"] if r[1] else []) + sorted(extra.get(r[0], ()))
+                                 "pin_hash IS NOT NULL, pin_set_at, COALESCE(line, 'house') FROM voiceprints"):
+            # phones: which kinds of phone have a voiceprint (the main one's and the extra lines), house first
+            lines = ({r[8]} if r[1] else set()) | extra.get(r[0], set())
+            phones = sorted(lines, key=lambda x: ({"house": 0, "outside": 1}.get(x, 2), x))
             out[r[0]] = {"enrolled": bool(r[1]), "model": r[2], "samples": r[3], "consistency": r[4],
                          "enrolled_at": r[5], "pin_set": bool(r[6]), "pin_set_at": r[7], "phones": phones}
         return out

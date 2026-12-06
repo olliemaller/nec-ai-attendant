@@ -2191,3 +2191,63 @@ def test_share_prices_are_cached_and_fail_politely(monkeypatch):
     asyncio.run(app.stock_prices())
     assert asked == ["XYZ.AX", "QQQ.NZ", "QQQ.NZ"]  # XYZ came from the cache; only tickers are sent
     assert at.stock_ticker("../etc") == "" and at.stock_ticker("^axjo") == "^AXJO"
+
+
+# ---- AudioSocket keepalive: Asterisk hangs up after 2 s with nothing sent either way ----
+
+def test_silence_keeps_flowing_while_the_first_words_are_synthesised():
+    """A call through a Local channel can send nothing; a slow first say() must not leave the socket idle."""
+    class SlowTts:
+        async def synth(self, text):
+            await asyncio.sleep(1.0)
+            return voiced(200)
+
+    async def go():
+        app, _ = make_app([], [])
+        app.tts = SlowTts()
+        servers = await app.start("127.0.0.1", 0, 0)
+        a_port, g_port = (s.sockets[0].getsockname()[1] for s in servers)
+        uid = str(uuidlib.uuid4())
+        await agi(g_port, "start", uid, "0400000000", "1", "", "outside")
+        r, w = await asyncio.open_connection("127.0.0.1", a_port)
+        w.write(at.pack(at.KIND_UUID, uuidlib.UUID(uid).bytes))  # and then nothing from the caller's side
+        await w.drain()
+        loop = asyncio.get_running_loop()
+        start, got = loop.time(), []
+        while loop.time() - start < 1.5:
+            try:
+                kind, payload = await asyncio.wait_for(at.read_frame(r), 0.5)
+            except asyncio.TimeoutError:
+                break
+            if kind == at.KIND_AUDIO:
+                got.append((loop.time() - start, payload))
+        w.close()
+        for s in servers:
+            s.close()
+        return got
+
+    got = asyncio.run(go())
+    times = [0.0] + [t for t, _ in got]
+    assert got and max(b - a for a, b in zip(times, times[1:])) < 0.5  # never close to Asterisk's 2 s
+    early = [p for t, p in got if t < 0.9]
+    assert len(early) >= 3 and all(p == b"\0" * at.FRAME_BYTES for p in early)  # silence, 20 ms frames
+    assert any(p.strip(b"\0") for _, p in got)  # then the greeting itself
+
+
+def test_keepalive_stays_out_of_the_echo_measurement():
+    app, _ = make_app([], [])
+
+    async def go():
+        w = _Writer()
+        s = at.CallSession(app, None, w)
+        task = asyncio.create_task(s._keepalive())
+        await asyncio.sleep(0.5)
+        idle = len(w.sent)
+        assert not s.out_win
+        await s.play(voiced(400), barge=False, tail=False)
+        played = len(w.sent) - idle
+        task.cancel()
+        return idle, played, len(s.out_win)
+
+    idle, played, win = asyncio.run(go())
+    assert idle >= 2 and played == 20 and win == 20  # no silence slipped into the reply or into out_win

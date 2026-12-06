@@ -57,6 +57,7 @@ KIND_ERROR = 0xFF
 RATE = 8000
 FRAME_MS = 20
 FRAME_BYTES = RATE * FRAME_MS // 1000 * 2  # 320 bytes of 16-bit mono
+KEEPALIVE_S = 0.2  # with nothing sent for this long, send 20 ms of silence (AudioSocket() hangs up after 2 s idle)
 
 DEFAULTS: dict[str, Any] = {
     "listen": "0.0.0.0",
@@ -134,9 +135,9 @@ DEFAULTS: dict[str, Any] = {
     "voice_margin": 0.05,  # the caller must sound this much closer to the person than to anyone else enrolled
     "voice_answer_within": 3.5,  # seconds to start saying the challenge: a recording takes longer to line up
     "pin_spoken": False,  # PINs are typed on the keypad; True also accepts one said aloud (anyone nearby hears it)
-    # What needs a real voice match AND the PIN on the same call ("house", "messages"); a PIN standing in for a
-    # near-miss voice is then not enough for these. [] = 0.10 behaviour.
-    "voice_two_factor": ["house", "messages"],
+    # What needs a real voice match AND the PIN on the same call ("house", "messages", "who_is_home"); a PIN
+    # standing in for a near-miss voice is then not enough for these. [] = 0.10 behaviour.
+    "voice_two_factor": ["house", "messages", "who_is_home"],
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -1630,6 +1631,10 @@ class Brain:
                                               "check their voice first (verify_caller); otherwise say politely "
                                               "it's not something you can help with and offer to take a message"}, None
             topic, day = clean_arg(args.get("topic")).lower(), clean_arg(args.get("day")).lower()
+            # Who's home tells a caller whether the house is empty: the same bar as house control.
+            if topic == "who_is_home" and info.mode != "internal" and (
+                    refusal := needs_voice_too(self.cfg, info, "who_is_home")):
+                return {"ok": False, "error": refusal}, None
             return await self.app.look_up(info, topic, day), None
         if name == "take_message":
             who = safe_name(args.get("caller_name"))
@@ -2193,6 +2198,7 @@ class CallSession:
         self.utt_spec: asyncio.Task[tuple[str, bool]] | None = None
         self.extended = False      # this utterance is being given extra time because it sounded unfinished
         self.pre: dict[str, asyncio.Task[bytes]] = {}  # sentences already being synthesised, before their turn
+        self.last_sent = 0.0       # loop time of the last frame written to Asterisk (see _keepalive)
 
     def _tone(self, frame: bytes) -> bool:
         """True while the line carries a steady tone: it never counts as the caller speaking or barging in."""
@@ -2234,6 +2240,25 @@ class CallSession:
             if self.info is not None:
                 self.info.ended = True
             self.frames.put_nowait(None)
+
+    async def _keepalive(self) -> None:
+        """Asterisk's AudioSocket() ends the call after 2 s with nothing sent either way, and a call that comes in
+        through a Local channel can be silent on its side. So while we write nothing (thinking, synthesising the
+        first words), send 20 ms of silence every KEEPALIVE_S. These frames stay out of out_win: the echo gate
+        and barge-in only ever measure what play() sends."""
+        loop = asyncio.get_running_loop()
+        silence = pack(KIND_AUDIO, b"\0" * FRAME_BYTES)
+        self.last_sent = loop.time()
+        try:
+            while not self.closed:
+                wait = self.last_sent + KEEPALIVE_S - loop.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                    continue
+                self.writer.write(silence)
+                self.last_sent = loop.time()
+        except (ConnectionError, RuntimeError):
+            pass
 
     def _drain_input(self, gate: int = 0, gated: bool | None = None) -> None:
         """Feeds what the caller sent to the segmenter. gated: we are talking, so only what is clearly the caller
@@ -2354,6 +2379,7 @@ class CallSession:
                 out = pcm[i:i + FRAME_BYTES].ljust(FRAME_BYTES, b"\0")
                 self.out_win.append(int(np.sqrt(np.mean(np.frombuffer(out, dtype="<i2").astype(np.float32) ** 2))))
                 self.writer.write(pack(KIND_AUDIO, out))
+                self.last_sent = loop.time()
                 await self.writer.drain()
                 if barge:
                     self._drain_input(int(self.cfg.barge_rms), gated=True)
@@ -2911,7 +2937,8 @@ class CallSession:
             store.save_extra_voiceprint(person, "outside", voiceprint.tolist(), voice.model.name, len(samples),
                                         consistency)  # a mobile sounds different: keep both, match either
         else:
-            store.save_voiceprint(person, voiceprint.tolist(), voice.model.name, len(samples), consistency)
+            store.save_voiceprint(person, voiceprint.tolist(), voice.model.name, len(samples), consistency,
+                                  "outside" if info.enrol_only else "house")
         store.log_voice_check(info.call_id, person, "enrol", consistency, True, f"{len(samples)} sentences")
         voice.finish(person, ok=True)
         pin = "" if voice.has_pin(person) else (" To control the house when you call from outside, also set a "
@@ -3070,6 +3097,7 @@ class CallSession:
             info.blocked = "busy"
         guard.active += 1
         reader_task = asyncio.create_task(self._reader())
+        keepalive = asyncio.create_task(self._keepalive())  # until the call ends (nothing above awaits)
         self.app.spawn(self.app.ha_event(info, "answered"))
         try:
             await self.converse(info)
@@ -3087,6 +3115,7 @@ class CallSession:
                 info.action = "fallback" if info.mode != "internal" else "hangup"
             raise
         finally:
+            keepalive.cancel()
             try:
                 self.writer.write(pack(KIND_HANGUP))
                 await self.writer.drain()
@@ -3229,7 +3258,7 @@ def voice_failed(app: Any, info: CallInfo, person: str) -> str:
 
 
 def needs_voice_too(cfg: Any, info: CallInfo, action: str) -> str:
-    """The refusal when action ("house", "messages") needs a real voice match as well as the PIN
+    """The refusal when action ("house", "messages", "who_is_home") needs a real voice match as well as the PIN
     (voice_two_factor) but this caller's voice was only confirmed by their PIN; "" when it may go ahead."""
     if info.verified_by == "pin" and action in (cfg.get("voice_two_factor") or []):
         return ("For that I need a voice match as well as your PIN; please try the words again. (Tell the caller "
@@ -3678,8 +3707,8 @@ class App:
             async def rx() -> None:
                 try:
                     while True:
-                        kind, _ = await read_frame(reader)
-                        if kind == KIND_AUDIO:
+                        kind, payload = await read_frame(reader)
+                        if kind == KIND_AUDIO and any(payload):   # all-zero frames are the keepalive, not a reply
                             received.append(loop.time())
                         elif kind == KIND_HANGUP:
                             return
@@ -5102,7 +5131,7 @@ async def selftest(cfg: Config, lines: list[str]) -> int:
         try:
             while True:
                 kind, payload = await read_frame(reader)
-                if kind == KIND_AUDIO:
+                if kind == KIND_AUDIO and any(payload):   # all-zero frames are the keepalive, not a reply
                     received.append((loop.time(), payload))
                 elif kind == KIND_HANGUP:
                     return
