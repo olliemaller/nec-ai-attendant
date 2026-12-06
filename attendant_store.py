@@ -34,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
