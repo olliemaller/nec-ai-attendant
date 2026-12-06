@@ -34,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.9.1"
+VERSION = "0.10.0"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -104,6 +104,17 @@ CREATE TABLE IF NOT EXISTS voiceprints (      -- voice ID: numbers only, never r
     enrolled_at TEXT,
     pin_hash    TEXT,                         -- PBKDF2-SHA256; NULL = no PIN
     pin_set_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS voiceprints_extra ( -- a second voiceprint from another kind of phone (a mobile)
+    person      TEXT NOT NULL,
+    line        TEXT NOT NULL,                -- which kind of phone, e.g. 'outside'
+    embedding   TEXT NOT NULL,                -- JSON list of floats
+    model       TEXT NOT NULL DEFAULT '',
+    samples     INTEGER NOT NULL DEFAULT 0,
+    consistency REAL,
+    enrolled_at TEXT,
+    PRIMARY KEY (person, line)
 );
 
 CREATE TABLE IF NOT EXISTS voice_checks (
@@ -464,8 +475,29 @@ class Store:
              round(float(consistency), 4), self.now()))
         self.publish("voice", {"person": person, "enrolled": True})
 
+    def save_extra_voiceprint(self, person: str, line: str, embedding: list[float], model: str, samples: int,
+                              consistency: float) -> None:
+        """A second voiceprint for the same person from another kind of phone (a mobile sounds different)."""
+        self.db.execute(
+            "INSERT INTO voiceprints_extra (person, line, embedding, model, samples, consistency, enrolled_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (person, line) DO UPDATE SET embedding = excluded.embedding, "
+            "model = excluded.model, samples = excluded.samples, consistency = excluded.consistency, "
+            "enrolled_at = excluded.enrolled_at",
+            (person, line, json.dumps([round(float(x), 6) for x in embedding]), model, samples,
+             round(float(consistency), 4), self.now()))
+        self.publish("voice", {"person": person, "enrolled": True})
+
+    def all_voiceprints(self, person: str) -> list[tuple[list[float], float | None]]:
+        """Every voiceprint of a person with its consistency: the main one first, then other phones."""
+        out = [(json.loads(r[0]), r[1]) for r in self.db.execute(
+            "SELECT embedding, consistency FROM voiceprints WHERE person = ? AND embedding IS NOT NULL", (person,))]
+        out += [(json.loads(r[0]), r[1]) for r in self.db.execute(
+            "SELECT embedding, consistency FROM voiceprints_extra WHERE person = ?", (person,))]
+        return out
+
     def forget_voice(self, person: str) -> bool:
         """Deletes the voiceprint and the PIN: the person is back to not enrolled."""
+        self.db.execute("DELETE FROM voiceprints_extra WHERE person = ?", (person,))
         cur = self.db.execute("DELETE FROM voiceprints WHERE person = ?", (person,))
         self.publish("voice", {"person": person, "enrolled": False})
         return cur.rowcount > 0

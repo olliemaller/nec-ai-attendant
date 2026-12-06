@@ -672,6 +672,7 @@ class CallInfo:
     session: bool = False  # an AudioSocket session has started for this call
     enrol: str = ""  # voice ID enrolment call for this person (armed in the dashboard)
     enrol_code: bool = False  # an enrolment is armed but this phone's extension isn't known: ask for the code
+    enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
     pending: str = ""  # a scripted step to run after this turn: "verify" or "pin"
@@ -2108,9 +2109,11 @@ class Guard:
         return " ".join(out)
 
 
-# Talk of a message in an AVA call: if none was saved by the end, the caller's words are kept (Skills.save_unconfirmed).
-MESSAGE_TALK = re.compile(r"\b(message|pass (it|that|this) on|let \w+ know|call (me|you|him|her|them) back|get back to)\b",
-                          re.I)
+# The caller asking to leave a message in an AVA call: if none was saved by the end, their words are kept
+# (Skills.save_unconfirmed). "Can I leave a message", "tell Sam that ...", "pass it on", "call me back".
+CALLER_LEAVES_MESSAGE = re.compile(
+    r"\b(leave|take|give|pass on)\b[^.?!]{0,25}\bmessage\b|\bpass (it|that|this) on\b|\blet (?!me\b)\w+ know\b"
+    r"|\btell (?!me\b)\w+ (that|i|i'm|to|we)\b|\b(call|ring) me back\b", re.I)
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
 
@@ -2699,6 +2702,11 @@ class CallSession:
                 info.caller_name = info.caller_name or pinfo.caller_name
                 if pinfo.name and cfg.get("transfer_failed_named"):
                     opening = cfg.transfer_failed_named.format(name=pinfo.name)
+        if info.enrol_only and not info.enrol_code:
+            await self.say("Voice set-up isn't switched on. Press Set up next to your name in the dashboard "
+                           "first, then call again. Bye for now.", barge=False)
+            info.action = "hangup"
+            return
         if info.enrol_code:
             # The phone system doesn't tell us which extension this is: the set-up code shows it's the right call.
             await asyncio.sleep(0.5)
@@ -2711,6 +2719,10 @@ class CallSession:
             self.digits.clear()
             info.enrol = self.app.voice.take_enrolment_code(code) if code else ""
             if not info.enrol:
+                if info.enrol_only:
+                    await self.say("That code didn't match. Bye for now.", barge=False)
+                    info.action = "hangup"
+                    return
                 await self.say("That code didn't match, so I'll carry on as a normal call.", barge=False)
         if info.enrol:
             await self.enrol(info)
@@ -2884,7 +2896,11 @@ class CallSession:
             await self.say("Sorry, those sounded too different from each other to make a reliable voice ID. "
                            "Please try again from the dashboard somewhere quiet. Bye for now.", barge=False)
             return
-        store.save_voiceprint(person, voiceprint.tolist(), voice.model.name, len(samples), consistency)
+        if info.enrol_only and store.voiceprint(person) is not None:
+            store.save_extra_voiceprint(person, "outside", voiceprint.tolist(), voice.model.name, len(samples),
+                                        consistency)  # a mobile sounds different: keep both, match either
+        else:
+            store.save_voiceprint(person, voiceprint.tolist(), voice.model.name, len(samples), consistency)
         store.log_voice_check(info.call_id, person, "enrol", consistency, True, f"{len(samples)} sentences")
         voice.finish(person, ok=True)
         pin = "" if voice.has_pin(person) else (" To control the house when you call from outside, also set a "
@@ -3143,14 +3159,15 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
     from voiceid import challenge_ok, cosine, pass_mark
 
     store, cfg = app.store, app.cfg
-    voiceprint = store.voiceprint(person)
-    needed = pass_mark(float(cfg.voice_threshold), store.voice_people().get(person, {}).get("consistency"))
-    others = {p: v for p, v in store.voiceprints().items() if p != person}
+    floor = float(cfg.voice_threshold)
     words_ok = challenge_ok(phrase, text)
     emb = await app.voice.embed(utt)
-    score = cosine(emb, voiceprint)
-    rival, rival_score = max(((p, cosine(emb, v)) for p, v in others.items()), key=lambda x: x[1],
-                             default=("", None))
+    # A house phone and a mobile sound different: each enrolled phone has its own voiceprint, the best one counts.
+    score, needed = max(((cosine(emb, v), pass_mark(floor, c)) for v, c in store.all_voiceprints(person)),
+                        key=lambda x: x[0] - x[1])
+    others = [p for p in store.voiceprints() if p != person]
+    rival, rival_score = max(((p, max(cosine(emb, v) for v, _ in store.all_voiceprints(p))) for p in others),
+                             key=lambda x: x[1], default=("", None))
     # Closer to someone else in the house than to the person they say they are: not them.
     margin_ok = rival_score is None or score - rival_score >= float(cfg.get("voice_margin", 0.05))
     passed = words_ok and not late and score >= needed and margin_ok
@@ -4166,6 +4183,7 @@ class App:
                     LOG.warning("FastAGI start with a bad call id %r", args[0])
                     return
                 caller = phone_number(args[1])
+                enrol_line = args[4] == "enrol"  # voice set-up from an outside phone: never internal powers
                 mode = "internal" if args[4] == "internal" else "outside"
                 if mode == "internal" and self.cfg.internal_requires_directory and caller not in self.cfg.directory:
                     # House control is only for the house phones themselves, whatever route the call took.
@@ -4180,14 +4198,17 @@ class App:
                 if mode == "internal" and not note and self.voice is not None:
                     info.enrol = self.voice.take_enrolment(caller)
                     info.enrol_code = not info.enrol and self.voice.waiting()
-                if mode == "outside" and not self.cfg.answering_outside and not note:
+                if enrol_line:
+                    info.enrol_only = True
+                    info.enrol_code = self.voice is not None and self.voice.waiting()
+                if mode == "outside" and not self.cfg.answering_outside and not note and not enrol_line:
                     # Answering is switched off: the dialplan rings the house phones as if the attendant were down.
                     LOG.info("[%s] outside call while answering is off: falling back", uid[:8])
                     self.call_started(info)
                     self._store("end", "call_ended", call_id, "fallback")
                     return
                 info.blocked = self.guard.admit(info, self.numbers("block"))
-                info.recorded = bool(self.cfg.get("record_calls")) and mode == "outside"
+                info.recorded = bool(self.cfg.get("record_calls")) and mode == "outside" and not enrol_line
                 info.after_hours = mode == "outside" and not allowlisted and after_hours_now(self.cfg)
                 self.calls[uid] = info
                 await setvar("ATT_RECORD", "1" if info.recorded else "0")
@@ -4395,6 +4416,12 @@ class Skills:
         if info.blocked:
             return {"ok": False, "error": "not available on this call"}
         args = args if isinstance(args, dict) else {}
+        check = self.checks.get(info.call_id)
+        if (name == "verify_caller" and check and check["kind"] == "voice"
+                and str(args.get("person") or check["person"]) == check["person"]):
+            name = "voice_result"  # AVA keeps no tool history between turns, so after the reply it asks to verify again
+        if check and check["kind"] == "pin" and name in ("read_messages", "house_control", "verify_caller"):
+            name = "pin_result"  # the same: after the PIN is typed the model asks again for what needed it
         if name == "voice_result":
             result = await self.voice_result(info)
         elif name == "pin_result":
@@ -4432,7 +4459,9 @@ class Skills:
         self.checks[info.call_id] = {"kind": "voice", "person": person, "phrase": phrase, "since": time.monotonic(),
                                      "listening": listening, "tries": tries + 1}
         lead = "To check it's you, please say these words after me." if tries == 0 else "Let's try different words."
-        return {"ok": True, "say": f"{lead} {phrase}.",
+        slow = ", ".join(phrase.split())  # a comma between words makes the voice pause on each one
+        line = f"{lead} {slow}. Once more: {slow}."
+        return {"ok": True, "speak": line, "say": line,
                 "next": "Say exactly that to the caller and wait for them to repeat it, then call voice_result."}
 
     async def voice_result(self, info: CallInfo) -> dict[str, Any]:
@@ -4467,6 +4496,14 @@ class Skills:
             return {"ok": True, "status": voice_passed(info, person)}
         if not words_ok and check["tries"] < 2:
             return {"ok": False, "error": "the words didn't match: call verify_caller again for new words"}
+        voice = self.app.voice
+        if words_ok and voice is not None and voice.has_pin(person) and not voice.locked(person, "pin"):
+            # The right words but the voice was a near miss (a bad line, a cold): their PIN can confirm it's them.
+            LOG.info("[ava %s] voice didn't match %s: asking for the PIN instead", info.call_id, person)
+            pin = await self.pin_start(info, {"then": "verify", "person": person})
+            if pin.get("ok"):
+                line = "Your voice didn't quite match. Please type your PIN on the keypad, then the hash key."
+                return {**pin, "speak": line, "say": line}
         return {"ok": False, "status": voice_failed(self.app, info, person)}
 
     async def pin_start(self, info: CallInfo, then: dict[str, Any]) -> dict[str, Any]:
@@ -4478,7 +4515,8 @@ class Skills:
             LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
             return {"ok": False, "error": "PIN entry isn't working right now: try again later"}
         self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening}
-        return {"ok": True, "say": "Please type your PIN on the keypad, then the hash key.",
+        return {"ok": True, "speak": "Please type your PIN on the keypad, then the hash key.",
+                "say": "Please type your PIN on the keypad, then the hash key.",
                 "next": "Say exactly that to the caller, then call pin_result."}
 
     async def pin_result(self, info: CallInfo) -> dict[str, Any]:
@@ -4492,18 +4530,24 @@ class Skills:
             return {"ok": False, "error": "ask the caller to type their PIN first, then call pin_result"}
         self.checks.pop(info.call_id, None)
         await self.tap.stop(check["listening"])
-        person, store = info.voice_person, self.app.store
-        passed = bool(pin) and check_pin(pin, store.pin_hash(person) or "")
+        then = check["then"]
+        verify = then.get("then") == "verify"  # a PIN instead of a near-miss voice: the person being checked
+        person = str(then.get("person") or "") if verify else info.voice_person
+        store = self.app.store
+        passed = bool(pin) and bool(person) and check_pin(pin, store.pin_hash(person) or "")
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
                               ("no PIN given" if not pin else "wrong PIN"))
         LOG.info("[ava %s] PIN check %s: %s", info.call_id, person, "pass" if passed else "fail")
         if not passed:
+            if verify:
+                return {"ok": False, "status": voice_failed(self.app, info, person)}
             locked = self.app.voice.locked(person, "pin")
             return {"ok": False, "error": "the PIN was wrong" + (
                 ", and there have been too many tries this hour" if locked else "") +
                 ". Don't read messages or control anything."}
         info.pin_ok = True
-        then = check["then"]
+        if verify:
+            return {"ok": True, "status": voice_passed(info, person) + " (confirmed by their PIN)"}
         if then.get("then") == "messages":
             return {"ok": True, "status": "PIN correct", "messages": self.app.messages_for(person)}
         home = str(then.get("home") or "")
@@ -4552,10 +4596,10 @@ class Skills:
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
-        """The model talked about a message but never saved one: keep the caller's own words, marked as such."""
+        """The caller asked to leave a message but none was saved: keep their own words, marked as such."""
         said = [t["text"] for t in history if t["role"] == "caller"]
-        if not any(MESSAGE_TALK.search(t["text"]) for t in history) or len(" ".join(said).split()) < 4:
-            return
+        if not any(CALLER_LEAVES_MESSAGE.search(t) for t in said) or len(" ".join(said).split()) < 4:
+            return  # the AI offering a message, or the caller asking to hear theirs, isn't a message to keep
         info.heard = said  # the attendant's own guards check the model's fields against these words
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
             if not self.calls and not self.app.guard.active:
@@ -4726,7 +4770,7 @@ class Listening:
             now = time.monotonic()
             if not loud and now - since > wait:
                 return None
-            if loud and now - loud[-1] > 0.5:
+            if loud and now - loud[-1] > 1.2:  # the challenge pauses between words; 1.2 s quiet is its end
                 return loud[-1]
             await asyncio.sleep(0.1)
         return None
@@ -4836,7 +4880,15 @@ class AriTap:
                 listening.made.append(("channels", media["id"]))
                 bridge = await self._req("POST", "/bridges", type="mixing")
                 listening.made.append(("bridges", bridge["id"]))
-                await self._req("POST", f"/bridges/{bridge['id']}/addChannel", channel=f"{snoop['id']},{media['id']}")
+                for attempt in range(20):  # new channels take a moment to enter Stasis; until then ARI answers 422
+                    try:
+                        await self._req("POST", f"/bridges/{bridge['id']}/addChannel",
+                                        channel=f"{snoop['id']},{media['id']}")
+                        break
+                    except RuntimeError as exc:
+                        if not str(exc).endswith(": 422") or attempt == 19:
+                            raise
+                        await asyncio.sleep(0.05)
             if digits:
                 await self._req("POST", f"/applications/{self.app_name}/subscription", eventSource=f"channel:{call_id}")
                 listening.subscribed = True

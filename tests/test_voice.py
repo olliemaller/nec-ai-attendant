@@ -535,3 +535,119 @@ def test_challenge_answer_waits_through_a_pause(tmp_path, monkeypatch):
     app.voice.embed = embed_me
     assert "passed" in asyncio.run(s.voice_check(info, "Alex"))
     assert seen == [int(at.CHALLENGE_PAUSE_S * 1000)] and s.seg.end_frames == before
+
+
+# ---- a second voiceprint from an outside phone (the voice set-up line) ----
+MOBILE = np.zeros(512, dtype=np.float32)
+MOBILE[2] = 1.0  # the same person through a mobile: far from their house-phone print
+
+
+def test_extra_voiceprints_are_kept_and_forgotten(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)
+    app.store.save_extra_voiceprint("Alex", "outside", MOBILE.tolist(), "test.onnx", 6, 0.8)
+    app.store.save_extra_voiceprint("Alex", "outside", MOBILE.tolist(), "test.onnx", 6, 0.85)  # replaced
+    prints = app.store.all_voiceprints("Alex")
+    assert [(round(v[0]), round(v[2]), c) for v, c in prints] == [(1, 0, 0.9), (0, 1, 0.85)]  # main one first
+    assert app.store.all_voiceprints("Sam") == []
+    assert app.voice.forget("Alex")
+    assert app.store.all_voiceprints("Alex") == []
+
+
+def test_the_best_voiceprint_counts(tmp_path, monkeypatch):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)
+    info, _, _ = _check(app, monkeypatch, MOBILE, ["purple wombat 7 4 2 9"])
+    assert info.voice_person == ""  # from a mobile, only the house-phone print: no match
+    app.store.save_extra_voiceprint("Alex", "outside", MOBILE.tolist(), "test.onnx", 6, 0.9)
+    info, note, _ = _check(app, monkeypatch, MOBILE, ["purple wombat 7 4 2 9"])
+    assert info.voice_person == "Alex" and "passed" in note
+
+
+def test_a_rivals_extra_voiceprint_counts_too(tmp_path, monkeypatch):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)
+    app.store.save_voiceprint("Sam", SOMEONE_ELSE.tolist(), "test.onnx", 6, 0.9)
+    app.store.save_extra_voiceprint("Sam", "outside", MOBILE.tolist(), "test.onnx", 6, 0.9)
+    near_sam = np.zeros(512, dtype=np.float32)
+    near_sam[0], near_sam[2] = 0.75, 0.75  # over Alex's pass mark, but as close to Sam's mobile print
+    info, note, _ = _check(app, monkeypatch, near_sam, ["purple wombat 7 4 2 9"])
+    assert info.voice_person == "" and app.store.voice_checks()[0]["detail"] == "sounded more like Sam"
+
+
+def test_the_voice_set_up_line_only_enrols(tmp_path):
+    async def go(app):
+        servers = await app.start("127.0.0.1", 0, 0)
+        agi_port = servers[1].sockets[0].getsockname()[1]
+        from test_attendant import agi
+
+        uid = "00000000-0000-4000-8000-000000000201"
+        await agi(agi_port, "start", uid, "0400000000", "0", "", "enrol")
+        for s in servers:
+            s.close()
+        return app.calls[uid]
+
+    app = make_voice_app(tmp_path, answering_outside=False, record_calls=True)
+    info = asyncio.run(go(app))
+    assert info.enrol_only and info.mode == "outside" and not info.enrol_code  # nothing armed
+    assert not info.recorded
+    app.voice.arm("Alex")
+    info = asyncio.run(go(app))
+    assert info.enrol_only and info.enrol_code and info.enrol == ""  # the code comes first
+
+
+def _enrol_line_call(app, typed):
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", call_id="c1", enrol_only=True,
+                       enrol_code=app.voice.waiting())
+    s = session_for(app, info)
+    sc = Script(s, [])
+    say = s.say
+
+    async def say_then_type(text, barge=True, tail=True):
+        if "four digit code" in text and typed:
+            asyncio.get_running_loop().call_later(0.05, s.digits.extend, list(typed))
+        return await say(text, barge, tail)
+
+    s.say = say_then_type
+    asyncio.run(s.converse(info))
+    return info, sc.said
+
+
+def test_the_voice_set_up_line_refuses_without_a_set_up_or_the_code(tmp_path):
+    app = make_voice_app(tmp_path)
+    info, said = _enrol_line_call(app, "")
+    assert info.action == "hangup" and said == [said[0]] and "isn't switched on" in said[0]
+    code = app.voice.arm("Alex")["code"]
+    wrong = "0000" if code != "0000" else "1111"
+    info, said = _enrol_line_call(app, wrong)
+    assert info.action == "hangup" and said[-1] == "That code didn't match. Bye for now."
+    assert not any("normal call" in x for x in said) and info.enrol == ""
+
+
+def test_enrolling_on_the_set_up_line_adds_an_outside_voiceprint(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app)
+    rng = np.random.default_rng(3)
+
+    async def embed(pcm):
+        return MOBILE + rng.normal(scale=0.05, size=512)
+
+    app.voice.embed = embed
+    app.voice.arm("Alex")
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", call_id="c1", enrol_only=True)
+    info.enrol = app.voice.take_enrolment_code(app.voice.armed["code"])
+    s = session_for(app, info)
+    Script(s, list(vid.ENROL_PHRASES))
+    asyncio.run(s.enrol(info))
+    assert app.store.voiceprint("Alex") == ME.tolist()  # the house-phone print is kept
+    prints = app.store.all_voiceprints("Alex")
+    assert len(prints) == 2 and vid.cosine(prints[1][0], MOBILE) > 0.85
+
+    # Someone with no voiceprint yet: the set-up line makes their main one.
+    app.voice.arm("Sam")
+    info = at.CallInfo("u2", caller="0400000000", mode="outside", call_id="c2", enrol_only=True)
+    info.enrol = app.voice.take_enrolment_code(app.voice.armed["code"])
+    s = session_for(app, info)
+    Script(s, list(vid.ENROL_PHRASES))
+    asyncio.run(s.enrol(info))
+    assert app.store.voiceprint("Sam") is not None and len(app.store.all_voiceprints("Sam")) == 1
