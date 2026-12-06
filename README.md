@@ -173,6 +173,12 @@ code, it hangs up. When the person already has a voiceprint, it adds a second on
 instead of replacing it. It isn't plain `900`, because that is internal mode, which can control the
 house.
 
+While a set-up is waiting in the dashboard, `/ava/route` answers `voice_setup` for an allowlisted outside
+number, so the person doesn't have to ask AVA for it: send that answer straight to the set-up line in
+the dialplan, before AVA answers:
+`same => n,GotoIf($["${ROUTE}" = "voice_setup"]?ava-voice-setup,900,1)`. The line still asks for the
+code.
+
 Most of these can also be changed from the
 [dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard)'s Settings tabs. Those
 changes are kept in the engine's database and take priority over the config file, so the file only
