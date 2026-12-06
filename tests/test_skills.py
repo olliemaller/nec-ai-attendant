@@ -223,11 +223,11 @@ class FakeTap:
         self.stopped += 1
 
 
-def voice_ready(skills, monkeypatch, verdicts):
-    """Alex enrolled; judge_voice returns the given (passed, words_ok) in turn."""
+def voice_ready(skills, monkeypatch, verdicts, pin=True):
+    """Alex enrolled (with a PIN unless pin=False); judge_voice returns the given (passed, words_ok) in turn."""
     monkeypatch.setattr(skills.app, "voice", type("V", (), {
         "enrolled_people": lambda self: ["Alex"], "locked": lambda self, p, k: False,
-        "has_pin": lambda self, p: True})())
+        "has_pin": lambda self, p: pin})())
     monkeypatch.setattr(skills.app.store, "voiceprint", lambda person: [1.0])
     seen = []
 
@@ -265,7 +265,7 @@ def test_voice_check_on_an_ava_call(tmp_path, monkeypatch):
 
 def test_voice_check_fails_closed(tmp_path, monkeypatch):
     skills, events = skills_for(tmp_path, monkeypatch)
-    voice_ready(skills, monkeypatch, [(False, True)])
+    voice_ready(skills, monkeypatch, [(False, True)], pin=False)  # no PIN to fall back on
     skills.tap = FakeTap((b"\0\0" * 800, 0.9))
     skills.route("0491570156", "9.1")
     m = meta("9.1", "It's Alex.")
@@ -303,6 +303,65 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
     assert skills.tap.stopped == stopped + 1 and "10.1" not in skills.checks
 
 
+def test_the_challenge_is_said_slowly_twice(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [])
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor one one two nine")
+    skills.tap = FakeTap()
+    skills.route("0400000000", "16.1")
+    started = run(skills.call_tool("verify_caller", {"person": "Alex"}, meta("16.1", caller="0400000000")))
+    words = "golden, tractor, one, one, two, nine"
+    assert started["speak"] == started["say"] == (
+        f"To check it's you, please say these words after me. {words}. Once more: {words}.")
+
+
+def test_ava_asking_again_gets_the_running_check(tmp_path, monkeypatch):
+    """AVA keeps no tool history between turns: after the caller answers it calls verify_caller (or the tool
+    that needed the PIN) again. That must give the result of the check under way, not start a new one."""
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [(True, True)])
+    import voiceid
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": "ring me"}])
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9), "2468")
+    skills.route("0400000000", "17.1")
+    m = meta("17.1", "It's Alex, read my messages please.", caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    passed = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert passed["ok"] and "the caller is Alex" in passed["status"] and len(skills.tap.listened) == 1
+    asked = run(skills.call_tool("read_messages", {}, m))
+    assert asked["speak"].startswith("Please type your PIN")
+    right = run(skills.call_tool("read_messages", {}, m))  # asked again once the PIN is typed
+    assert right["ok"] and right["messages"] == [{"from": "Sam", "message": "ring me"}]
+    assert len(skills.tap.listened) == 2 and "17.1" not in skills.checks
+
+
+def test_a_near_miss_voice_falls_back_to_the_pin(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    import voiceid
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    voice_ready(skills, monkeypatch, [(False, True), (False, True)])  # right words, voice not close enough
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9), "2468", (b"\0\0" * 800, 0.9), "1357")
+    skills.route("0400000000", "18.1")
+    m = meta("18.1", "It's Alex.", caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    asked = run(skills.call_tool("voice_result", {}, m))
+    assert asked["ok"] and "PIN" in asked["speak"] and skills.tap.listened[-1] == ("18.1", True)
+    assert skills.calls["18.1"].voice_person == ""
+    right = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))  # AVA asks again: the PIN result
+    assert right["ok"] and "the caller is Alex" in right["status"] and "confirmed by their PIN" in right["status"]
+    assert skills.calls["18.1"].voice_person == "Alex" and skills.calls["18.1"].pin_ok
+
+    skills.route("0400000000", "18.2")
+    m = meta("18.2", "It's Alex.", caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    run(skills.call_tool("voice_result", {}, m))
+    wrong = run(skills.call_tool("pin_result", {}, m))
+    assert wrong["ok"] is False and "failed" in wrong["status"]
+    assert skills.calls["18.2"].voice_person == "" and not skills.calls["18.2"].pin_ok
+    assert ("voice_failed", {"person": "Alex"}) in events
+
+
 def test_no_voice_tools_without_the_tap(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     names = [t["name"] for t in skills.tools()]
@@ -325,6 +384,22 @@ def test_listening_finds_the_answer_after_the_prompt():
         assert 0.4 < started < 0.6 and len(pcm) >= 80 * 320  # both halves, not cut at the pause
         lst.digits += [(at.time.monotonic(), d) for d in "2468#"]
         assert await lst.pin(now) == "2468"
+    run(go())
+
+
+def test_the_prompt_isnt_over_at_a_pause_between_words():
+    """The challenge is said word by word: a one-second gap in AVA's speech isn't the end of the prompt."""
+    async def go():
+        lst = at.Listening("1.3", 500)
+        loud = at.np.full(160, 4000, at.np.int16)
+        t0 = at.time.monotonic()
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(25)]  # "golden," for half a second
+        task = asyncio.create_task(lst.answer(t0, 3.5))
+        await asyncio.sleep(0.8)
+        lst.heard += [(t0 + 1.5 + i * 0.02, loud) for i in range(25)]  # a 1 s pause, then "tractor"
+        lst.caller += [(t0 + 2.5 + i * 0.02, loud) for i in range(40)]  # the caller answers 0.5 s later
+        pcm, started = await task
+        assert 0.4 < started < 0.6 and len(pcm) >= 40 * 320
     run(go())
 
 
@@ -438,6 +513,26 @@ def test_a_message_the_model_never_saved_is_kept_unconfirmed(tmp_path, monkeypat
     skills.route("0491570156", "11.3")
     ended(skills, {"call_id": "11.3:a", "transcript": [{"role": "user", "content": "What time do you open today?"}]})
     assert len(skills.app.store.list_messages()) == 2
+
+
+def test_only_the_caller_asking_to_leave_a_message_keeps_one(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    fake_llm(skills, monkeypatch, fail=True)
+    skills.route("0400000000", "19.1")  # the AI offers a message, the caller wants to hear theirs
+    ended(skills, {"call_id": "19.1:a", "transcript": [
+        {"role": "assistant", "content": "Hi, would you like to leave a message?"},
+        {"role": "user", "content": "No thanks. Can I hear my messages?"},
+        {"role": "assistant", "content": "I'll need to check it's you first."}]})
+    skills.route("0400000000", "19.2")
+    ended(skills, {"call_id": "19.2:a", "transcript": [
+        {"role": "user", "content": "Is Sam home? Let me know when the parcel comes."}]})
+    assert skills.app.store.list_messages() == []
+    skills.route("0400000000", "19.3")
+    ended(skills, {"call_id": "19.3:a", "transcript": [
+        {"role": "user", "content": "Can I leave a message for Sam about the parcel?"}]})
+    assert len(skills.app.store.list_messages()) == 1
+    assert at.CALLER_LEAVES_MESSAGE.search("Please tell Sam that I'm running late")
+    assert not at.CALLER_LEAVES_MESSAGE.search("Can you tell me if Sam is home?")
 
 
 def test_status_shows_the_skills_server(tmp_path, monkeypatch):

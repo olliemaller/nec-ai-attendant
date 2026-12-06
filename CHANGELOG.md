@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-06
+
+### Added: voice ID from outside phones
+
+- **A second voiceprint per person.** A mobile sounds different from a house phone, so someone
+  enrolled on a house phone could score just under their pass mark from their mobile. Enrolling on the
+  new voice set-up line adds an "outside" voiceprint when they already have one, instead of replacing
+  it. A voice check uses the person's best voiceprint (against its own pass mark), and a rival in the
+  house counts with their best one too. Forgetting a voice clears both.
+- **Voice set-up line.** Dialplan mode `enrol` (`ATT_MODE=enrol`, the `[ava-voice-setup]` context in
+  the example dialplan) for an AVA transfer destination. It only ever enrols: with no set-up armed it
+  says so and hangs up, a wrong code hangs up, and it is never recorded, never falls back to ringing
+  the house and never gets internal mode.
+- **PIN when the voice just misses.** On AVA calls, when the words are right but the voice doesn't
+  match, a person with a PIN who isn't locked out is asked for it. The right PIN passes the check
+  ("confirmed by their PIN"); a wrong one fails it.
+
+### Changed
+
+- **The challenge words are said slowly, twice:** "To check it's you, please say these words after
+  me. golden, tractor, one, one, two, nine. Once more: golden, tractor, ...". The prompt counts as
+  finished after 1.2 s of quiet (was 0.5 s), so the pauses between words don't end it.
+- `voice_start` and `pin_start` return a `speak` line for AVA's tool speak field.
+- AVA keeps no tool history between turns: `verify_caller` while a voice check runs gives
+  `voice_result`, and `read_messages`, `house_control` or `verify_caller` while a PIN check runs give
+  `pin_result`.
+- **After-call messages:** a call's words are only kept as a message when the caller asked to leave
+  one. The AI offering to take a message, or the caller asking to hear theirs, no longer saves the
+  transcript as a message.
+
+### Fixed
+
+- ARI could answer 422 when the listening bridge was set up before the new snoop channel entered
+  Stasis. Adding the channels is retried (up to 20 times, 50 ms apart).
+
 ## [0.9.1] - 2026-12-05
 
 ### Added

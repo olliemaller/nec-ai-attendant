@@ -36,6 +36,9 @@ delayed share prices (only the ticker is sent).
   six random words straight away and must sound like themselves, by their own pass mark, and more like
   themselves than anyone else in the house. Then they can hear their messages (from an unlisted number
   only with their keypad PIN) and, with the PIN, control the house. Failed checks go to Home Assistant.
+  On AVA calls, the right words in a voice that just misses can be confirmed with the PIN instead. A
+  mobile sounds different from a house phone, so each person can also enrol from an outside phone
+  (the voice set-up line below) and the closest of their voiceprints counts.
 - **Information for the household:** house phones and voice-verified callers can ask for the
   weather, what's on the calendar, who's home, bin day and share prices (`look_up`, from Home
   Assistant). Outside callers who haven't been verified are told it isn't available.
@@ -148,13 +151,21 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
   name or message is refused, a number the caller never said is stored as unverified.
 - `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.
-  If the call talked about a message that was never saved, the model fills one in from the transcript
+  If the caller asked to leave a message that was never saved, the model fills one in from the transcript
   after the call (the same guards apply); failing that, the caller's own words are kept, marked
   unconfirmed.
 
 With `ari_url` and `skills_rtp_host` set, voice ID and the keypad PIN listen to the AVA call through an
 ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). `/api/status` reports the skills server
 under `skills`.
+
+**Voice set-up line.** To enrol from a mobile, give AVA a transfer destination with `dialplan_context`
+`ava-voice-setup` and target `900` (the context is in
+[asterisk/extensions_custom.conf.example](asterisk/extensions_custom.conf.example)). It runs the
+attendant in `enrol` mode, which only ever enrols: with no set-up armed in the dashboard, or a wrong
+code, it hangs up. When the person already has a voiceprint, it adds a second one for outside phones
+instead of replacing it. It isn't plain `900`, because that is internal mode, which can control the
+house.
 
 Most of these can also be changed from the
 [dashboard](https://github.com/olliemaller/nec-ai-attendant-dashboard)'s Settings tabs. Those
