@@ -550,8 +550,11 @@ def test_extra_voiceprints_are_kept_and_forgotten(tmp_path):
     prints = app.store.all_voiceprints("Alex")
     assert [(round(v[0]), round(v[2]), c) for v, c in prints] == [(1, 0, 0.9), (0, 1, 0.85)]  # main one first
     assert app.store.all_voiceprints("Sam") == []
+    phones = {p["person"]: p["phones"] for p in app.voice.summary()["people"]}
+    assert phones == {"Alex": ["house", "outside"], "Sam": []}
     assert app.voice.forget("Alex")
     assert app.store.all_voiceprints("Alex") == []
+    assert app.voice.summary()["people"][0]["phones"] == []
 
 
 def test_the_best_voiceprint_counts(tmp_path, monkeypatch):

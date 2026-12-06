@@ -3326,6 +3326,7 @@ class VoiceControl:
             people.append({"person": person, "extension": ext, "enrolled": bool(row.get("enrolled")),
                            "enrolled_at": row.get("enrolled_at"), "samples": row.get("samples", 0),
                            "consistency": row.get("consistency"), "pin_set": bool(row.get("pin_set")),
+                           "phones": row.get("phones", []),
                            "pass_mark": pass_mark(float(self.cfg.voice_threshold), row.get("consistency"))
                            if row.get("enrolled") else None,
                            "locked": self.locked(person, "voice") or self.locked(person, "pin")})
