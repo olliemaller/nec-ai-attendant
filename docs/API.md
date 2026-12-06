@@ -65,7 +65,8 @@ All JSON. Times ISO 8601 with offset.
         dashboard_version that isn't a version.
 
 - GET  /api/v1/voice -> {"enabled":true,"model","model_ok","model_error","threshold","margin","dial",
-        "people":[{"person","extension","enrolled","enrolled_at","samples","consistency","pass_mark","pin_set","locked"}],
+        "people":[{"person","extension","enrolled","enrolled_at","samples","consistency","pass_mark","pin_set","locked",
+                   "phones":["house","outside"]}],  phones: which phones have a voiceprint (0.10.1+)
         "enrolment": null | {"person","extension","dial","code","state":"waiting|in_call|done|failed|expired",
                              "done","total","expires_at"},
         "checks":[{"time","call_id","person","kind":"voice|pin|enrol","score","passed","detail"}]}
