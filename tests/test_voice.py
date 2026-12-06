@@ -214,7 +214,7 @@ def test_verified_caller_needs_a_pin_for_the_house(tmp_path):
 
 
 def test_read_messages_only_theirs(tmp_path):
-    app = make_voice_app(tmp_path)
+    app = make_voice_app(tmp_path, voice_two_factor=[])  # 0.10 rule: an allowlisted number needs only the voice
     enrol_alex(app)
     for for_person, msg in (("Alex", "Call the plumber back"), ("Sam", "Sam's dentist"), ("", "For anyone")):
         app.store.message(None, {"for_person": for_person, "caller_name": "Alex", "message": msg})
@@ -474,7 +474,8 @@ def test_a_voice_closer_to_someone_else_in_the_house_fails(tmp_path, monkeypatch
     info, note, events = _check(app, monkeypatch, between, ["purple wombat 7 4 2 9"])
     assert info.voice_person == "" and "failed" in note
     assert app.store.voice_checks()[0]["detail"] == "sounded more like Sam"
-    assert events == [("voice_failed", {"person": "Alex"})]
+    assert events[0] == ("voice_failed", {"person": "Alex"})
+    assert events[1][0] == "security" and events[1][1]["kind"] == "voice_failed"
 
 
 def test_the_pass_mark_is_per_person(tmp_path, monkeypatch):
@@ -654,3 +655,110 @@ def test_enrolling_on_the_set_up_line_adds_an_outside_voiceprint(tmp_path):
     Script(s, list(vid.ENROL_PHRASES))
     asyncio.run(s.enrol(info))
     assert app.store.voiceprint("Sam") is not None and len(app.store.all_voiceprints("Sam")) == 1
+
+
+# ---- 0.11: voice AND PIN for house control and messages; security events ----
+def published(app):
+    seen = []
+    app.store.publish = lambda kind, data: seen.append((kind, data))
+    return seen
+
+
+def test_voice_then_pin_is_two_factor(tmp_path, monkeypatch):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="4729")
+    monkeypatch.setattr(vid, "challenge_phrase", lambda rng=None: "purple wombat seven four")
+
+    async def embed_me(pcm):
+        return ME
+
+    app.voice.embed = embed_me
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", call_id="c1", allowlisted=True)
+    s = session_for(app, info)
+    Script(s, ["purple wombat 7 4"])
+    asyncio.run(s.voice_check(info, "Alex"))
+    assert info.verified_by == "voice"
+    # Allowlisted, but messages are in voice_two_factor: the PIN is still asked for.
+    res, _ = tool(app, info, "read_messages", {})
+    assert res["ok"] and info.pending == "pin" and info.pending_args == {"then": "messages"}
+
+    async def typed(timeout):
+        s.digits.extend(list("4729#"))
+        return None
+
+    s.listen = typed
+    note = asyncio.run(s.pin_check(info, "", "", "messages"))
+    assert "PIN correct" in note and info.pin_ok and info.verified_by == "voice+pin"
+
+
+def test_pin_only_is_refused_house_and_messages(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="4729")
+    app.store.save_voiceprint("Sam", SOMEONE_ELSE.tolist(), "test.onnx", 6, 0.9)
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", voice_person="Alex", pin_ok=True,
+                       verified_by="pin", allowlisted=True)
+    for name, args in (("house_control", {"request": "turn on the lights"}), ("read_messages", {})):
+        res, _ = tool(app, info, name, args)
+        assert res["ok"] is False and "voice match as well as your PIN" in res["error"] and not info.pending
+    # The voice check can be tried again, and only for the person the PIN confirmed.
+    res, _ = tool(app, info, "verify_caller", {"person": "Sam"})
+    assert res["ok"] and info.pending == "verify" and info.pending_args == {"person": "Alex"}
+
+
+def test_an_empty_two_factor_list_keeps_the_old_rules(tmp_path):
+    app = make_voice_app(tmp_path, voice_two_factor=[])
+    enrol_alex(app, pin="4729")
+    sent = []
+
+    async def converse(info, request, home=""):
+        sent.append(request)
+        return {"ok": True, "result": "Done."}
+
+    app.ha_converse = converse
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", voice_person="Alex", pin_ok=True,
+                       verified_by="pin", allowlisted=True)
+    assert tool(app, info, "house_control", {"request": "turn on the lights"})[0]["ok"] and sent
+    assert "messages" in tool(app, info, "read_messages", {})[0]
+    voice_only = at.CallInfo("u2", caller="0400000000", mode="outside", voice_person="Alex",
+                             verified_by="voice", allowlisted=True)
+    assert "messages" in tool(app, voice_only, "read_messages", {})[0]  # allowlisted: the voice is enough
+
+
+def test_a_wrong_pin_and_a_lockout_are_published(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=2)
+    enrol_alex(app, pin="4729")
+    seen = published(app)
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", voice_person="Alex", call_id="c1")
+    s = session_for(app, info)
+    Script(s, [])
+
+    async def typed(timeout):
+        s.digits.extend(list("1111#"))
+        return None
+
+    s.listen = typed
+    asyncio.run(s.pin_check(info, "turn on the lights", ""))
+    asyncio.run(s.pin_check(info, "turn on the lights", ""))
+    alerts = [d for k, d in seen if k == "security"]
+    assert [a["kind"] for a in alerts] == ["pin_failed", "pin_failed", "lockout"]
+    assert alerts[0]["caller"] == "***000" and alerts[0]["action"] == "house" and alerts[0]["call_id"] == "c1"
+    assert alerts[2]["action"] == "pin" and alerts[0]["person"] == "Alex" and alerts[0]["time"]
+    assert all("1111" not in str(a) and "0400000000" not in str(a) for a in alerts)
+
+
+def test_phone_house_control_is_published(tmp_path):
+    app = make_voice_app(tmp_path)
+    seen = published(app)
+    app.ha_token = "x"
+
+    async def post(path, payload, home=""):
+        return {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "Done."}}}}
+
+    app._ha_post = post
+    outside = at.CallInfo("u1", caller="0400000000", mode="outside", voice_person="Alex", call_id="c1")
+    asyncio.run(app.ha_converse(outside, "turn on the lights"))
+    asyncio.run(app.ha_converse(at.CallInfo("u2", caller="103", mode="internal"), "turn off the lights"))
+    alerts = [d for k, d in seen if k == "security"]
+    assert len(alerts) == 1 and alerts[0]["kind"] == "house_control" and alerts[0]["caller"] == "***000"
+    assert alerts[0]["action"] == "turn on the lights" and alerts[0]["person"] == "Alex"
+    assert set(alerts[0]) == {"kind", "person", "call_id", "caller", "action", "time"}

@@ -42,9 +42,11 @@ All JSON. Times ISO 8601 with offset.
   Settings learn_callers, learn_lessons (bool) and review_time ("HH:MM") are in /api/settings.
 - GET  /api/stats?days=30 -> {"per_day":[{"date","calls","messages","transfers"}],
         "avg_first_words_ms","avg_stt_ms","avg_llm_ms"}
-- WS   /api/events -> pushes {"type":"call_started|turn|call_ended|message","data":{...}}
+- WS   /api/events -> pushes {"type":"call_started|turn|call_ended|message|security","data":{...}}
         (call_started/call_ended data = the call summary as in /api/calls, so ended_at and outcome
         are there on call_ended; the engine sends no "connected" event: the dashboard's own WS does)
+        "security" (0.11.0+): data {"kind","person","call_id","caller","action","time"}, see
+        "Security events" below.
 - GET  /api/v1/updates -> the cached result of the last update check; NEVER contacts anything:
         {"checked_at": ISO|null, "ok": bool|null, "any_newer": bool,
          "components": [{"name": "engine"|"dashboard"|"whisper", "kind": "app"|"model",
@@ -80,7 +82,9 @@ All JSON. Times ISO 8601 with offset.
         Voiceprints are 512 numbers from a CAM++ speaker-embedding model (sherpa-onnx, CPU); audio is
         never kept. A check on an outside call needs random challenge words AND a voice score at or
         over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
-        that person's checks for the hour.
+        that person's checks for the hour. voice_two_factor (config, default ["house","messages"]) lists
+        what needs a real voice match AND the PIN on the same call: a PIN standing in for a near-miss voice
+        isn't enough for those, and messages need the PIN even from an allowlisted number.
 
 - GET/PUT /api/settings also carries (PUT partial, every value checked, 400 {"error"} with a sentence otherwise):
         household, home_name, directory {"103": "Alex", ...}, operator_ext, internal_requires_directory,
@@ -133,6 +137,22 @@ event_type `nec_ai_attendant_call` (configurable: ha_event_type), data {"stage":
 emergency adds "said"; ended adds "outcome"}. No "transfer" is fired after the caller has hung up.
 The `announce` tool fires stage "announce" with "call_id","mode","caller_name","message","where" (a room
 the caller named, or empty): an HA automation speaks "message" on the right speaker.
+
+## Security events (0.11.0+)
+Sent on the WS above as type "security" and fired on the HA bus as `nec_ai_attendant_call` with stage
+"security" (the usual call fields plus these; "caller" is masked there too). Payload:
+{"kind", "person", "call_id", "caller": "***123" (last 3 digits only, "" when withheld), "action",
+"time": ISO 8601}. Never a PIN, the challenge words or the whole number. Kinds:
+- `voice_failed`: a voice check failed (action "verify"). The older stage "voice_failed" event is still fired.
+- `pin_failed`: a wrong or missing PIN (action "house", "messages", or "verify" for a PIN standing in for a
+  near-miss voice).
+- `lockout`: the failure that reached voice_max_fails this hour, so that person's checks stop for the hour
+  (action "voice" or "pin": which check is locked).
+- `pin_fallback`: an AVA caller was confirmed by their PIN after a near-miss voice (action "verify").
+- `house_control`: a house_control request sent to Home Assistant from an outside call (action = the
+  request, up to 120 characters). House phones don't send it.
+Test calls send none. Example HA automation trigger: event_type `nec_ai_attendant_call`, event_data
+`{stage: security}`, then `notify.mobile_app_...` with `{{ trigger.event.data.kind }}` and `.person`.
 
 ## Recording
 Asterisk MixMonitor writes /var/spool/asterisk/monitor/attendant/<call_id>.wav; the engine
