@@ -1,12 +1,18 @@
 ; NEC AI attendant dialplan for FreePBX / Asterisk (extensions_custom.conf).
 ;   900 from a house phone -> attendant, internal mode
 ;   990 from the SL2100 (outside calls forwarded to it) -> attendant, outside mode
+;   900 in [ava-voice-setup] (an AVA transfer destination) -> attendant, voice ID set-up only
 ; Replace 192.0.2.x with your own addresses: 127.0.0.1 here is the host running the attendant.
 ; @REC_HOUSEHOLD@: 1 records the household's own conversation after a transfer, 0 doesn't.
 
 ; ---- nec-ai-attendant begin ----
 [from-internal-custom]
 exten => 900,1,Set(ATT_MODE=internal)
+ same => n,Goto(nec-ai-attendant,s,1)
+
+; AVA's voice set-up transfer: enrols a voiceprint and nothing else (never internal mode).
+[ava-voice-setup]
+exten => 900,1,Set(ATT_MODE=enrol)
  same => n,Goto(nec-ai-attendant,s,1)
 
 [sl2100-cid]
@@ -59,7 +65,7 @@ exten => s,1,NoOp(NEC AI attendant for ${CALLERID(num)} mode ${ATT_MODE})
  same => n,Set(ATT_NOTE=transfer_failed:${ATT_UUID})
  same => n,Goto(start)
  same => n(down),NoOp(Attendant unreachable or answering off: falling back)
- same => n,GotoIf($["${ATT_MODE}" = "internal"]?bye)
+ same => n,GotoIf($["${ATT_MODE}" = "internal" | "${ATT_MODE}" = "enrol"]?bye)
  same => n,Dial(PJSIP/101@nec-sl2100&PJSIP/102@nec-sl2100&PJSIP/103@nec-sl2100&PJSIP/104@nec-sl2100&PJSIP/105@nec-sl2100&PJSIP/106@nec-sl2100&PJSIP/107@nec-sl2100&PJSIP/108@nec-sl2100,60)
  same => n,Hangup()
 ; ---- nec-ai-attendant end ----
