@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.10.1] - 2026-12-06
+
+### Added
+
+- `/api/v1/voice` lists each person's enrolled phones in `phones`: `"house"` for the main voiceprint
+  and `"outside"` for one from the voice set-up line. `enrolled` is unchanged, so older dashboards
+  keep working.
+
 ## [0.10.0] - 2026-12-06
 
 ### Added: voice ID from outside phones
