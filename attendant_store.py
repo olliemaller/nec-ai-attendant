@@ -34,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -521,11 +521,16 @@ class Store:
         self.publish("voice_check", {"person": person, "kind": kind, "passed": passed})
 
     def voice_people(self) -> dict[str, dict[str, Any]]:
+        extra: dict[str, set[str]] = {}
+        for person, line in self.db.execute("SELECT person, line FROM voiceprints_extra"):
+            extra.setdefault(person, set()).add(line)
         out = {}
         for r in self.db.execute("SELECT person, embedding IS NOT NULL, model, samples, consistency, enrolled_at, "
                                  "pin_hash IS NOT NULL, pin_set_at FROM voiceprints"):
+            # phones: which kinds of phone have a voiceprint, "house" for the main one, then the extra lines
+            phones = (["house"] if r[1] else []) + sorted(extra.get(r[0], ()))
             out[r[0]] = {"enrolled": bool(r[1]), "model": r[2], "samples": r[3], "consistency": r[4],
-                         "enrolled_at": r[5], "pin_set": bool(r[6]), "pin_set_at": r[7]}
+                         "enrolled_at": r[5], "pin_set": bool(r[6]), "pin_set_at": r[7], "phones": phones}
         return out
 
     def voice_checks(self, limit: int = 20) -> list[dict[str, Any]]:
