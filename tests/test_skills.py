@@ -63,6 +63,21 @@ def test_route_picks_the_agent_for_each_caller_class(tmp_path, monkeypatch):
     assert skills.route("x", "bad id/..") == "messages_only"  # nothing to key on: the safest Agent
 
 
+def test_route_sends_a_known_number_to_voice_setup_while_one_is_waiting(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    waiting = [True]
+    monkeypatch.setattr(skills.app.voice, "waiting", lambda: waiting[0])
+    assert skills.route("0491570100", "9.1") == "voice_setup"  # no model to ask: straight to the set-up line
+    assert skills.route("0491570156", "9.2") == "receptionist_screen"  # unknown numbers never
+    assert skills.route("103", "9.3") == "household_internal"  # house phones enrol on 900 as before
+    skills.app.store.set_numbers("block", ["0491570100"])
+    assert skills.route("0491570100", "9.4") == "block"
+    skills.app.store.set_numbers("block", [])
+    waiting[0] = False
+    assert skills.route("0491570100", "9.5") == "receptionist"
+
+
 def test_take_message_runs_the_attendant_guards(tmp_path, monkeypatch):
     skills, events = skills_for(tmp_path, monkeypatch)
     skills.route("0491570156", "2.1")
