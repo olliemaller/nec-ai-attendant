@@ -3026,7 +3026,7 @@ class CallSession:
                 text, _ = await self._transcribe(utt)
                 try:
                     passed, words_ok = await judge_voice(self.app, info, person, phrase, text, utt, started,
-                                                         answer_late(cfg, started))
+                                                         answer_late(cfg, started), passes + 1)
                 except Exception as exc:  # noqa: BLE001
                     LOG.warning("voice ID model failed: %s", exc)
                     return VOICE_BROKEN
@@ -3256,7 +3256,7 @@ VOICE_BROKEN = "the voice check isn't working right now. Offer to take a message
 
 
 async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: str, utt: bytes, started: float,
-                      late: bool) -> tuple[bool, bool]:
+                      late: bool, round_no: int | None = None) -> tuple[bool, bool]:
     """One spoken answer to a voice challenge: (passed, words_ok). Logged and stored either way. Raises when the
     voice model fails. Used by calls answered here and by AVA calls (Skills)."""
     from voiceid import challenge_ok, cosine, pass_mark
@@ -3288,7 +3288,7 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
              info.uuid[:8], person, words_ok, started, score, needed,
              "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail,
              "" if words_ok else f" (asked {phrase!r}, heard {text!r})")
-    store.log_voice_check(info.call_id, person, "voice", score, passed, detail)
+    store.log_voice_check(info.call_id, person, "voice", score, passed, detail, round_no)
     if not passed:
         check_failed(app, info, person, "voice")
     return passed, words_ok
@@ -3426,7 +3426,7 @@ def security_alert(app: Any, info: CallInfo, kind: str, person: str, action: str
     data = {"kind": kind, "person": person, "call_id": info.call_id, "caller": mask_number(info.caller),
             "action": action[:120], "time": app.store.now()}
     LOG.warning("[%s] security: %s %s %s", (info.call_id or info.uuid)[:8], kind, person, data["action"])
-    app.store.publish("security", data)
+    app.store.security_event(data)
     app.spawn(app.ha_event(info, "security", **data))
 
 
@@ -3552,6 +3552,13 @@ class VoiceControl:
         self.store.set_pin(person, hash_pin(pin) if pin else None)
         LOG.info("voice ID: PIN %s for %s", "set" if pin else "removed", person)
 
+    def unlock(self, name: str) -> str:
+        """Lets a locked-out person try their voice and PIN again straight away (from the dashboard)."""
+        person = self._person(name)
+        self.store.unlock(person)
+        LOG.warning("voice ID: %s unlocked from the dashboard", person)
+        return person
+
     def summary(self) -> dict[str, Any]:
         from voiceid import pass_mark
 
@@ -3565,11 +3572,19 @@ class VoiceControl:
                            "phones": row.get("phones", []),
                            "pass_mark": pass_mark(float(self.cfg.voice_threshold), row.get("consistency"))
                            if row.get("enrolled") else None,
-                           "locked": self.locked(person, "voice") or self.locked(person, "pin")})
+                           "locked": self.locked(person, "voice") or self.locked(person, "pin"),
+                           # 0.12.1: which check is locked, the phone that approves, the person's last checks
+                           "locks": {"voice": self.locked(person, "voice"), "pin": self.locked(person, "pin")},
+                           "approve_on": approval_target(self.cfg, person) or None,
+                           "recent_checks": self.store.voice_checks(10, person)})
         return {"enabled": True, "model": self.model.name, "model_ok": self.model.load(),
                 "model_error": self.model.error, "threshold": float(self.cfg.voice_threshold),
                 "margin": float(self.cfg.get("voice_margin", 0.05)),
                 "dial": str(self.cfg.voice_enrol_dial), "people": people, "enrolment": self.public(),
+                "max_fails": int(self.cfg.voice_max_fails), "enrol_minutes": float(self.cfg.voice_enrol_minutes),
+                "rounds": challenge_rounds(self.cfg),
+                "answer_start_within": float(self.cfg.get("voice_answer_start_within", 0) or 0),
+                "two_factor": list(self.cfg.get("voice_two_factor") or []),
                 "checks": self.store.voice_checks(20)}
 
 
@@ -3726,7 +3741,7 @@ class App:
         if info.call_id:
             name = info.name if outcome == "transfer" else (info.message_for if outcome == "message" else "")
             self._store("end", "call_ended", info.call_id, outcome, info.target if outcome == "transfer" else "",
-                        name, info.caller_name, info.flags)
+                        name, info.caller_name, info.flags, verified_by=info.verified_by)
         if outcome != "transfer":
             self.spawn(self.ha_event(info, "ended", outcome=outcome))
 
@@ -3748,6 +3763,12 @@ class App:
         """Applies validated settings (raises ValueError, changing nothing, for a voice this box doesn't have)."""
         from attendant_store import SETTINGS
 
+        if changes.get("approval_notify"):
+            directory = changes.get("directory", self.cfg.get("directory")) or {}
+            people = {str(n).lower() for n in directory.values()}
+            unknown = [p for p in changes["approval_notify"] if p.lower() not in people]
+            if unknown:
+                raise ValueError(f"approval_notify: {', '.join(unknown)} isn't a person in the directory")
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
         if voices is not None and changes["voice"] not in voices:
             raise ValueError(f"voice must be one of: {', '.join(sorted(voices))}")
@@ -4061,6 +4082,49 @@ class App:
         return [{**{k: v for k, v in h.items() if k != "ha_token_file"}, "token_set": str(h.get("key")) in self.homes}
                 for h in self.cfg.get("other_homes") or []]
 
+    def security_event(self, kind: str, person: str = "", action: str = "") -> None:
+        """A security event that doesn't come from a call (an unlock, a security setting changed in the dashboard):
+        kept, sent to the dashboard and fired on the HA bus like the others."""
+        if self.store is None:
+            return
+        data = {"kind": kind, "person": person, "call_id": None, "caller": "", "action": action[:120],
+                "time": self.store.now()}
+        LOG.warning("security: %s %s %s", kind, person, data["action"])
+        self.store.security_event(data)
+        try:
+            self.spawn(self.ha_event(CallInfo("dashboard", mode="dashboard"), "security", **data))
+        except RuntimeError:  # no running event loop (tests)
+            pass
+
+    async def approval_services(self) -> list[str]:
+        """The phones Home Assistant can send an approval to: its notify.mobile_app_* services (names only)."""
+        if not self.ha_token:
+            raise RuntimeError("no Home Assistant token")
+        try:
+            domains = await self._ha_get("/api/services") or []
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Home Assistant didn't answer ({type(exc).__name__})") from exc
+        names = {str(name) for d in domains if isinstance(d, dict) and d.get("domain") == "notify"
+                 for name in (d.get("services") or {}) if str(name).startswith("mobile_app_")}
+        return sorted(names)
+
+    async def test_approval(self, name: str) -> str:
+        """Sends a harmless approval request to a person's phone through the real approval path and waits for the
+        tap: "approved", "denied", "timeout" or "error". Nothing is unlocked or done either way."""
+        if self.voice is None:
+            raise ValueError("voice ID is off")
+        person = self.voice._person(name)
+        if not approval_target(self.cfg, person):
+            raise ValueError(f"{person} has no phone set for approval")
+        if getattr(self, "_approval_test", False):
+            raise RuntimeError("a test approval is already waiting")
+        self._approval_test = True
+        try:
+            return await self.ask_approval(CallInfo("approval-test", voice_person=person, test=True), "test",
+                                           test=True)
+        finally:
+            self._approval_test = False
+
     def messages_for(self, person: str) -> list[dict[str, str]]:
         """New messages for a person (or for anyone), newest first, as the model reads them out."""
         out = []
@@ -4154,7 +4218,7 @@ class App:
         LOG.info("[%s] house_control (%s) %r -> %r", info.uuid[:8], where, request, speech)
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
-    async def ask_approval(self, info: CallInfo, action: str, request: str = "") -> str:
+    async def ask_approval(self, info: CallInfo, action: str, request: str = "", test: bool = False) -> str:
         """Asks the verified caller's phone to approve action through Home Assistant's mobile app (an actionable
         notification) and waits for the tap: "approved", "denied", "timeout", or "error" when HA can't be reached
         (the caller is then refused). The answer comes back as HA's mobile_app_notification_action event on HA's
@@ -4170,7 +4234,9 @@ class App:
         # Never the PIN, the challenge words or the whole number.
         message = (f"A caller from {mask_number(info.caller) or 'a withheld number'} passed your voice check and "
                    f"wants to {what}. {when}. Approve only if this is you.")
-        payload = {"title": "Phone call: is this you?", "message": message,
+        if test:  # from the dashboard's "Send test approval": nothing happens whichever button is tapped
+            message = f"A test from the phone attendant's dashboard. {when}. Tap Approve or Deny: nothing happens."
+        payload = {"title": "Test: phone approval" if test else "Phone call: is this you?", "message": message,
                    "data": {"actions": [{"action": yes, "title": "Approve"},
                                         {"action": no, "title": "Deny", "destructive": True}],
                             "push": {"interruption-level": "time-sensitive"}}}
@@ -4811,7 +4877,8 @@ class Skills:
             except Exception:  # noqa: BLE001
                 LOG.exception("speech recognition failed")
         try:
-            passed, words_ok = await judge_voice(self.app, info, person, check["phrase"], text, utt, started, late)
+            passed, words_ok = await judge_voice(self.app, info, person, check["phrase"], text, utt, started, late,
+                                                 self.passes.get(key, 0) + 1)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("voice ID model failed: %s", exc)
             return {"ok": False, "error": VOICE_BROKEN}

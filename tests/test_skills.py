@@ -247,7 +247,7 @@ def voice_ready(skills, monkeypatch, verdicts, pin=True):
     monkeypatch.setattr(skills.app.store, "voiceprint", lambda person: [1.0])
     seen = []
 
-    async def judge(app, info, person, phrase, text, utt, started, late):
+    async def judge(app, info, person, phrase, text, utt, started, late, round_no=None):
         seen.append((person, utt, late))
         return verdicts.pop(0)
 

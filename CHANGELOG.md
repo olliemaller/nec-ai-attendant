@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.1] - 2026-12-06
+
+### Added: everything voice ID and phone approval do, for the dashboard
+
+- **The 0.12 security settings are in `/api/settings`**: `voice_two_factor`, `voice_challenge_rounds` (1 to 3),
+  `voice_answer_start_within` (0 to 5 s), `approval_notify`, `approval_required` and `approval_timeout` (15 to
+  120 s), checked like the others (400 with a sentence; an approval phone must belong to someone in the
+  directory). Saved ones live in the database and override the config file.
+- **Changing a security setting is a security event**: kind `settings_changed`, with the setting names (never the
+  values), on the WebSocket, in the log below and on the Home Assistant bus.
+- **Security log**: every security event is kept with the call log (`security_events`, purged with
+  `retention_days`). `GET /api/v1/security?limit=&before=&kind=&person=` pages through them, newest first.
+- **Unlock**: `DELETE /api/v1/voice/people/{person}/lockout` lets a locked-out person try again now; security
+  event `unlocked`. `/api/v1/voice` shows which check is locked (`locks`).
+- **Approval phones**: `GET /api/v1/approval/services` lists Home Assistant's `notify.mobile_app_*` services
+  (names only), and `POST /api/v1/approval/test {"person"}` sends a harmless test through the real approval path
+  and returns approved, denied, timeout or error. Nothing is unlocked either way.
+- **Calls record `verified_by`** (`voice`, `pin`, `voice+pin`, `+app`) in `/api/calls`.
+- **Voice checks record their challenge round**, and `/api/v1/voice` gives each person their last 10 checks with
+  the call's `verified_by`, their approval phone (`approve_on`), and the overall `rounds`,
+  `answer_start_within`, `two_factor`, `max_fails` and `enrol_minutes`.
+
+Upgrading adds the `security_events` table and the `calls.verified_by` and `voice_checks.round` columns on
+start. Events from before 0.12.1 weren't kept, so the log starts empty.
+
 ## [0.12.0] - 2026-12-06
 
 ### Added: defences against cloned voices
