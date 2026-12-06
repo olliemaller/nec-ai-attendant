@@ -34,9 +34,14 @@ delayed share prices (only the ticker is sent).
 - **Ignores tones, TV and its own echo**, and can be interrupted mid-sentence.
 - **Voice ID:** household members enrol by phone (six sentences); calling from outside, they repeat
   six random words straight away and must sound like themselves, by their own pass mark, and more like
-  themselves than anyone else in the house. Then they can hear their messages (from an unlisted number
-  only with their keypad PIN) and, with the PIN, control the house. Failed checks go to Home Assistant.
-  On AVA calls, the right words in a voice that just misses can be confirmed with the PIN instead. A
+  themselves than anyone else in the house. Hearing their messages and controlling the house need both
+  the voice match and their keypad PIN on the same call (`voice_two_factor`, default `["house",
+  "messages"]`; an empty list gives the old rules: messages from an allowlisted number on the voice
+  alone). On AVA calls, the right words in a voice that just misses can be confirmed with the PIN
+  instead: that's enough to be recognised, leave a message or be put through, but for house control or
+  messages the caller is asked to try the words again. Failed voice checks and PINs, lockouts, PIN-only
+  passes and house control from outside phones are sent as security events (dashboard WebSocket and Home
+  Assistant, caller number masked), so an automation can send a phone notification. A
   mobile sounds different from a house phone, so each person can also enrol from an outside phone
   (the voice set-up line below) and the closest of their voiceprints counts.
 - **Information for the household:** house phones and voice-verified callers can ask for the
@@ -125,6 +130,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `learn_callers`, `learn_lessons`, `review_time` | What it learns between calls (see above). |
 | `fast_transfer`, `first_clause` | Answer "Can I speak to Alex?" without the model; speak a reply's first words early. |
 | `stt_early_ms`, `turn_extend_ms` | Start transcribing at the first pause (200 ms); wait up to 1.2 s more when the caller sounds unfinished. |
+| `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages"]` by default, `[]` for the 0.10 rules. |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 
 | `skills_port`, `skills_listen`, `skills_token_file`, `skills_peers` | Skills for an AVA voice agent (below). Off while `skills_port` is 0. |

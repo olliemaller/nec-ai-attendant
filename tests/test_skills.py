@@ -360,6 +360,82 @@ def test_a_near_miss_voice_falls_back_to_the_pin(tmp_path, monkeypatch):
     assert wrong["ok"] is False and "failed" in wrong["status"]
     assert skills.calls["18.2"].voice_person == "" and not skills.calls["18.2"].pin_ok
     assert ("voice_failed", {"person": "Alex"}) in events
+    kinds = [extra["kind"] for stage, extra in events if stage == "security"]
+    assert kinds == ["pin_fallback", "pin_failed", "voice_failed"]
+
+
+def pin_fallback(skills, monkeypatch, uid, verdicts, *answers):
+    """Alex's voice just misses, then their PIN confirms them; returns the call's meta."""
+    import voiceid
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    voice_ready(skills, monkeypatch, [(False, True), *verdicts])
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9), "2468", *answers)
+    skills.route("0400000000", uid)
+    m = meta(uid, "It's Alex.", caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    run(skills.call_tool("voice_result", {}, m))
+    assert run(skills.call_tool("pin_result", {}, m))["ok"]
+    assert skills.calls[uid].verified_by == "pin"
+    return m
+
+
+def test_a_pin_alone_cant_reach_the_house_or_messages(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    sent = []
+
+    async def ha_converse(info, request, home=""):
+        sent.append(request)
+        return {"ok": True, "result": "Done."}
+
+    monkeypatch.setattr(skills.app, "ha_converse", ha_converse)
+    m = pin_fallback(skills, monkeypatch, "30.1", [(True, True)], (b"\0\0" * 800, 0.9))
+    for name, args in (("house_control", {"request": "turn on the lights"}), ("read_messages", {})):
+        res = run(skills.call_tool(name, args, m))
+        assert res["ok"] is False and "voice match as well as your PIN" in res["error"]
+    assert not sent and "30.1" not in skills.checks
+    # Try the words again: a real voice match now, on top of the PIN already given.
+    again = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert again["ok"] and again["say"].startswith("To check it's you")
+    passed = run(skills.call_tool("voice_result", {}, m))
+    assert passed["ok"] and skills.calls["30.1"].verified_by == "voice+pin"
+    assert run(skills.call_tool("house_control", {"request": "turn on the lights"}, m))["ok"]
+    assert sent == ["turn on the lights"]  # no second PIN
+
+
+def test_a_failed_retry_after_the_pin_keeps_the_low_risk_things(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    m = pin_fallback(skills, monkeypatch, "31.1", [(False, True)], (b"\0\0" * 800, 0.9))
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    failed = run(skills.call_tool("voice_result", {}, m))  # a near miss again: no second PIN fallback
+    assert failed["ok"] is False and "confirmed by their PIN only" in failed["status"]
+    info = skills.calls["31.1"]
+    assert info.voice_person == "Alex" and info.verified_by == "pin" and "31.1" not in skills.checks
+    assert run(skills.call_tool("house_control", {"request": "turn on the lights"}, m))["ok"] is False
+
+
+def test_without_two_factor_the_pin_fallback_reaches_the_house(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch, voice_two_factor=[])
+    sent = []
+
+    async def ha_converse(info, request, home=""):
+        sent.append(request)
+        return {"ok": True, "result": "Done."}
+
+    monkeypatch.setattr(skills.app, "ha_converse", ha_converse)
+    m = pin_fallback(skills, monkeypatch, "32.1", [])
+    assert run(skills.call_tool("house_control", {"request": "turn on the lights"}, m))["ok"]
+    assert sent == ["turn on the lights"]
+
+
+def test_handover_carries_how_the_caller_was_verified(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "33.1")
+    first = skills.calls["33.1"]
+    first.voice_person, first.pin_ok, first.verified_by = "Alex", True, "pin"
+    assert skills.route("0400000000", "33.2", "house_control", "33.1") == "house_control"
+    assert skills.calls["33.2"].verified_by == "pin"
+    m = meta("33.2", "Turn on the lights", caller="0400000000")
+    assert run(skills.call_tool("house_control", {"request": "turn on the lights"}, m))["ok"] is False
 
 
 def test_no_voice_tools_without_the_tap(tmp_path, monkeypatch):
