@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.1] - 2026-12-06
+
+### Fixed: silent calls hung up after 2 seconds
+
+- Asterisk's `AudioSocket()` ends a call after 2 s with "no activity on AudioSocket connection" when
+  neither side sends anything. A call that comes in through a Local channel (an AVA transfer to the voice
+  set-up line, for example) can be silent on its side, and the attendant sent nothing while it
+  synthesised its first words, which on a CPU takes over 2 s. Asterisk hung up, and on an outside call the
+  dialplan's fallback rang the house. Now, from the moment the AudioSocket connects until the call ends,
+  20 ms of silence goes out whenever nothing else has been sent for 200 ms. These frames don't count
+  towards the echo measurement, so barge-in works as before. Dashboard test calls and `--selftest` skip
+  these all-zero frames when they time a reply.
+
+### Changed
+
+- **Who's home needs voice AND PIN:** `who_is_home` is a new `voice_two_factor` action, in the default
+  list (`["house", "messages", "who_is_home"]`). It tells a caller whether the house is empty, so a caller
+  confirmed by the PIN alone gets the same "voice match as well as your PIN" answer and retry as for
+  house control. Other look-up topics are unchanged.
+- **`phones` in `/api/v1/voice` tells house and outside apart for the main voiceprint.** A first
+  enrolment on the voice set-up line is recorded as `"outside"`, not `"house"`. The voiceprints table
+  gains a `line` column, added on start; existing voiceprints count as `"house"`.
+
 ## [0.11.0] - 2026-12-06
 
 ### Changed: voice AND PIN for the serious things

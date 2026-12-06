@@ -655,6 +655,30 @@ def test_enrolling_on_the_set_up_line_adds_an_outside_voiceprint(tmp_path):
     Script(s, list(vid.ENROL_PHRASES))
     asyncio.run(s.enrol(info))
     assert app.store.voiceprint("Sam") is not None and len(app.store.all_voiceprints("Sam")) == 1
+    phones = {p["person"]: p["phones"] for p in app.voice.summary()["people"]}
+    assert phones == {"Alex": ["house", "outside"], "Sam": ["outside"]}  # Sam's main print isn't from a house phone
+    app.store.save_extra_voiceprint("Sam", "outside", MOBILE.tolist(), "test.onnx", 6, 0.9)
+    assert app.voice.summary()["people"][1]["phones"] == ["outside"]  # no duplicates
+    app.store.save_voiceprint("Sam", SOMEONE_ELSE.tolist(), "test.onnx", 6, 0.9)  # re-enrolled from a house phone
+    assert app.voice.summary()["people"][1]["phones"] == ["house", "outside"]
+
+
+def test_voiceprints_from_before_0_11_1_read_as_house(tmp_path):
+    import sqlite3
+
+    import attendant_store as st
+
+    path = str(tmp_path / "old.db")
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE voiceprints (person TEXT PRIMARY KEY, embedding TEXT, model TEXT NOT NULL DEFAULT '', "
+               "samples INTEGER NOT NULL DEFAULT 0, consistency REAL, enrolled_at TEXT, pin_hash TEXT, "
+               "pin_set_at TEXT)")
+    db.execute("INSERT INTO voiceprints (person, embedding) VALUES ('Alex', '[1.0]')")
+    db.commit()
+    db.close()
+    store = st.Store(path, str(tmp_path / "rec"))
+    assert store.voice_people()["Alex"]["phones"] == ["house"]
+    st.Store(path, str(tmp_path / "rec"))  # opening it again doesn't add the column twice
 
 
 # ---- 0.11: voice AND PIN for house control and messages; security events ----
@@ -703,6 +727,29 @@ def test_pin_only_is_refused_house_and_messages(tmp_path):
     # The voice check can be tried again, and only for the person the PIN confirmed.
     res, _ = tool(app, info, "verify_caller", {"person": "Sam"})
     assert res["ok"] and info.pending == "verify" and info.pending_args == {"person": "Alex"}
+
+
+def test_pin_only_is_refused_who_is_home_but_not_other_look_ups(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="4729")
+    asked = []
+
+    async def look_up(info, topic, day=""):
+        asked.append(topic)
+        return {"ok": True, "result": "Sunny."}
+
+    app.look_up = look_up
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", voice_person="Alex", pin_ok=True,
+                       verified_by="pin", allowlisted=True)
+    res, _ = tool(app, info, "look_up", {"topic": "who_is_home"})
+    assert res["ok"] is False and "voice match as well as your PIN" in res["error"] and not asked
+    assert tool(app, info, "look_up", {"topic": "weather"})[0]["ok"] and asked == ["weather"]
+    for ok in (at.CallInfo("u2", caller="0400000000", mode="outside", voice_person="Alex", verified_by="voice"),
+               at.CallInfo("u3", caller="103", mode="internal")):
+        assert tool(app, ok, "look_up", {"topic": "who_is_home"})[0]["ok"]
+    app.cfg["voice_two_factor"] = ["house", "messages"]  # left out: a PIN alone is enough again
+    assert tool(app, info, "look_up", {"topic": "who_is_home"})[0]["ok"]
+    assert asked == ["weather", "who_is_home", "who_is_home", "who_is_home"]
 
 
 def test_an_empty_two_factor_list_keeps_the_old_rules(tmp_path):

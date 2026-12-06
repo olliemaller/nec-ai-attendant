@@ -389,7 +389,8 @@ def test_a_pin_alone_cant_reach_the_house_or_messages(tmp_path, monkeypatch):
 
     monkeypatch.setattr(skills.app, "ha_converse", ha_converse)
     m = pin_fallback(skills, monkeypatch, "30.1", [(True, True)], (b"\0\0" * 800, 0.9))
-    for name, args in (("house_control", {"request": "turn on the lights"}), ("read_messages", {})):
+    for name, args in (("house_control", {"request": "turn on the lights"}), ("read_messages", {}),
+                       ("look_up", {"topic": "who_is_home"})):
         res = run(skills.call_tool(name, args, m))
         assert res["ok"] is False and "voice match as well as your PIN" in res["error"]
     assert not sent and "30.1" not in skills.checks

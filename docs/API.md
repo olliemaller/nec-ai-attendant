@@ -68,7 +68,10 @@ All JSON. Times ISO 8601 with offset.
 
 - GET  /api/v1/voice -> {"enabled":true,"model","model_ok","model_error","threshold","margin","dial",
         "people":[{"person","extension","enrolled","enrolled_at","samples","consistency","pass_mark","pin_set","locked",
-                   "phones":["house","outside"]}],  phones: which phones have a voiceprint (0.10.1+)
+                   "phones":["house","outside"]}],  phones: which phones have a voiceprint (0.10.1+): the
+                   main print's own kind of phone ("outside" when it was first made on the voice set-up
+                   line, 0.11.1+; "house" otherwise and for prints from before 0.11.1) plus each extra
+                   one, no duplicates, house first
         "enrolment": null | {"person","extension","dial","code","state":"waiting|in_call|done|failed|expired",
                              "done","total","expires_at"},
         "checks":[{"time","call_id","person","kind":"voice|pin|enrol","score","passed","detail"}]}
@@ -82,9 +85,11 @@ All JSON. Times ISO 8601 with offset.
         Voiceprints are 512 numbers from a CAM++ speaker-embedding model (sherpa-onnx, CPU); audio is
         never kept. A check on an outside call needs random challenge words AND a voice score at or
         over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
-        that person's checks for the hour. voice_two_factor (config, default ["house","messages"]) lists
+        that person's checks for the hour. voice_two_factor (config, default ["house","messages","who_is_home"]) lists
         what needs a real voice match AND the PIN on the same call: a PIN standing in for a near-miss voice
-        isn't enough for those, and messages need the PIN even from an allowlisted number.
+        isn't enough for those, and messages need the PIN even from an allowlisted number. who_is_home
+        (0.11.1+) covers look_up's who_is_home topic only: a PIN-only caller is asked to try the voice
+        check again; other look_up topics are unchanged.
 
 - GET/PUT /api/settings also carries (PUT partial, every value checked, 400 {"error"} with a sentence otherwise):
         household, home_name, directory {"103": "Alex", ...}, operator_ext, internal_requires_directory,
