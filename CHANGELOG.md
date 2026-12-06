@@ -4,6 +4,40 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2026-12-06
+
+### Added: defences against cloned voices
+
+Tests with AI clones of an enrolled voice scored 0.40 to 0.61 against the real person's 0.59 to 0.67,
+and clone detectors fail at phone quality. Making a clone took about 7 s.
+
+- **Phone approval, like a bank app.** New settings `approval_notify` (person to Home Assistant notify
+  service, e.g. `{"Sam": "mobile_app_sams_phone"}`, default `{}` = off), `approval_required` (default
+  false) and `approval_timeout` (45 s). For a person with a phone set, anything in `voice_two_factor`
+  from an outside phone needs a tap on Approve after the voice check and the PIN. The request is a
+  mobile app actionable notification (time-sensitive) with a fresh random nonce in its Approve and Deny
+  actions; the attendant hears the tap on Home Assistant's WebSocket API with the URL and token it
+  already has, so there is no automation to add. The token's HA user must be an administrator. The
+  caller hears "I've sent a request to your phone" and then silence while it waits.
+  - Approve: it goes ahead, for that action for the rest of the call; `verified_by` gains `+app`.
+  - Deny: refused politely, security event `approval_denied`, counts as a failed voice check (lockout),
+    and nothing else is asked for on that call.
+  - No answer: refused, security event `approval_timeout`; they can ask again.
+  - Home Assistant unreachable: refused and logged.
+  - No phone set for the person: as before, unless `approval_required` is true (then refused).
+  - House phones and dashboard test calls are never asked. Works on calls answered here and on AVA
+    calls (new MCP tool `approval_result`, polled 15 s at a time).
+- **`voice_answer_start_within`** (default 2.0 s, 0 = off): the caller must start repeating the
+  words within this long of the prompt ending. Measured from the end of playback; the echo tail
+  after the prompt is ignored.
+- **`voice_challenge_rounds`** (default 2): a second round of fresh random words. Every round must pass
+  the words, the timing and the voice on its own (the lowest score counts). One go may fail on silence
+  or misheard words across all rounds.
+
+### Changed
+
+- On AVA calls, a late answer no longer falls back to the PIN: only a near-miss voice does.
+
 ## [0.11.2] - 2026-12-06
 
 ### Fixed: asking AVA for "voice setup" could go nowhere
