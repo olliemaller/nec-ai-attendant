@@ -62,6 +62,9 @@ delayed share prices (only the ticker is sent).
     PIN on AVA calls, but not a late answer, and approval still applies after it.
   - Timing alone doesn't stop an attacker with a fast enough clone, which is why house control and
     messages also need the PIN and, with `approval_notify`, the person's own phone.
+  - All of these can be set from the dashboard (0.12.1), which also lists the phones Home Assistant
+    knows, sends a harmless test approval, keeps a log of every security event and can clear a lockout.
+    Changing any of them is itself a security event.
 - **Information for the household:** house phones and voice-verified callers can ask for the
   weather, what's on the calendar, who's home, bin day and share prices (`look_up`, from Home
   Assistant). Outside callers who haven't been verified are told it isn't available.
