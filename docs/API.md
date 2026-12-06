@@ -10,7 +10,8 @@ All JSON. Times ISO 8601 with offset.
 - GET  /api/calls?limit=50&before=<id> -> [{"id","started_at","ended_at","caller","caller_name",
         "mode":"outside|internal","outcome":"transfer|message|hangup|caller_hung_up|fallback"|null,
         "target","target_name","extension","status":"live|done","allowlisted":bool,"flags":[str],
-        "duration_s","first_words_ms_avg","recording":bool}]  (newest first; "ended_at" null and
+        "duration_s","first_words_ms_avg","recording":bool,
+        "verified_by":"" | "voice" | "pin" | "voice+pin" | "...+app" (0.12.1+: how a household caller was confirmed)}]  (newest first; "ended_at" null and
         "status" "live" while the call is in progress; a transfer is written as done the moment the
         caller is put through, and goes back to live if the transfer isn't answered and returns)
 - GET  /api/calls/{id} -> call + "turns":[{"t_ms","role":"caller|attendant|tool|system",
@@ -76,6 +77,25 @@ All JSON. Times ISO 8601 with offset.
                              "done","total","expires_at"},
         "checks":[{"time","call_id","person","kind":"voice|pin|enrol","score","passed","detail"}]}
         404 {"error"} when voice ID is off (no database, or voice_id false).
+        0.12.1+ also: "max_fails", "enrol_minutes", "rounds" (voice_challenge_rounds), "answer_start_within",
+        "two_factor" (voice_two_factor), and per person "locks": {"voice": bool, "pin": bool} (which check is
+        locked out this hour), "approve_on": the notify service that approves for them or null, and
+        "recent_checks": their last 10 checks as in "checks" plus "round" (challenge round, 1-based; null for PINs,
+        Denies and older rows) and "verified_by" (the call's, "" when unknown). Every check also has those two.
+- DELETE /api/v1/voice/people/{person}/lockout (0.12.1+) -> {"ok"}: lets a locked-out person try their voice and
+        PIN again now (the failures before it stop counting). Logged as security event "unlocked". 404 for someone
+        not in the directory.
+- GET  /api/v1/security?limit=50&before=<id>&kind=<kind>&person=<name> (0.12.1+) -> [{"id","time","kind","person",
+        "call_id","caller","action"}], newest first, the same events as the WS "security" type (kept with the call
+        log for retention_days). limit 1 to 500; before = an id from the previous page. 400 for an unknown kind.
+- GET  /api/v1/approval/services (0.12.1+) -> {"services": ["mobile_app_sams_phone", ...]}: Home Assistant's
+        notify.mobile_app_* services (names only), for picking each person's approval phone. 502 when HA has no
+        token or doesn't answer.
+- POST /api/v1/approval/test {"person"} (0.12.1+) -> {"result": "approved"|"denied"|"timeout"|"error"}: sends a
+        harmless test request to that person's approval phone through the real path (same WebSocket wait, fresh
+        nonce, titled "Test: phone approval") and waits up to approval_timeout for the tap. Nothing is unlocked or
+        done whichever is tapped, and no security event is logged. 400 for someone not in the directory or without
+        a phone in approval_notify; 409 while another test is waiting.
 - POST /api/v1/voice/enrol {"person"} -> the enrolment above: the person then dials the attendant from
         their own house phone (or any house phone, typing "code"); 400 for someone not in the directory or
         when the model isn't installed. DELETE /api/v1/voice/enrol cancels it.
@@ -85,12 +105,12 @@ All JSON. Times ISO 8601 with offset.
         Voiceprints are 512 numbers from a CAM++ speaker-embedding model (sherpa-onnx, CPU); audio is
         never kept. A check on an outside call needs random challenge words AND a voice score at or
         over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
-        that person's checks for the hour. voice_two_factor (config, default ["house","messages","who_is_home"]) lists
+        that person's checks for the hour. voice_two_factor (default ["house","messages","who_is_home"]) lists
         what needs a real voice match AND the PIN on the same call: a PIN standing in for a near-miss voice
         isn't enough for those, and messages need the PIN even from an allowlisted number. who_is_home
         (0.11.1+) covers look_up's who_is_home topic only: a PIN-only caller is asked to try the voice
         check again; other look_up topics are unchanged.
-        0.12.0+ (config file only): voice_answer_start_within (seconds, default 2.0, 0 = off) from the end
+        0.12.0+ (and in /api/settings from 0.12.1): voice_answer_start_within (seconds, default 2.0, 0 = off) from the end
         of the prompt to the start of the answer, on top of voice_answer_within (3.5, also measured to the
         start); voice_challenge_rounds (default 2): rounds of fresh words, each must pass words, timing and
         voice; approval_notify {"Sam": "mobile_app_sams_phone"} (default {}), approval_required (false),
@@ -104,6 +124,11 @@ All JSON. Times ISO 8601 with offset.
         other_homes [{key, name, ha_url, agent_id?, announce_script?, announce_stages?}] (tokens are never
         part of settings), voice_threshold, voice_max_fails, voice_enrol_minutes, voice_enrol_dial,
         voice_margin, voice_answer_within, pin_spoken,
+        0.12.1+: voice_two_factor (a list from "house", "messages", "who_is_home"), voice_challenge_rounds (1 to 3),
+        voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
+        a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s). A PUT that changes
+        any of these or another voice ID setting (voice_threshold, voice_margin, voice_max_fails, voice_answer_within,
+        pin_spoken) logs security event "settings_changed" with the setting names as its action (never the values).
         llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
         retention_days. Saved settings live in the engine's database and override the config file.
 - GET  /api/status also has "restart_needed": [setting names that wait for a restart] and "updater": bool.
@@ -167,6 +192,9 @@ Sent on the WS above as type "security" and fired on the HA bus as `nec_ai_atten
 - `approval_denied` (0.12.0+): the person tapped Deny on the phone approval (action "house", "messages" or
   "who_is_home"). Counts as a failed voice check, so a `lockout` can follow.
 - `approval_timeout` (0.12.0+): nobody answered the phone approval within approval_timeout (same actions).
+- `unlocked` (0.12.1+): a lockout cleared from the dashboard (action "voice, pin"; no call, caller "").
+- `settings_changed` (0.12.1+): a security setting changed through PUT /api/settings (action = the setting names;
+  no person, call or caller).
 Test calls send none. Example HA automation trigger: event_type `nec_ai_attendant_call`, event_data
 `{stage: security}`, then `notify.mobile_app_...` with `{{ trigger.event.data.kind }}` and `.person`.
 

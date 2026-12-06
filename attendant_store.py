@@ -12,6 +12,8 @@ the HTTP API below (see CONTRACT.md), with a bearer token:
     GET  /api/v1/learning/callers        PUT/DELETE /api/v1/learning/callers/{number}
     GET/POST /api/v1/learning/lessons    PUT/DELETE /api/v1/learning/lessons/{id}
     POST /api/v1/learning/review
+    GET  /api/v1/security?limit&before&kind&person      DELETE /api/v1/voice/people/{person}/lockout
+    GET  /api/v1/approval/services       POST /api/v1/approval/test {"person"}
 
 Run on its own against an existing database (handy for the dashboard and for tests):
 
@@ -34,7 +36,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.12.0"
+VERSION = "0.12.1"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -50,7 +52,8 @@ CREATE TABLE IF NOT EXISTS calls (
     outcome       TEXT CHECK (outcome IN ('transfer', 'message', 'hangup', 'caller_hung_up', 'fallback')),
     target        TEXT NOT NULL DEFAULT '',   -- extension put through to
     target_name   TEXT NOT NULL DEFAULT '',
-    flags         TEXT NOT NULL DEFAULT '[]'  -- JSON list from the safeguards (injection, output_blocked, ...)
+    flags         TEXT NOT NULL DEFAULT '[]', -- JSON list from the safeguards (injection, output_blocked, ...)
+    verified_by   TEXT NOT NULL DEFAULT ''    -- how a household caller was confirmed: voice, pin, voice+pin, +app
 );
 CREATE INDEX IF NOT EXISTS calls_started ON calls (started_epoch);
 
@@ -126,8 +129,21 @@ CREATE TABLE IF NOT EXISTS voice_checks (
     kind    TEXT NOT NULL CHECK (kind IN ('voice', 'pin', 'enrol')),
     score   REAL,
     passed  INTEGER NOT NULL,
-    detail  TEXT NOT NULL DEFAULT ''
+    detail  TEXT NOT NULL DEFAULT '',
+    round   INTEGER                           -- which challenge round (1, 2, ...); NULL for PINs and older rows
 );
+
+CREATE TABLE IF NOT EXISTS security_events ( -- the "security" events, kept for the dashboard's log (0.12.1)
+    id      INTEGER PRIMARY KEY,
+    time    TEXT NOT NULL,
+    epoch   REAL NOT NULL,
+    kind    TEXT NOT NULL,
+    person  TEXT NOT NULL DEFAULT '',
+    call_id TEXT,
+    caller  TEXT NOT NULL DEFAULT '',          -- masked: the last 3 digits only
+    action  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS security_events_epoch ON security_events (epoch);
 
 CREATE TABLE IF NOT EXISTS state (            -- the engine's own notes, e.g. the last update check
     key   TEXT PRIMARY KEY,
@@ -170,6 +186,13 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "voice_margin": ("voice_margin", float),
     "voice_answer_within": ("voice_answer_within", float),
     "pin_spoken": ("pin_spoken", bool),
+    # 0.12.1: the clone defences and phone approval, from the dashboard too
+    "voice_two_factor": ("voice_two_factor", "two_factor"),
+    "voice_challenge_rounds": ("voice_challenge_rounds", int),
+    "voice_answer_start_within": ("voice_answer_start_within", float),
+    "approval_notify": ("approval_notify", "approval"),
+    "approval_required": ("approval_required", bool),
+    "approval_timeout": ("approval_timeout", int),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),
@@ -180,11 +203,20 @@ SETTINGS: dict[str, tuple[str, Any]] = {
 }
 # Settings that only take effect after the engine restarts (the dashboard offers a restart).
 RESTART_SETTINGS = {"whisper_model"}
+# Changing one of these from the dashboard is itself a security event (kind "settings_changed").
+SECURITY_SETTINGS = ("voice_two_factor", "approval_notify", "approval_required", "approval_timeout",
+                     "voice_challenge_rounds", "voice_answer_start_within", "voice_threshold", "voice_margin",
+                     "voice_max_fails", "voice_answer_within", "pin_spoken")
+TWO_FACTOR_ACTIONS = ("house", "messages", "who_is_home")
+NOTIFY_RE = re.compile(r"(notify\.)?([a-z0-9_]{1,80})")
+SECURITY_KINDS = ("voice_failed", "pin_failed", "lockout", "pin_fallback", "house_control", "approval_denied",
+                  "approval_timeout", "unlocked", "settings_changed")
 WHISPER_MODELS = ("large-v3-turbo", "large-v3", "distil-large-v3", "medium.en", "small.en")
 # The same ranges the dashboard's settings form allows.
 LIMITS = {"barge_rms": (0, 32767), "barge_echo_factor": (0.0, 10.0), "max_call_seconds": (30, 3600),
           "voice_threshold": (0.2, 0.95), "voice_max_fails": (1, 10), "voice_enrol_minutes": (1, 15),
           "voice_margin": (0.0, 0.3), "voice_answer_within": (1.0, 10.0),
+          "voice_challenge_rounds": (1, 3), "voice_answer_start_within": (0.0, 5.0), "approval_timeout": (15, 120),
           "llm_slot": (-1, 15), "tts_speed": (0.7, 1.3), "retention_days": (7, 3650)}
 EXT_RE = re.compile(r"\d{2,6}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -266,6 +298,21 @@ def _check_kind(key: str, kind: Any, value: Any) -> Any:
         if problems:
             raise ValueError("; ".join(problems))
         return value
+    if kind == "two_factor":
+        if not isinstance(value, list) or not all(isinstance(v, str) and v in TWO_FACTOR_ACTIONS for v in value):
+            raise ValueError(f"{key} must be a list from: {', '.join(TWO_FACTOR_ACTIONS)}")
+        return [a for a in TWO_FACTOR_ACTIONS if a in value]
+    if kind == "approval":
+        if not isinstance(value, dict) or len(value) > 50:
+            raise ValueError(f"{key} must map people to notify services such as mobile_app_sams_phone")
+        out = {}
+        for person, service in value.items():
+            name = _text("a person's name in approval_notify", person, 40, False)
+            m = NOTIFY_RE.fullmatch(service) if isinstance(service, str) else None
+            if not m:
+                raise ValueError(f"the phone for {name} must be a notify service such as mobile_app_sams_phone")
+            out[name] = m.group(2)
+        return out
     if kind == "dial":
         if not isinstance(value, str) or not re.fullmatch(r"[0-9#* ]{1,20}", value.strip()):
             raise ValueError(f"{key} must be what a house phone dials: digits, * and # (up to 20)")
@@ -331,8 +378,11 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
-        if "line" not in {r[1] for r in self.db.execute("PRAGMA table_info(voiceprints)")}:
-            self.db.execute("ALTER TABLE voiceprints ADD COLUMN line TEXT")  # 0.11.1; older rows read as 'house'
+        for table, column, kind in (("voiceprints", "line", "TEXT"),  # 0.11.1; older rows read as 'house'
+                                    ("calls", "verified_by", "TEXT NOT NULL DEFAULT ''"),  # 0.12.1
+                                    ("voice_checks", "round", "INTEGER")):  # 0.12.1
+            if column not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         self.recordings = Path(recordings_dir)
         self.tz = ZoneInfo(timezone)
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -394,12 +444,13 @@ class Store:
                               "llm_ms": llm_ms, "first_words_ms": first_words_ms, "tool": tool})
 
     def call_ended(self, call_id: str, outcome: str, target: str = "", target_name: str = "", caller_name: str = "",
-                   flags: list[str] | None = None, epoch: float | None = None) -> None:
+                   flags: list[str] | None = None, epoch: float | None = None, verified_by: str = "") -> None:
         self.db.execute(
             "UPDATE calls SET status = 'done', ended_at = ?, outcome = ?, target = ?, target_name = ?, "
-            "caller_name = CASE WHEN ? != '' THEN ? ELSE caller_name END, flags = ? WHERE id = ?",
+            "caller_name = CASE WHEN ? != '' THEN ? ELSE caller_name END, flags = ?, "
+            "verified_by = CASE WHEN ? != '' THEN ? ELSE verified_by END WHERE id = ?",
             (self.now(epoch), outcome, target, target_name, caller_name, caller_name,
-             json.dumps(sorted(set(flags or []))), call_id))
+             json.dumps(sorted(set(flags or []))), verified_by, verified_by, call_id))
         self.publish("call_ended", self.call_summary(call_id) or {})
 
     def message(self, call_id: str | None, rec: dict[str, Any], epoch: float | None = None) -> int:
@@ -424,6 +475,7 @@ class Store:
         cutoff = time.time() - days * 86400
         cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done'", (cutoff,))
         self.db.execute("DELETE FROM messages WHERE status = 'done' AND created_at < ?", (self.now(cutoff),))
+        self.db.execute("DELETE FROM security_events WHERE epoch < ?", (cutoff,))
         return cur.rowcount
 
     # ---- lists and settings ----
@@ -516,11 +568,11 @@ class Store:
         return r[0] if r else None
 
     def log_voice_check(self, call_id: str | None, person: str, kind: str, score: float | None, passed: bool,
-                        detail: str = "") -> None:
-        self.db.execute("INSERT INTO voice_checks (time, call_id, person, kind, score, passed, detail) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        detail: str = "", round_no: int | None = None) -> None:
+        self.db.execute("INSERT INTO voice_checks (time, call_id, person, kind, score, passed, detail, round) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (self.now(), call_id, person, kind, None if score is None else round(float(score), 4),
-                         int(passed), detail[:200]))
+                         int(passed), detail[:200], round_no))
         self.publish("voice_check", {"person": person, "kind": kind, "passed": passed})
 
     def voice_people(self) -> dict[str, dict[str, Any]]:
@@ -537,15 +589,47 @@ class Store:
                          "enrolled_at": r[5], "pin_set": bool(r[6]), "pin_set_at": r[7], "phones": phones}
         return out
 
-    def voice_checks(self, limit: int = 20) -> list[dict[str, Any]]:
-        rows = self.db.execute("SELECT id, time, call_id, person, kind, score, passed, detail FROM voice_checks "
-                               "ORDER BY id DESC LIMIT ?", (limit,))
+    def voice_checks(self, limit: int = 20, person: str | None = None) -> list[dict[str, Any]]:
+        where, params = ("WHERE v.person = ?", (person,)) if person is not None else ("", ())
+        rows = self.db.execute("SELECT v.id, v.time, v.call_id, v.person, v.kind, v.score, v.passed, v.detail, "
+                               "v.round, COALESCE(c.verified_by, '') FROM voice_checks v LEFT JOIN calls c "
+                               f"ON c.id = v.call_id {where} ORDER BY v.id DESC LIMIT ?", (*params, limit))
         return [{"id": r[0], "time": r[1], "call_id": r[2], "person": r[3], "kind": r[4], "score": r[5],
-                 "passed": bool(r[6]), "detail": r[7]} for r in rows]
+                 "passed": bool(r[6]), "detail": r[7], "round": r[8], "verified_by": r[9]} for r in rows]
 
     def failed_checks_since(self, person: str, kind: str, since_epoch: float) -> int:
+        # An unlock from the dashboard starts the count again after the last check it saw (0.12.1).
+        after = int((self.get_state("unlocked") or {}).get(f"{person}/{kind}", 0))
         return self.db.execute("SELECT COUNT(*) FROM voice_checks WHERE person = ? AND kind = ? AND passed = 0 "
-                               "AND time >= ?", (person, kind, self.now(since_epoch))).fetchone()[0]
+                               "AND time >= ? AND id > ?", (person, kind, self.now(since_epoch), after)).fetchone()[0]
+
+    def unlock(self, person: str, kinds: tuple[str, ...] = ("voice", "pin")) -> None:
+        last = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM voice_checks").fetchone()[0]
+        unlocked = self.get_state("unlocked") or {}
+        unlocked.update({f"{person}/{k}": last for k in kinds})
+        self.set_state("unlocked", unlocked)
+
+    # ---- security events ----
+    def security_event(self, data: dict[str, Any]) -> None:
+        """Keeps a security event for the dashboard's log and sends it on the WebSocket (type "security")."""
+        self.db.execute("INSERT INTO security_events (time, epoch, kind, person, call_id, caller, action) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (data.get("time") or self.now(), time.time(), data.get("kind", ""), data.get("person", ""),
+                         data.get("call_id") or None, data.get("caller", ""), str(data.get("action", ""))[:120]))
+        self.publish("security", data)
+
+    def security_events(self, limit: int = 50, before: int | None = None, kind: str = "",
+                        person: str = "") -> list[dict[str, Any]]:
+        where, params = [], []
+        for cond, value in (("id < ?", before), ("kind = ?", kind or None), ("person = ?", person or None)):
+            if value is not None:
+                where.append(cond)
+                params.append(value)
+        rows = self.db.execute("SELECT id, time, kind, person, call_id, caller, action FROM security_events " +
+                               (f"WHERE {' AND '.join(where)} " if where else "") + "ORDER BY id DESC LIMIT ?",
+                               (*params, max(1, min(int(limit), 500))))
+        return [{"id": r[0], "time": r[1], "kind": r[2], "person": r[3], "call_id": r[4], "caller": r[5],
+                 "action": r[6]} for r in rows]
 
     # ---- reads for the API ----
     def call_summary(self, call_id: str) -> dict[str, Any] | None:
@@ -570,6 +654,7 @@ class Store:
                 "allowlisted": bool(r["allowlisted"]), "flags": json.loads(r["flags"] or "[]"),
                 "duration_s": max(0, round(end - r["started_epoch"])),
                 "first_words_ms_avg": None if r["fw"] is None else round(r["fw"]),
+                "verified_by": r["verified_by"] or "",
                 "recording": self.recording_path(r["id"]) is not None,
             })
         return out
@@ -832,12 +917,38 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
             changes = check_settings(data)
         except ValueError as exc:
             return bad(str(exc))
+        before = settings()
         try:
             apply_settings(changes)  # first: the engine can still refuse a value (a voice it doesn't have)
         except ValueError as exc:
             return bad(str(exc))
         store.save_settings(changes)
+        changed = [k for k in SECURITY_SETTINGS if k in changes and before.get(k) != changes[k]]
+        if changed:
+            security("settings_changed", "", ", ".join(changed))
         return web.json_response(settings())
+
+    def security(kind: str, person: str, action: str) -> None:
+        """A security event that comes from the dashboard, not a call (the engine also tells Home Assistant)."""
+        if engine is not None and hasattr(engine, "security_event"):
+            engine.security_event(kind, person, action)
+        else:
+            store.security_event({"kind": kind, "person": person, "call_id": None, "caller": "", "action": action,
+                                  "time": store.now()})
+
+    async def get_security(request: web.Request) -> web.Response:
+        q = request.query
+        try:
+            limit = int(q.get("limit", 50))
+            before = int(q["before"]) if q.get("before") else None
+        except ValueError:
+            return bad("limit and before must be numbers")
+        kind, person = q.get("kind", ""), q.get("person", "")
+        if kind and kind not in SECURITY_KINDS:
+            return bad(f"kind must be one of: {', '.join(SECURITY_KINDS)}")
+        if len(person) > 60:
+            return bad("person is too long")
+        return web.json_response(store.security_events(limit, before, kind, person))
 
     async def get_stats(request: web.Request) -> web.Response:
         try:
@@ -928,6 +1039,38 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
         except ValueError as exc:
             return bad(str(exc))
         return web.json_response({"ok": True})
+
+    async def delete_lockout(request: web.Request) -> web.Response:
+        if voice is None:
+            return bad("voice ID is off", 404)
+        try:
+            person = voice.unlock(request.match_info["person"])
+        except ValueError as exc:
+            return bad(str(exc), 404)
+        security("unlocked", person, "voice, pin")
+        return web.json_response({"ok": True})
+
+    # ---- phone approval (0.12.1): the phones Home Assistant knows, and a harmless test request ----
+    async def get_approval_services(_: web.Request) -> web.Response:
+        if engine is None or not hasattr(engine, "approval_services"):
+            return bad("not available", 404)
+        try:
+            return web.json_response({"services": await engine.approval_services()})
+        except RuntimeError as exc:
+            return bad(str(exc), 502)
+
+    async def post_approval_test(request: web.Request) -> web.Response:
+        if engine is None or not hasattr(engine, "test_approval"):
+            return bad("not available", 404)
+        data = await body(request)
+        if not isinstance(data, dict) or not isinstance(data.get("person"), str):
+            return bad('body must be {"person": "<name from the directory>"}')
+        try:
+            return web.json_response({"result": await engine.test_approval(data["person"])})
+        except ValueError as exc:
+            return bad(str(exc))
+        except RuntimeError as exc:
+            return bad(str(exc), 409)
 
     # ---- other homes' tokens, restart and installing updates (engine is the App) ----
     async def get_homes(_: web.Request) -> web.Response:
@@ -1098,6 +1241,10 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
     app.router.add_delete("/api/v1/voice/enrol", delete_enrol)
     app.router.add_delete("/api/v1/voice/people/{person}", delete_voice)
     app.router.add_put("/api/v1/voice/people/{person}/pin", put_pin)
+    app.router.add_delete("/api/v1/voice/people/{person}/lockout", delete_lockout)
+    app.router.add_get("/api/v1/security", get_security)
+    app.router.add_get("/api/v1/approval/services", get_approval_services)
+    app.router.add_post("/api/v1/approval/test", post_approval_test)
     app.router.add_get("/api/v1/learning/callers", get_callers)
     app.router.add_put("/api/v1/learning/callers/{number}", put_caller)
     app.router.add_delete("/api/v1/learning/callers/{number}", delete_caller)
