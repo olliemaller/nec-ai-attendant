@@ -4427,6 +4427,11 @@ class Skills:
                 info.flags.append(f"handoff_refused:{want}")
             info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
             agent = self.agent_for(info)
+            # A voice set-up is waiting (dashboard, a few minutes) and a known number rings: straight to the set-up
+            # line, which still asks for the code. No model in the way, so asking for "voice setup" can't go astray.
+            if not info.blocked and info.allowlisted and info.mode != "internal" and self.app.voice.waiting():
+                agent = "voice_setup"
+                info.flags.append("voice_setup")
         if len(self.calls) > 200:
             cutoff = time.time() - 3600
             self.calls = {k: v for k, v in self.calls.items() if v.created > cutoff}
