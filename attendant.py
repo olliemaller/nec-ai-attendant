@@ -138,6 +138,17 @@ DEFAULTS: dict[str, Any] = {
     # What needs a real voice match AND the PIN on the same call ("house", "messages", "who_is_home"); a PIN
     # standing in for a near-miss voice is then not enough for these. [] = 0.10 behaviour.
     "voice_two_factor": ["house", "messages", "who_is_home"],
+    # Liveness: a clone takes seconds to make each answer, so the caller must START repeating the words within
+    # voice_answer_start_within seconds of the prompt ending (0 = off), and pass voice_challenge_rounds rounds of
+    # fresh words. A fast attacker can still beat timing, which is why there is the PIN and phone approval.
+    "voice_answer_start_within": 2.0,
+    "voice_challenge_rounds": 2,
+    # Phone approval (like a bank app): before anything in voice_two_factor is done for an outside caller, the
+    # person's phone gets an Approve/Deny notification through Home Assistant's mobile app.
+    # {"Sam": "mobile_app_sams_phone"}: person -> their notify service. {} = off.
+    "approval_notify": {},
+    "approval_required": False,  # True: someone with no approval_notify entry can't do those things from outside
+    "approval_timeout": 45,  # seconds to wait for Approve
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -469,7 +480,8 @@ def config_problems(cfg: Config) -> list[str]:
     for key in ("max_call_seconds", "no_speech_timeout", "max_turns", "max_strikes", "max_calls_per_hour",
                 "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
                 "silence_end_ms", "min_speech_ms", "max_utterance_ms", "echo_tail_ms", "barge_min_ms",
-                "stt_early_ms", "turn_extend_ms",
+                "stt_early_ms", "turn_extend_ms", "voice_answer_start_within", "voice_challenge_rounds",
+                "approval_timeout",
                 "barge_echo_margin",
                 "tts_gap_ms", "greeting_lead_ms", "retention_days", "api_port", "audiosocket_port", "agi_port"):
         value = cfg.get(key)
@@ -483,6 +495,10 @@ def config_problems(cfg: Config) -> list[str]:
                 "lookup_stocks", "voice_two_factor"):
         if not isinstance(cfg.get(key), list):
             problems.append(f"{key} must be a list")
+    targets = cfg.get("approval_notify")
+    if not isinstance(targets, dict) or not all(
+            isinstance(v, str) and re.fullmatch(r"(notify\.)?[a-z0-9_]+", v) for v in targets.values()):
+        problems.append("approval_notify must map people to notify services such as mobile_app_sams_phone")
     problems += other_home_problems(cfg.get("other_homes"))
     return problems
 
@@ -679,8 +695,11 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
-    verified_by: str = ""  # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"
-    pending: str = ""  # a scripted step to run after this turn: "verify" or "pin"
+    # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"; "+app" once their
+    # phone approved something
+    verified_by: str = ""
+    approvals: dict[str, str] = field(default_factory=dict)  # action -> approved / denied / timeout / error
+    pending: str = ""  # a scripted step to run after this turn: "verify", "pin" or "approve"
     pending_args: dict[str, Any] = field(default_factory=dict)
     test: bool = False  # a test call from the dashboard: nothing is saved, announced, transferred or changed
     fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
@@ -1580,6 +1599,8 @@ class Brain:
                     return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
                 info.pending, info.pending_args = "pin", {"then": "messages"}
                 return {"ok": True, "status": "the phone system is asking for their PIN"}, None
+            if step := self.approval(info, {"then": "messages"}):
+                return step, None
             return {"ok": True, "messages": self.app.messages_for(info.voice_person)}, None
         if name == "house_control":
             if info.mode != "internal" and not info.voice_person:
@@ -1604,6 +1625,8 @@ class Brain:
                     return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
                 info.pending, info.pending_args = "pin", {"request": request, "home": home_arg}
                 return {"ok": True, "status": "the phone system is asking for their PIN"}, None
+            if step := self.approval(info, {"then": "house", "request": request, "home": home_arg}):
+                return step, None
             home = clean_arg(args.get("home")).lower()
             if home in ("", "here"):
                 return await self.app.ha_converse(info, request), None
@@ -1635,6 +1658,8 @@ class Brain:
             if topic == "who_is_home" and info.mode != "internal" and (
                     refusal := needs_voice_too(self.cfg, info, "who_is_home")):
                 return {"ok": False, "error": refusal}, None
+            if topic == "who_is_home" and (step := self.approval(info, {"then": "who_is_home"})):
+                return step, None
             return await self.app.look_up(info, topic, day), None
         if name == "take_message":
             who = safe_name(args.get("caller_name"))
@@ -1693,6 +1718,17 @@ class Brain:
             info.action = "hangup"
             return {"ok": True}, "Thanks for calling. Goodbye."
         return {"ok": False, "error": f"unknown tool {name}"}, None
+
+    def approval(self, info: CallInfo, then: dict[str, Any]) -> dict[str, Any] | None:
+        """None when then["then"] may go ahead now; else the tool result: the phone approval step it starts
+        (a scripted step, like the PIN) or the refusal."""
+        step = approval_step(self.cfg, info, then["then"])
+        if not step:
+            return None
+        if step != "ask":
+            return {"ok": False, "error": step}
+        info.pending, info.pending_args = "approve", then
+        return {"ok": True, "status": "the phone system is asking them to approve it on their phone"}
 
     def known_person(self, for_person: str) -> bool:
         """True when a message is addressed to someone (or some room) in the directory, or to anyone."""
@@ -2956,6 +2992,8 @@ class CallSession:
         elif kind == "pin":
             note = await self.pin_check(info, str(args.get("request", "")), str(args.get("home", "")),
                                         str(args.get("then", "house")))
+        elif kind == "approve":
+            note = await self.approve(info, args)
         else:
             return False
         self.history.append({"role": "system", "content": f"[note from the phone system, not the caller: {note}]"})
@@ -2969,32 +3007,37 @@ class CallSession:
         if store.voiceprint(person) is None:
             return f"{person} has no voice ID. Offer to take a message or put them through instead."
         loop = asyncio.get_running_loop()
-        for attempt in range(2):
+        rounds, passes, retry, lead = challenge_rounds(cfg), 0, True, "To check it's you, please say these words after me. "
+        while passes < rounds:
             phrase = challenge_phrase()
-            await self.say(("To check it's you, please say these words after me. " if attempt == 0 else
-                            "Let's try different words. ") + f"{phrase}.", barge=False)
-            asked = loop.time()
+            await self.say(f"{lead}{phrase}.", barge=False, tail=False)
+            asked = loop.time()  # the end of playback: the start-of-speech limit counts from here
+            await self.settle(barge=False)  # the echo tail is thrown away, so it can't count as their answer
             seg, saved = self.seg, (self.seg.base_end, self.seg.end_frames)
             seg.base_end = seg.end_frames = max(saved[1], int(CHALLENGE_PAUSE_S * 1000) // FRAME_MS)
             try:
                 utt = await self._answer(8)
             finally:
                 seg.base_end, seg.end_frames = saved
-            if utt is None:
-                continue
-            # When they started talking: the end of the utterance, less its length and the silence after it.
-            started = loop.time() - asked - len(utt) / (2 * RATE) - self.seg.last_silence_ms / 1000
-            late = started > float(cfg.get("voice_answer_within", 3.5))
-            text, _ = await self._transcribe(utt)
-            try:
-                passed, words_ok = await judge_voice(self.app, info, person, phrase, text, utt, started, late)
-            except Exception as exc:  # noqa: BLE001
-                LOG.warning("voice ID model failed: %s", exc)
-                return VOICE_BROKEN
+            passed = words_ok = False
+            if utt is not None:
+                # When they started talking: the end of the utterance, less its length and the silence after it.
+                started = loop.time() - asked - len(utt) / (2 * RATE) - self.seg.last_silence_ms / 1000
+                text, _ = await self._transcribe(utt)
+                try:
+                    passed, words_ok = await judge_voice(self.app, info, person, phrase, text, utt, started,
+                                                         answer_late(cfg, started))
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning("voice ID model failed: %s", exc)
+                    return VOICE_BROKEN
             if passed:
-                return voice_passed(info, person)
-            if words_ok:
-                break  # the words were right but the voice or timing wasn't: no second go
+                passes, lead = passes + 1, "Thanks. And now these words. "
+                continue
+            if words_ok or not retry:
+                break  # the words were right but the voice or timing wasn't, or the one retry is used: no more goes
+            retry, lead = False, "Let's try different words. "
+        if passes == rounds:
+            return voice_passed(info, person)
         return voice_failed(self.app, info, person)
 
     async def pin_check(self, info: CallInfo, request: str, home: str, then: str = "house") -> str:
@@ -3030,12 +3073,31 @@ class CallSession:
             return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
                     ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
         pin_given(info)
-        if then == "messages":
-            return (f"PIN correct. read_messages result: {json.dumps(self.app.messages_for(person))}. "
-                    "Read them to the caller.")
-        result = await self.app.ha_converse(info, request, home=home) if home not in ("", "here") \
-            else await self.app.ha_converse(info, request)
-        return f"PIN correct. house_control result for {request!r}: {json.dumps(result)}. Tell the caller."
+        args = {"then": then, "request": request, "home": home}
+        step = approval_step(self.cfg, info, then)
+        if step == "ask":
+            return "PIN correct. " + await self.approve(info, args)
+        if step:
+            return f"PIN correct, but {step}"
+        return "PIN correct. " + action_note(args, await run_approved(self.app, info, args))
+
+    async def approve(self, info: CallInfo, args: dict[str, Any]) -> str:
+        """Phone approval on a call answered here: the request goes to their phone while the caller is told, then
+        the line stays quiet (the keepalive) until Approve, Deny or approval_timeout. The note for the model."""
+        action = str(args.get("then") or "house")
+        task = asyncio.create_task(self.app.ask_approval(info, action, str(args.get("request") or "")))
+        try:
+            await self.say(APPROVAL_PROMPT, barge=False)
+            while not task.done():
+                if self.closed:
+                    raise Hangup
+                self._discard_input()
+                await asyncio.wait({task}, timeout=0.5)
+        finally:
+            task.cancel()
+        if refusal := approval_done(self.app, info, action, task.result()):
+            return refusal
+        return "Approved on their phone. " + action_note(args, await run_approved(self.app, info, args))
 
     async def _last_words(self, info: CallInfo) -> None:
         """The caller hung up: if they were still speaking (often the end of a message), hear it out."""
@@ -3232,6 +3294,91 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
     return passed, words_ok
 
 
+def answer_late(cfg: Any, started: float) -> bool:
+    """started: seconds from the end of the prompt to the first words of the answer. A clone has to be made
+    after the words are heard; a person just answers."""
+    start_within = float(cfg.get("voice_answer_start_within", 0) or 0)
+    return started > float(cfg.get("voice_answer_within", 3.5)) or (start_within > 0 and started > start_within)
+
+
+def challenge_rounds(cfg: Any) -> int:
+    return max(1, int(cfg.get("voice_challenge_rounds", 1) or 1))
+
+
+APPROVAL_PROMPT = "I've sent a request to your phone. Please approve it there, and I'll carry on."
+APPROVAL_WHAT = {"house": "control the house", "messages": "hear your messages", "who_is_home": "hear who's home"}
+
+
+def approval_step(cfg: Any, info: CallInfo, action: str) -> str:
+    """"" when action may go ahead without (more) phone approval, "ask" when the person's phone must approve it
+    first, else the refusal. Approval is for what voice_two_factor lists, from outside phones, once per action
+    per call; once denied, nothing else is asked for on that call."""
+    if (info.test or info.mode == "internal" or action not in (cfg.get("voice_two_factor") or [])
+            or info.approvals.get(action) == "approved"):
+        return ""
+    person = info.voice_person
+    if "denied" in info.approvals.values():
+        return (f"{person}'s phone already refused a request on this call, so don't do it. Tell the caller "
+                "politely it can't be done on this call.")
+    if approval_target(cfg, person):
+        return "ask"
+    if cfg.get("approval_required"):
+        return (f"{person} has no phone set up to approve this, so it can't be done from an outside phone. Tell "
+                "the caller politely.")
+    return ""
+
+
+def approval_target(cfg: Any, person: str) -> str:
+    """The person's notify service (mobile_app_...), or ""."""
+    targets = cfg.get("approval_notify") or {}
+    target = next((str(v) for k, v in targets.items() if str(k).lower() == person.lower()), "") if person else ""
+    return target.removeprefix("notify.")
+
+
+def approval_done(app: Any, info: CallInfo, action: str, outcome: str) -> str:
+    """Records how a phone approval went: "" when approved, else the note for the model. A Deny counts as a
+    failed voice check (towards the lockout) and both Deny and no answer are security events."""
+    person = info.voice_person
+    info.approvals[action] = outcome
+    LOG.info("[%s] phone approval %s for %s: %s", (info.call_id or info.uuid)[:8], action, person, outcome)
+    if outcome == "approved":
+        if not info.verified_by.endswith("+app"):
+            info.verified_by += "+app"
+        return ""
+    if outcome == "denied":
+        security_alert(app, info, "approval_denied", person, action)
+        app.store.log_voice_check(info.call_id, person, "voice", None, False, "denied on their phone")
+        check_failed(app, info, person, "voice")
+        return (f"{person} denied it on their phone, so don't do it. Tell the caller politely it can't be done on "
+                "this call; don't say why.")
+    if outcome == "timeout":
+        security_alert(app, info, "approval_timeout", person, action)
+        return ("nobody approved it on their phone in time, so don't do it. Tell the caller politely; they can ask "
+                "again for a new request.")
+    return "phone approval isn't working right now, so don't do it. Tell the caller politely it can't be done now."
+
+
+async def run_approved(app: Any, info: CallInfo, args: dict[str, Any]) -> dict[str, Any]:
+    """The serious action itself ({"then": "house"|"messages"|"who_is_home", ...}), once every check has passed."""
+    then = str(args.get("then") or "house")
+    if then == "messages":
+        return {"ok": True, "messages": app.messages_for(info.voice_person)}
+    if then == "who_is_home":
+        return await app.look_up(info, "who_is_home", "")
+    home, request = str(args.get("home") or ""), str(args.get("request") or "")
+    return await (app.ha_converse(info, request, home=home) if home not in ("", "here")
+                  else app.ha_converse(info, request))
+
+
+def action_note(args: dict[str, Any], result: dict[str, Any]) -> str:
+    then = str(args.get("then") or "house")
+    if then == "messages":
+        return f"read_messages result: {json.dumps(result.get('messages', []))}. Read them to the caller."
+    if then == "who_is_home":
+        return f"look_up result: {json.dumps(result)}. Tell the caller."
+    return f"house_control result for {args.get('request')!r}: {json.dumps(result)}. Tell the caller."
+
+
 def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
     """by: "voice", or "pin" when their PIN stood in for a near-miss voice."""
     info.voice_person = person
@@ -3243,7 +3390,7 @@ def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
 def pin_given(info: CallInfo) -> None:
     info.pin_ok = True
     if info.verified_by != "pin":
-        info.verified_by = "voice+pin"
+        info.verified_by = "voice+pin" + ("+app" if info.verified_by.endswith("+app") else "")
 
 
 def voice_failed(app: Any, info: CallInfo, person: str) -> str:
@@ -4007,6 +4154,64 @@ class App:
         LOG.info("[%s] house_control (%s) %r -> %r", info.uuid[:8], where, request, speech)
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
+    async def ask_approval(self, info: CallInfo, action: str, request: str = "") -> str:
+        """Asks the verified caller's phone to approve action through Home Assistant's mobile app (an actionable
+        notification) and waits for the tap: "approved", "denied", "timeout", or "error" when HA can't be reached
+        (the caller is then refused). The answer comes back as HA's mobile_app_notification_action event on HA's
+        WebSocket API, with this home's ha_url and token; only this request's random action names count."""
+        import aiohttp
+
+        cfg, person = self.cfg, info.voice_person
+        service, nonce = approval_target(cfg, person), secrets.token_hex(16)
+        yes, no = f"ATT_APPROVE_{nonce}", f"ATT_DENY_{nonce}"
+        wait, step = float(cfg.get("approval_timeout", 45)), float(cfg.get("ha_timeout", 8))
+        when = dt.datetime.now(ZoneInfo(cfg.timezone)).strftime("%H:%M")
+        what = APPROVAL_WHAT.get(action, action) + (f" ({request[:80]})" if request else "")
+        # Never the PIN, the challenge words or the whole number.
+        message = (f"A caller from {mask_number(info.caller) or 'a withheld number'} passed your voice check and "
+                   f"wants to {what}. {when}. Approve only if this is you.")
+        payload = {"title": "Phone call: is this you?", "message": message,
+                   "data": {"actions": [{"action": yes, "title": "Approve"},
+                                        {"action": no, "title": "Deny", "destructive": True}],
+                            "push": {"interruption-level": "time-sensitive"}}}
+        url = re.sub(r"^http", "ws", str(cfg.ha_url).rstrip("/")) + "/api/websocket"
+        try:
+            if not self.ha_token or not service:
+                raise RuntimeError("no Home Assistant token or notify service")
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(sock_connect=step, connect=step)) as http, \
+                    http.ws_connect(url, heartbeat=20) as ws:
+                await ws.receive_json(timeout=step)  # auth_required
+                await ws.send_json({"type": "auth", "access_token": self.ha_token})
+                if (await ws.receive_json(timeout=step)).get("type") != "auth_ok":
+                    raise RuntimeError("Home Assistant refused the token")
+                # Subscribe before the notification goes out, so a quick tap can't be missed.
+                await ws.send_json({"id": 1, "type": "subscribe_events",
+                                    "event_type": "mobile_app_notification_action"})
+                reply = await ws.receive_json(timeout=step)
+                if not reply.get("success"):
+                    raise RuntimeError(f"can't subscribe to the approval event: {reply.get('error')}")
+                await self._ha_post(f"/api/services/notify/{service}", payload)
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + wait
+                while (left := deadline - loop.time()) > 0:
+                    try:
+                        msg = await ws.receive_json(timeout=left)
+                    except asyncio.TimeoutError:
+                        break
+                    tapped = (msg.get("event") or {}).get("data", {}).get("action") if msg.get("type") == "event" \
+                        else None
+                    if tapped == yes:
+                        return "approved"
+                    if tapped == no:
+                        return "denied"
+                return "timeout"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed: no approval, no action
+            LOG.warning("[%s] phone approval for %s failed: %s", (info.call_id or info.uuid)[:8], person,
+                        exc or type(exc).__name__)
+            return "error"
+
     async def _ha_get(self, path: str) -> Any:
         """GET from this home's Home Assistant (None without a token)."""
         if not self.ha_token:
@@ -4331,13 +4536,19 @@ class App:
 MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 AVA_CALL_META = "ava/call"
 SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "announce", "shopping_list",
-               "verify_caller", "voice_result", "pin_result")
+               "verify_caller", "voice_result", "pin_result", "approval_result")
 HANDOFF_AGENTS = ("concierge", "house_control")  # Agents a call can be handed to mid-call (ava_agents keys)
 HANDOFF_WITHIN = 1800  # seconds: a handover must come from a call that started this recently
 VOICE_RESULT_TOOL = {"type": "function", "function": {
     "name": "voice_result",
     "description": "After the caller has repeated the voice-check words, get the result of the voice check.",
     "parameters": {"type": "object", "properties": {}}}}
+APPROVAL_RESULT_TOOL = {"type": "function", "function": {
+    "name": "approval_result",
+    "description": "After telling the caller a request went to their phone, wait for them to approve it there and "
+                   "get the result (and, if approved, the result of what they asked for).",
+    "parameters": {"type": "object", "properties": {}}}}
+APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
     "description": "After asking the caller to type their PIN and the hash key, get the result (and, if it was "
@@ -4361,7 +4572,8 @@ class Skills:
         self.app, self.cfg, self.token = app, app.cfg, token
         self.calls: dict[str, CallInfo] = {}
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
-        self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started: two at most
+        self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
+        self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
         self.ended: dict[str, float] = {}  # call ids already logged: AVA's webhook can come twice
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
@@ -4416,7 +4628,7 @@ class Skills:
         if prev is not None:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
-            info.verified_by = prev.verified_by
+            info.verified_by, info.approvals = prev.verified_by, prev.approvals
             info.flags.append(f"handoff:{want}")
             # reception: back to the caller's usual Agent, still verified.
             agent = self.agent_for(info) if want == "reception" else {
@@ -4501,6 +4713,8 @@ class Skills:
             if people:
                 tools += [mcp_tool(verify_tool_for(people)), mcp_tool(VOICE_RESULT_TOOL)]
             tools.append(mcp_tool(PIN_RESULT_TOOL))
+        if self.cfg.get("approval_notify"):
+            tools.append(mcp_tool(APPROVAL_RESULT_TOOL))
         return tools
 
     async def call_tool(self, name: str, args: Any, meta: Any) -> dict[str, Any]:
@@ -4520,10 +4734,15 @@ class Skills:
             name = "voice_result"  # AVA keeps no tool history between turns, so after the reply it asks to verify again
         if check and check["kind"] == "pin" and name in ("read_messages", "house_control", "verify_caller"):
             name = "pin_result"  # the same: after the PIN is typed the model asks again for what needed it
+        if check and check["kind"] == "approval" and name in ("read_messages", "house_control", "look_up",
+                                                               "verify_caller"):
+            name = "approval_result"
         if name == "voice_result":
             result = await self.voice_result(info)
         elif name == "pin_result":
             result = await self.pin_result(info)
+        elif name == "approval_result":
+            result = await self.approval_result(info)
         else:
             result, _say = await self.app.brain.tool(info, name, args)
             if name == "take_message" and isinstance(result, dict) and result.get("ok"):
@@ -4534,6 +4753,8 @@ class Skills:
                 result = await self.voice_start(info, str(info.pending_args.get("person", "")))
             elif info.pending == "pin":
                 result = await self.pin_start(info, dict(info.pending_args))
+            elif info.pending == "approve":
+                result = self.approval_start(info, dict(info.pending_args))
             info.pending = ""
         self.app.log_turn(info, "tool", "", tool=name, args=args, result=result)
         return result
@@ -4544,8 +4765,9 @@ class Skills:
 
         if self.tap is None or not person:
             return {"ok": False, "error": "the voice check isn't available on this line: offer to take a message"}
-        tries = self.tries.get((info.call_id, person), 0)
-        if tries >= 2:
+        key = (info.call_id, person)
+        tries, passes = self.tries.get(key, 0), self.passes.get(key, 0)
+        if tries - passes >= 2:  # one go may fail (silence, misheard words); a second ends the check
             return {"ok": False, "status": voice_failed(self.app, info, person)}
         try:
             listening = await self.tap.listen(info.call_id)
@@ -4556,7 +4778,8 @@ class Skills:
         self.tries[(info.call_id, person)] = tries + 1
         self.checks[info.call_id] = {"kind": "voice", "person": person, "phrase": phrase, "since": time.monotonic(),
                                      "listening": listening, "tries": tries + 1}
-        lead = "To check it's you, please say these words after me." if tries == 0 else "Let's try different words."
+        lead = ("To check it's you, please say these words after me." if tries == 0 else
+                "Thanks. And now these words." if tries == passes else "Let's try different words.")
         slow = ", ".join(phrase.split())  # a comma between words makes the voice pause on each one
         line = f"{lead} {slow}. Once more: {slow}."
         return {"ok": True, "speak": line, "say": line,
@@ -4573,12 +4796,14 @@ class Skills:
         self.checks.pop(info.call_id, None)
         await self.tap.stop(check["listening"])
         person = check["person"]
+        key = (info.call_id, person)
+        retry = check["tries"] - self.passes.get(key, 0) < 2
         if heard is None:
-            if check["tries"] < 2:
+            if retry:
                 return {"ok": False, "error": "the caller didn't say anything: call verify_caller again for new words"}
             return {"ok": False, "status": voice_failed(self.app, info, person)}
         utt, started = heard
-        late = started > float(self.cfg.get("voice_answer_within", 3.5))
+        late = answer_late(self.cfg, started)
         text = ""
         if self.app.stt is not None:
             try:
@@ -4591,11 +4816,16 @@ class Skills:
             LOG.warning("voice ID model failed: %s", exc)
             return {"ok": False, "error": VOICE_BROKEN}
         if passed:
+            self.passes[key] = self.passes.get(key, 0) + 1
+            if self.passes[key] < challenge_rounds(self.cfg):  # a second round, with fresh words
+                return {**await self.voice_start(info, person), "status": "that round passed: one more"}
+            self.tries.pop(key, None)
+            self.passes.pop(key, None)
             return {"ok": True, "status": voice_passed(info, person)}
-        if not words_ok and check["tries"] < 2:
+        if not words_ok and retry:
             return {"ok": False, "error": "the words didn't match: call verify_caller again for new words"}
         voice = self.app.voice
-        if (words_ok and info.verified_by != "pin" and voice is not None and voice.has_pin(person)
+        if (words_ok and not late and info.verified_by != "pin" and voice is not None and voice.has_pin(person)
                 and not voice.locked(person, "pin")):
             # The right words but the voice was a near miss (a bad line, a cold): their PIN can confirm it's them.
             LOG.info("[ava %s] voice didn't match %s: asking for the PIN instead", info.call_id, person)
@@ -4648,15 +4878,44 @@ class Skills:
         pin_given(info)
         if verify:
             self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages
+            self.passes.pop((info.call_id, person), None)
             security_alert(self.app, info, "pin_fallback", person, "verify")
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
-        if then.get("then") == "messages":
-            return {"ok": True, "status": "PIN correct", "messages": self.app.messages_for(person)}
-        home = str(then.get("home") or "")
-        request = str(then.get("request") or "")
-        result = await (self.app.ha_converse(info, request, home=home) if home not in ("", "here")
-                        else self.app.ha_converse(info, request))
-        return {"ok": True, "status": "PIN correct", "house_control": result}
+        args = {**then, "then": str(then.get("then") or "house")}
+        step = approval_step(self.cfg, info, args["then"])
+        if step == "ask":
+            return {**self.approval_start(info, args), "status": "PIN correct"}
+        if step:
+            return {"ok": False, "status": "PIN correct", "error": step}
+        return await self._approved(info, args, "PIN correct")
+
+    async def _approved(self, info: CallInfo, args: dict[str, Any], status: str) -> dict[str, Any]:
+        result = await run_approved(self.app, info, args)
+        if args["then"] == "messages":
+            return {"ok": True, "status": status, "messages": result["messages"]}
+        return {"ok": True, "status": status, args["then"] if args["then"] != "house" else "house_control": result}
+
+    def approval_start(self, info: CallInfo, args: dict[str, Any]) -> dict[str, Any]:
+        """Sends the approval request to the person's phone (in the background) and has AVA tell the caller."""
+        task = self.app.spawn(self.app.ask_approval(info, args["then"], str(args.get("request") or "")))
+        self.checks[info.call_id] = {"kind": "approval", "then": args, "task": task}
+        return {"ok": True, "speak": APPROVAL_PROMPT, "say": APPROVAL_PROMPT,
+                "next": "Say exactly that to the caller, then call approval_result (it waits for their phone)."}
+
+    async def approval_result(self, info: CallInfo) -> dict[str, Any]:
+        check = self.checks.get(info.call_id)
+        if not check or check["kind"] != "approval":
+            return {"ok": False, "error": "no phone approval is under way"}
+        done, _ = await asyncio.wait({check["task"]}, timeout=APPROVAL_POLL_S)
+        if not done:
+            return {"ok": False, "status": "still waiting for their phone",
+                    "next": "Tell the caller you're still waiting for them to approve it on their phone, then call "
+                            "approval_result again."}
+        self.checks.pop(info.call_id, None)
+        args = check["then"]
+        if refusal := approval_done(self.app, info, args["then"], check["task"].result()):
+            return {"ok": False, "error": refusal}
+        return await self._approved(info, args, "approved on their phone")
 
     # ---- end of call ---------------------------------------------------------------------------------------
     async def call_ended(self, body: dict[str, Any]) -> None:
@@ -4668,7 +4927,10 @@ class Skills:
             self.recent[uid] = info
         check = self.checks.pop(uid, None) if uid else None
         self.tries = {k: v for k, v in self.tries.items() if k[0] != uid}
-        if check and self.tap is not None:
+        self.passes = {k: v for k, v in self.passes.items() if k[0] != uid}
+        if check and check["kind"] == "approval":
+            check["task"].cancel()
+        elif check and self.tap is not None:
             await self.tap.stop(check["listening"])
         if info is None:
             if not uid or uid in self.ended or not body.get("transcript"):
@@ -4859,6 +5121,7 @@ class Listening:
         self.transports: list[Any] = []
         self.ports: list[int] = []
         self.subscribed = False  # to this channel's ARI events (keypad digits)
+        self.echo_s = 0.0  # just after the prompt the caller's side can carry its echo: not their answer
 
     def _loud(self, frames: list[tuple[float, np.ndarray]], since: float) -> list[float]:
         return [t for t, f in frames if t >= since and f.size and
@@ -4886,7 +5149,7 @@ class Listening:
         # shortcut: energy VAD on 20 ms frames, fine for one short phrase; webrtcvad if noisy lines misfire
         start_by = prompt_end + max(8.0, within + 4.0)  # they must start by then (late starts fail the check)
         while True:
-            loud = self._loud(self.caller, prompt_end)
+            loud = self._loud(self.caller, prompt_end + self.echo_s)
             now = time.monotonic()
             # done when they pause, or 8 s after they started (a challenge phrase is short)
             if loud and (now - loud[-1] > CHALLENGE_PAUSE_S or now - loud[0] > 8.0):
@@ -4968,6 +5231,7 @@ class AriTap:
         if len(self.free) < 2:
             raise RuntimeError("no RTP ports free")
         listening = Listening(call_id, float(self.cfg.get("skills_speech_rms", 500)))
+        listening.echo_s = int(self.cfg.get("echo_tail_ms", 350)) / 1000
         loop = asyncio.get_running_loop()
         try:
             for spy, sink in (("in", listening.caller), ("out", listening.heard)):

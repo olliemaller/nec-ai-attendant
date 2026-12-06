@@ -44,6 +44,24 @@ delayed share prices (only the ticker is sent).
   Assistant, caller number masked), so an automation can send a phone notification. A
   mobile sounds different from a house phone, so each person can also enrol from an outside phone
   (the voice set-up line below) and the closest of their voiceprints counts.
+- **Defences against cloned voices (0.12):** a good AI clone of someone can score close to their real
+  voice, and phone-quality audio defeats clone detectors. So:
+  - **Phone approval, like a bank app.** With `approval_notify` set for a person, anything in
+    `voice_two_factor` from an outside phone (house control, messages and who's home by default) also
+    needs a tap on Approve on their phone. After the voice check and the PIN, the attendant sends a Home
+    Assistant mobile app notification with Approve and Deny buttons (the action, the caller's last 3
+    digits and the time; never the PIN, the words or the whole number), says "I've sent a request to your
+    phone", and waits quietly up to `approval_timeout` (45 s). Approve lets it go ahead for the rest of the
+    call (per action) and marks the call `+app`. Deny or no answer refuses politely and sends a security
+    event; a Deny also counts as a failed voice check towards the lockout and stops further requests on
+    that call. If Home Assistant can't be reached, the answer is no.
+  - **Answer straight away, twice.** The caller must start repeating the words within
+    `voice_answer_start_within` (2 s) of the prompt ending, and pass `voice_challenge_rounds` (2) rounds
+    of fresh random words: the words and the voice must pass in every round. A clone has to be made after
+    the words are heard, which took about 7 s in testing. A near-miss voice can still be confirmed by the
+    PIN on AVA calls, but not a late answer, and approval still applies after it.
+  - Timing alone doesn't stop an attacker with a fast enough clone, which is why house control and
+    messages also need the PIN and, with `approval_notify`, the person's own phone.
 - **Information for the household:** house phones and voice-verified callers can ask for the
   weather, what's on the calendar, who's home, bin day and share prices (`look_up`, from Home
   Assistant). Outside callers who haven't been verified are told it isn't available.
@@ -130,7 +148,9 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `learn_callers`, `learn_lessons`, `review_time` | What it learns between calls (see above). |
 | `fast_transfer`, `first_clause` | Answer "Can I speak to Alex?" without the model; speak a reply's first words early. |
 | `stt_early_ms`, `turn_extend_ms` | Start transcribing at the first pause (200 ms); wait up to 1.2 s more when the caller sounds unfinished. |
-| `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages", "who_is_home"]` by default (`who_is_home`: a PIN alone can't ask who's home), `[]` for the 0.10 rules. |
+| `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages", "who_is_home"]` by default (`who_is_home`: a PIN alone can't ask who's home), `[]` for the 0.10 rules. Also what needs phone approval. |
+| `approval_notify`, `approval_required`, `approval_timeout` | Phone approval: person to Home Assistant notify service, e.g. `{"Sam": "mobile_app_sams_phone"}` (default `{}`, off). With `approval_required` true, a person without an entry can't do those things from outside phones. Wait up to 45 s. |
+| `voice_answer_start_within`, `voice_challenge_rounds` | Start answering within 2 s of the prompt (0 = off); 2 rounds of words (1 = one round, as before 0.12). |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 
 | `skills_port`, `skills_listen`, `skills_token_file`, `skills_peers` | Skills for an AVA voice agent (below). Off while `skills_port` is 0. |
@@ -153,7 +173,7 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
 - `GET /ava/briefing?uid=`: `{"briefing": "..."}`, today's weather, calendar and new-message count for a
   house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a greeting.
 - `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,
-  `shopping_list`, voice and PIN checks), each
+  `shopping_list`, voice and PIN checks, `approval_result` when `approval_notify` is set), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
   name or message is refused, a number the caller never said is stored as unverified.
 - `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.
@@ -164,6 +184,14 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
 With `ari_url` and `skills_rtp_host` set, voice ID and the keypad PIN listen to the AVA call through an
 ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). `/api/status` reports the skills server
 under `skills`.
+
+**Phone approval, Home Assistant side.** Nothing to set up beyond the mobile app: the attendant sends the
+notification through `notify.<approval_notify service>` and listens for the button tap
+(`mobile_app_notification_action`) on Home Assistant's WebSocket API with its `ha_url` and token. Home
+Assistant only lets administrator users subscribe to that event, so the token in `ha_token_file` must
+belong to an administrator; otherwise every approval fails, and so is refused (the log says why). On AVA
+calls, `approval_result` waits up to 15 s per call (keep AVA's MCP tool timeout above that) and says "still waiting"
+until the phone answers or `approval_timeout` passes.
 
 **Voice set-up line.** To enrol from a mobile, give AVA a transfer destination with `dialplan_context`
 `ava-voice-setup` and target `900` (the context is in
