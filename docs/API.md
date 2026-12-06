@@ -90,6 +90,13 @@ All JSON. Times ISO 8601 with offset.
         isn't enough for those, and messages need the PIN even from an allowlisted number. who_is_home
         (0.11.1+) covers look_up's who_is_home topic only: a PIN-only caller is asked to try the voice
         check again; other look_up topics are unchanged.
+        0.12.0+ (config file only): voice_answer_start_within (seconds, default 2.0, 0 = off) from the end
+        of the prompt to the start of the answer, on top of voice_answer_within (3.5, also measured to the
+        start); voice_challenge_rounds (default 2): rounds of fresh words, each must pass words, timing and
+        voice; approval_notify {"Sam": "mobile_app_sams_phone"} (default {}), approval_required (false),
+        approval_timeout (45): phone approval for what voice_two_factor lists, see "Phone approval" below.
+        Each round and a Deny on the phone show in "checks" (a Deny as kind "voice", passed false, detail
+        "denied on their phone").
 
 - GET/PUT /api/settings also carries (PUT partial, every value checked, 400 {"error"} with a sentence otherwise):
         household, home_name, directory {"103": "Alex", ...}, operator_ext, internal_requires_directory,
@@ -153,11 +160,34 @@ Sent on the WS above as type "security" and fired on the HA bus as `nec_ai_atten
   near-miss voice).
 - `lockout`: the failure that reached voice_max_fails this hour, so that person's checks stop for the hour
   (action "voice" or "pin": which check is locked).
-- `pin_fallback`: an AVA caller was confirmed by their PIN after a near-miss voice (action "verify").
+- `pin_fallback`: an AVA caller was confirmed by their PIN after a near-miss voice (action "verify"). A late
+  answer (over voice_answer_start_within) gets no PIN fallback from 0.12.0.
 - `house_control`: a house_control request sent to Home Assistant from an outside call (action = the
   request, up to 120 characters). House phones don't send it.
+- `approval_denied` (0.12.0+): the person tapped Deny on the phone approval (action "house", "messages" or
+  "who_is_home"). Counts as a failed voice check, so a `lockout` can follow.
+- `approval_timeout` (0.12.0+): nobody answered the phone approval within approval_timeout (same actions).
 Test calls send none. Example HA automation trigger: event_type `nec_ai_attendant_call`, event_data
 `{stage: security}`, then `notify.mobile_app_...` with `{{ trigger.event.data.kind }}` and `.person`.
+
+## Phone approval (0.12.0+)
+For a person in approval_notify, an outside caller verified as them (voice, then PIN where needed) is asked to
+approve anything in voice_two_factor on their phone before it runs. The engine:
+1. opens HA's WebSocket API (`ha_url` + `/api/websocket`, the `ha_token_file` token, which must be an HA
+   administrator's) and subscribes to `mobile_app_notification_action`;
+2. calls `notify.<service>` with `{"title", "message", "data": {"actions": [{"action": "ATT_APPROVE_<nonce>",
+   "title": "Approve"}, {"action": "ATT_DENY_<nonce>", "title": "Deny", "destructive": true}], "push":
+   {"interruption-level": "time-sensitive"}}}`. nonce: 32 random hex characters, new for every request. The
+   message holds the action, the caller's last 3 digits and the time;
+3. waits up to approval_timeout for an event whose data.action is exactly one of those two names. Anything
+   else (other notifications, an older request's nonce) is ignored; the first match ends the wait, so a
+   nonce works once.
+HA unreachable, a refused token or subscription, or a failed notify all count as no approval. The call
+records verified_by with "+app" (e.g. "voice+pin+app"); an approval lasts for that action for the rest of
+the call, and carries over an AVA handover. House phones and dashboard test calls are never asked.
+AVA: the tool that needs approval returns {"speak": "I've sent a request to your phone...", "next"}; then
+`approval_result` (or the same tool again) waits up to 15 s and returns the result, or {"status": "still
+waiting for their phone"} to be called again.
 
 ## Recording
 Asterisk MixMonitor writes /var/spool/asterisk/monitor/attendant/<call_id>.wav; the engine

@@ -20,6 +20,7 @@ def skills_for(tmp_path, monkeypatch, **over):
     cfg["calls_file"] = str(tmp_path / "c.jsonl")
     cfg["recordings_dir"] = str(tmp_path / "rec")
     cfg["skills_peers"] = ["127.0.0.1"]
+    cfg["voice_challenge_rounds"] = 1  # the older tests script one round; the 0.12 tests set 2
     cfg.update(over)
     app = at.App(cfg, load_models=False)
     events = []
