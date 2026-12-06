@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2026-12-06
+
+### Changed: voice AND PIN for the serious things
+
+- **New setting `voice_two_factor`** (default `["house", "messages"]`): what needs a real voice match
+  and the keypad PIN on the same call. Since 0.10.0 a PIN standing in for a near-miss voice marked the
+  caller verified, so a PIN alone could reach house control. Now such a caller is refused house control
+  and messages ("for that I need a voice match as well as your PIN; please try the words again") and can
+  retry the voice check for the same person; a pass then counts with the PIN already given. They still
+  count as recognised for leaving a message and being put through. A retry that misses again offers no
+  second PIN fallback.
+- **Messages need the PIN even from an allowlisted number** while `"messages"` is in the list. An empty
+  list gives the 0.10 behaviour.
+- Each call records how the caller was verified (`voice`, `pin`, `voice+pin`), and a handover to
+  another AVA Agent carries it.
+
+### Added: security events
+
+- A `security` event on the `/api/events` WebSocket and on the Home Assistant bus (stage `security`) for a
+  failed voice check, a wrong PIN, a lockout starting, a pass by PIN fallback, and house control from an
+  outside phone: kind, person, call id, the caller's last 3 digits, the action and the time. No PINs or
+  full numbers. See docs/API.md. Home Assistant automations can turn them into phone notifications; there
+  is no separate notifier.
+
 ## [0.10.1] - 2026-12-06
 
 ### Added

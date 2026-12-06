@@ -134,6 +134,9 @@ DEFAULTS: dict[str, Any] = {
     "voice_margin": 0.05,  # the caller must sound this much closer to the person than to anyone else enrolled
     "voice_answer_within": 3.5,  # seconds to start saying the challenge: a recording takes longer to line up
     "pin_spoken": False,  # PINs are typed on the keypad; True also accepts one said aloud (anyone nearby hears it)
+    # What needs a real voice match AND the PIN on the same call ("house", "messages"); a PIN standing in for a
+    # near-miss voice is then not enough for these. [] = 0.10 behaviour.
+    "voice_two_factor": ["house", "messages"],
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -476,7 +479,7 @@ def config_problems(cfg: Config) -> list[str]:
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
         problems.append("vad_aggressiveness must be 0, 1, 2 or 3")
     for key in ("blocklist", "allowed_peers", "blocked_words", "lookup_calendars", "lookup_entities",
-                "lookup_stocks"):
+                "lookup_stocks", "voice_two_factor"):
         if not isinstance(cfg.get(key), list):
             problems.append(f"{key} must be a list")
     problems += other_home_problems(cfg.get("other_homes"))
@@ -675,6 +678,7 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
+    verified_by: str = ""  # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"
     pending: str = ""  # a scripted step to run after this turn: "verify" or "pin"
     pending_args: dict[str, Any] = field(default_factory=dict)
     test: bool = False  # a test call from the dashboard: nothing is saved, announced, transferred or changed
@@ -1548,8 +1552,10 @@ class Brain:
             match = next((p for p in (voice.enrolled_people() if voice else []) if p.lower() == person.lower()), "")
             if info.mode == "internal" or voice is None or info.after_hours:
                 return {"ok": False, "error": "not available on this call"}, None
-            if info.voice_person:
+            if info.voice_person and info.verified_by != "pin":
                 return {"ok": True, "status": f"already confirmed as {info.voice_person}"}, None
+            if info.voice_person:
+                match = info.voice_person  # confirmed by PIN only: check that same person's voice again
             if not match:
                 return {"ok": False, "error": "that person has no voice ID: offer to take a message"}, None
             if voice.locked(match, "voice"):
@@ -1560,12 +1566,15 @@ class Brain:
         if name == "read_messages":
             if not info.voice_person or self.app.store is None:
                 return {"ok": False, "error": "only for a caller the phone system has confirmed by voice"}, None
-            if not info.allowlisted and not info.pin_ok:
-                # From a number the household hasn't listed, a voice alone isn't enough to read messages.
+            if refusal := needs_voice_too(self.cfg, info, "messages"):
+                return {"ok": False, "error": refusal}, None
+            two_factor = "messages" in (self.cfg.get("voice_two_factor") or [])
+            if (two_factor or not info.allowlisted) and not info.pin_ok:
+                # From a number the household hasn't listed (or always, with voice_two_factor), voice AND PIN.
                 voice = self.app.voice
                 if voice is None or not voice.has_pin(info.voice_person):
-                    return {"ok": False, "error": f"{info.voice_person} is calling from an unlisted number and has "
-                                                  "no PIN set, so messages can't be read on this call"}, None
+                    return {"ok": False, "error": f"{info.voice_person} has no PIN set, so messages can't be read "
+                                                  "on this call"}, None
                 if voice.locked(info.voice_person, "pin"):
                     return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
                 info.pending, info.pending_args = "pin", {"then": "messages"}
@@ -1574,6 +1583,8 @@ class Brain:
         if name == "house_control":
             if info.mode != "internal" and not info.voice_person:
                 return {"ok": False, "error": "not available on this call"}, None
+            if info.mode != "internal" and (refusal := needs_voice_too(self.cfg, info, "house")):
+                return {"ok": False, "error": refusal}, None
             request = clean_arg(args.get("request"))[:300]
             refusal = self.app.guard.house_refusal(request)
             if refusal:
@@ -2987,10 +2998,11 @@ class CallSession:
                               ("no PIN given" if not pin else "wrong PIN"))
         LOG.info("[%s] PIN check %s: %s", info.uuid[:8], person, "pass" if passed else "fail")
         if not passed:
+            check_failed(self.app, info, person, "pin", then)
             locked = voice.locked(person, "pin")
             return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
                     ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
-        info.pin_ok = True
+        pin_given(info)
         if then == "messages":
             return (f"PIN correct. read_messages result: {json.dumps(self.app.messages_for(person))}. "
                     "Read them to the caller.")
@@ -3186,20 +3198,68 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
              "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail,
              "" if words_ok else f" (asked {phrase!r}, heard {text!r})")
     store.log_voice_check(info.call_id, person, "voice", score, passed, detail)
+    if not passed:
+        check_failed(app, info, person, "voice")
     return passed, words_ok
 
 
-def voice_passed(info: CallInfo, person: str) -> str:
+def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
+    """by: "voice", or "pin" when their PIN stood in for a near-miss voice."""
     info.voice_person = person
+    info.verified_by = "voice+pin" if by == "voice" and info.pin_ok else by
     info.flags.append("voice_verified")
     return f"voice check passed: the caller is {person}. Tell them briefly, then help with what they asked for."
+
+
+def pin_given(info: CallInfo) -> None:
+    info.pin_ok = True
+    if info.verified_by != "pin":
+        info.verified_by = "voice+pin"
 
 
 def voice_failed(app: Any, info: CallInfo, person: str) -> str:
     info.flags.append("voice_failed")
     app.spawn(app.ha_event(info, "voice_failed", person=person))
+    security_alert(app, info, "voice_failed", person, "verify")
+    if info.verified_by == "pin" and info.voice_person == person:  # a retry after the PIN stood in for the voice
+        return (f"the voice still didn't match. {person} is confirmed by their PIN only, so they can leave a "
+                "message or be put through, but anything that needs a voice match can't be done on this call.")
     return (f"the voice check failed, so you can't confirm the caller is {person}. Don't read messages or "
             "control anything; offer to take a message or put them through.")
+
+
+def needs_voice_too(cfg: Any, info: CallInfo, action: str) -> str:
+    """The refusal when action ("house", "messages") needs a real voice match as well as the PIN
+    (voice_two_factor) but this caller's voice was only confirmed by their PIN; "" when it may go ahead."""
+    if info.verified_by == "pin" and action in (cfg.get("voice_two_factor") or []):
+        return ("For that I need a voice match as well as your PIN; please try the words again. (Tell the caller "
+                f"that, then call verify_caller for {info.voice_person} to check their voice again.)")
+    return ""
+
+
+def mask_number(number: str) -> str:
+    digits = re.sub(r"\D", "", number or "")
+    return f"***{digits[-3:]}" if digits else ""
+
+
+def security_alert(app: Any, info: CallInfo, kind: str, person: str, action: str = "") -> None:
+    """A voice ID or phone house-control event for the dashboard (WS type "security") and Home Assistant (stage
+    "security"). Never a PIN, the challenge words or the whole caller number."""
+    if info.test or app.store is None:
+        return
+    data = {"kind": kind, "person": person, "call_id": info.call_id, "caller": mask_number(info.caller),
+            "action": action[:120], "time": app.store.now()}
+    LOG.warning("[%s] security: %s %s %s", (info.call_id or info.uuid)[:8], kind, person, data["action"])
+    app.store.publish("security", data)
+    app.spawn(app.ha_event(info, "security", **data))
+
+
+def check_failed(app: Any, info: CallInfo, person: str, kind: str, action: str = "") -> None:
+    """After a failed voice or PIN check is logged: alert a wrong PIN, and the failure that starts a lockout."""
+    if kind == "pin":
+        security_alert(app, info, "pin_failed", person, action)
+    if app.store.failed_checks_since(person, kind, time.time() - 3600) == int(app.cfg.voice_max_fails):
+        security_alert(app, info, "lockout", person, kind)
 
 
 class VoiceControl:
@@ -3898,6 +3958,8 @@ class App:
             if not self.ha_token:
                 return {"ok": False, "error": "house control is not set up"}
             agent, conversation, where = self.cfg.ha_agent_id, info.ha_conversation_id, "here"
+        if info.mode != "internal":
+            security_alert(self, info, "house_control", info.voice_person, request)
         payload: dict[str, Any] = {"text": request, "language": "en", "agent_id": agent}
         if conversation:
             payload["conversation_id"] = conversation
@@ -4325,6 +4387,7 @@ class Skills:
         if prev is not None:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
+            info.verified_by = prev.verified_by
             info.flags.append(f"handoff:{want}")
             # reception: back to the caller's usual Agent, still verified.
             agent = self.agent_for(info) if want == "reception" else {
@@ -4498,7 +4561,8 @@ class Skills:
         if not words_ok and check["tries"] < 2:
             return {"ok": False, "error": "the words didn't match: call verify_caller again for new words"}
         voice = self.app.voice
-        if words_ok and voice is not None and voice.has_pin(person) and not voice.locked(person, "pin"):
+        if (words_ok and info.verified_by != "pin" and voice is not None and voice.has_pin(person)
+                and not voice.locked(person, "pin")):
             # The right words but the voice was a near miss (a bad line, a cold): their PIN can confirm it's them.
             LOG.info("[ava %s] voice didn't match %s: asking for the PIN instead", info.call_id, person)
             pin = await self.pin_start(info, {"then": "verify", "person": person})
@@ -4540,15 +4604,18 @@ class Skills:
                               ("no PIN given" if not pin else "wrong PIN"))
         LOG.info("[ava %s] PIN check %s: %s", info.call_id, person, "pass" if passed else "fail")
         if not passed:
+            check_failed(self.app, info, person, "pin", "verify" if verify else str(then.get("then") or "house"))
             if verify:
                 return {"ok": False, "status": voice_failed(self.app, info, person)}
             locked = self.app.voice.locked(person, "pin")
             return {"ok": False, "error": "the PIN was wrong" + (
                 ", and there have been too many tries this hour" if locked else "") +
                 ". Don't read messages or control anything."}
-        info.pin_ok = True
+        pin_given(info)
         if verify:
-            return {"ok": True, "status": voice_passed(info, person) + " (confirmed by their PIN)"}
+            self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages
+            security_alert(self.app, info, "pin_fallback", person, "verify")
+            return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
         if then.get("then") == "messages":
             return {"ok": True, "status": "PIN correct", "messages": self.app.messages_for(person)}
         home = str(then.get("home") or "")
