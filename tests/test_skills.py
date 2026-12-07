@@ -742,10 +742,10 @@ def test_announce_and_shopping_list_follow_the_look_up_rule(tmp_path, monkeypatc
     h = meta("23.2", caller="103")
     assert run(skills.call_tool("announce", {"message": "  "}, h))["ok"] is False
     assert run(skills.call_tool("announce", {"message": "x" * (at.ANNOUNCE_MAX + 1)}, h))["ok"] is False
-    said = run(skills.call_tool("announce", {"message": "Dinner's ready", "where": "rumpus room"}, h))
+    said = run(skills.call_tool("announce", {"message": "Dinner's ready", "where": "games room"}, h))
     assert said["ok"] is True
     path, data = posts[-1]
-    assert path.startswith("/api/events/") and data["stage"] == "announce" and data["where"] == "rumpus room"
+    assert path.startswith("/api/events/") and data["stage"] == "announce" and data["where"] == "games room"
 
     read = run(skills.call_tool("shopping_list", {"action": "read"}, h))
     assert read["result"] == "On the shopping list: Milk and Bread."
