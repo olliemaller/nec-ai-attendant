@@ -59,9 +59,14 @@ def similarity(expected: str, heard: str) -> float:
 
 def challenge_phrase(rng: secrets.SystemRandom | None = None) -> str:
     """A random, never-recorded phrase such as "purple wombat seven four two nine": about four seconds of speech,
-    enough for a steady voiceprint (two seconds wasn't), and 120,000 combinations."""
+    enough for a steady voiceprint (two seconds wasn't), and about 87,000 combinations."""
     rng = rng or secrets.SystemRandom()
-    return " ".join([rng.choice(COLOURS), rng.choice(THINGS), *(rng.choice(DIGIT_WORDS) for _ in range(4))])
+    digits = [rng.choice(DIGIT_WORDS)]
+    while len(digits) < 4:  # never the same digit twice in a row: speech recognition writes "three three three" as "33"
+        d = rng.choice(DIGIT_WORDS)
+        if d != digits[-1]:
+            digits.append(d)
+    return " ".join([rng.choice(COLOURS), rng.choice(THINGS), *digits])
 
 
 def pass_mark(floor: float, consistency: float | None) -> float:
@@ -73,13 +78,31 @@ def pass_mark(floor: float, consistency: float | None) -> float:
     return round(max(floor, min(float(consistency) - 0.1, 0.7)), 3)
 
 
+def _sounds_like(want: str, heard: str) -> bool:
+    """A colour or object word misheard ("teapot" as "t pop"): it counts when it is nearer the word asked for than
+    to every other word on the same list. Digits must match exactly; they carry most of the phrase's randomness."""
+    vocab = COLOURS if want in COLOURS else THINGS if want in THINGS else None
+    if vocab is None or not heard:
+        return False
+    score = {w: difflib.SequenceMatcher(None, w, heard).ratio() for w in vocab}
+    best = max(score.values())
+    return score[want] >= 0.6 and score[want] == best and sum(s == best for s in score.values()) == 1
+
+
 def challenge_ok(expected: str, heard: str) -> bool:
-    """Every challenge word must be there, in order (other words such as "um" are allowed)."""
+    """Every challenge word must be there, in order (other words such as "um" are allowed). A colour or object
+    word may be misheard as one or two words, see _sounds_like."""
     want, got = words(expected), words(heard)
-    i = 0
-    for w in got:
-        if i < len(want) and w == want[i]:
-            i += 1
+    i = j = 0
+    while j < len(got) and i < len(want):
+        if got[j] == want[i]:
+            i, j = i + 1, j + 1
+        elif _sounds_like(want[i], got[j]):
+            i, j = i + 1, j + 1
+        elif j + 1 < len(got) and _sounds_like(want[i], got[j] + got[j + 1]):
+            i, j = i + 1, j + 2
+        else:
+            j += 1
     return i == len(want)
 
 

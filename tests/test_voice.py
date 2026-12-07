@@ -33,6 +33,15 @@ def test_challenge_phrase_and_check():
     assert vid.challenge_ok("purple wombat seven four", "um purple wombat seven four")
     assert not vid.challenge_ok("purple wombat seven four", "purple wombat seven")
     assert not vid.challenge_ok("purple wombat seven four", "wombat purple seven four")
+    # Misheard object/colour words count when they are clearly nearest the word asked for; digits stay exact.
+    assert vid.challenge_ok("green teapot nine three five three", "Green T-pop 9353")
+    assert vid.challenge_ok("green teapot nine three five three", "Grean teapot nine three five three")
+    assert not vid.challenge_ok("green teapot nine three five three", "green tractor nine three five three")
+    assert not vid.challenge_ok("green teapot nine three five three", "Green T-pop 935")
+    assert not vid.challenge_ok("green teapot nine three five three", "Green T-pop 9354")
+    for p in (vid.challenge_phrase() for _ in range(200)):
+        d = p.split()[2:]
+        assert all(a != b for a, b in zip(d, d[1:])), p
     phrases = {vid.challenge_phrase() for _ in range(50)}
     assert len(phrases) > 40  # random each time: an old recording won't fit
 

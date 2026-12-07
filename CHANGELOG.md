@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.2] - 2026-12-07
+
+### Fixed: voice check failing on words speech recognition mishears
+
+- **A misheard colour or object word still counts** when it is clearly nearest the word asked for on its list
+  ("teapot" heard as "T-pop", even split in two). A different word from the list (tractor for teapot) still fails,
+  and the digits must still match exactly; they carry most of the phrase's randomness.
+- **New challenge phrases never repeat a digit back to back**: speech recognition writes "three three three" as
+  "33", which failed callers who said it right. About 87,000 phrases instead of 120,000.
+
 ## [0.12.1] - 2026-12-06
 
 ### Added: everything voice ID and phone approval do, for the dashboard
