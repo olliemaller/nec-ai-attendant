@@ -44,7 +44,8 @@ PBKDF2_ROUNDS = 200_000
 def words(text: str) -> list[str]:
     """Lower-case words, with digits spelt out (speech recognition writes "7" or "seven")."""
     out = []
-    for w in re.findall(r"[a-z0-9']+", text.lower()):
+    # letters and digits apart: speech recognition can run them together ("browndolphin9756")
+    for w in re.findall(r"[a-z']+|[0-9]+", text.lower()):
         if w.isdigit():
             out.extend(DIGIT_WORDS[int(d)] for d in w)
         else:
@@ -82,11 +83,12 @@ def _sounds_like(want: str, heard: str) -> bool:
     """A colour or object word misheard ("teapot" as "t pop"): it counts when it is nearer the word asked for than
     to every other word on the same list. Digits must match exactly; they carry most of the phrase's randomness."""
     vocab = COLOURS if want in COLOURS else THINGS if want in THINGS else None
-    if vocab is None or not heard:
+    if vocab is None or not heard or heard in SPOKEN_DIGITS:  # a digit is never a colour or object ("nine" ~ pink)
         return False
     score = {w: difflib.SequenceMatcher(None, w, heard).ratio() for w in vocab}
     best = max(score.values())
-    return score[want] >= 0.6 and score[want] == best and sum(s == best for s in score.values()) == 1
+    # 0.5, not 0.6: a real call heard "red" as "head" (0.57). It must still be the one nearest word on the list.
+    return score[want] >= 0.5 and score[want] == best and sum(s == best for s in score.values()) == 1
 
 
 def challenge_ok(expected: str, heard: str) -> bool:
@@ -97,6 +99,8 @@ def challenge_ok(expected: str, heard: str) -> bool:
     while j < len(got) and i < len(want):
         if got[j] == want[i]:
             i, j = i + 1, j + 1
+        elif i + 1 < len(want) and got[j] == want[i] + want[i + 1]:  # two words run together: "browndolphin"
+            i, j = i + 2, j + 1  # before _sounds_like, which would take "browndolphin" as a misheard "brown"
         elif _sounds_like(want[i], got[j]):
             i, j = i + 1, j + 1
         elif j + 1 < len(got) and _sounds_like(want[i], got[j] + got[j + 1]):

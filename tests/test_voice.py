@@ -39,6 +39,16 @@ def test_challenge_phrase_and_check():
     assert not vid.challenge_ok("green teapot nine three five three", "green tractor nine three five three")
     assert not vid.challenge_ok("green teapot nine three five three", "Green T-pop 935")
     assert not vid.challenge_ok("green teapot nine three five three", "Green T-pop 9354")
+    # run together by speech recognition (a real call): words glued, digits glued to the last word
+    assert vid.challenge_ok("brown dolphin nine seven five six", "browndolphin9756")
+    assert vid.challenge_ok("brown dolphin nine seven five six", "Brown dolphin9756.")
+    assert not vid.challenge_ok("brown dolphin nine seven five six", "browndolphin9757")
+    assert not vid.challenge_ok("brown dolphin nine seven five six", "bluedolphin9756")
+    # "red" heard as "head" (a real call); a different colour is still refused
+    assert vid.challenge_ok("red kangaroo four five zero nine", "head kangaroo 4509.")
+    assert not vid.challenge_ok("red kangaroo four five zero nine", "green kangaroo 4509.")
+    assert not vid.challenge_ok("red kangaroo four five zero nine", "head kangaroo 4508.")
+    assert not vid._sounds_like("pink", "nine")  # a spoken digit never stands in for a colour or object
     for p in (vid.challenge_phrase() for _ in range(200)):
         d = p.split()[2:]
         assert all(a != b for a, b in zip(d, d[1:])), p
