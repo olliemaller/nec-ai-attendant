@@ -224,7 +224,9 @@ From the dashboard: Health → Check for updates → Install. The engine hands t
 `updater.py`, which runs as root from `nec-ai-attendant-updater.path`. It checks the release against
 its `SHA256SUMS`, backs up to `/var/backups/nec-ai-attendant`, installs, restarts and waits for the
 new version to answer, and puts the old version back if anything fails. Updates are refused during
-a call.
+a call (AudioSocket or AVA), and a version older than the installed one is refused: go back by hand.
+Python packages come from the hash-locked `requirements.txt` (edit `requirements.in`, then re-lock with
+the command at the top of `requirements.txt`). The new code's settings check runs as the service user.
 
 By hand: `git pull && sudo ./install.sh`.
 

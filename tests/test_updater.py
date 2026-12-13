@@ -187,3 +187,22 @@ def test_unpacked_release_is_readable_by_the_service_users(tmp_path):
     assert (tmp_path / "x" / "dashboard").stat().st_mode & 0o777 == 0o755
     assert (tmp_path / "x" / "dashboard" / "app.py").stat().st_mode & 0o777 == 0o644
     assert (tmp_path / "x" / "install.sh").stat().st_mode & 0o777 == 0o755
+
+
+def test_older_versions_are_refused(env, monkeypatch):
+    (env["app"] / "attendant_store.py").write_text('VERSION = "0.12.2"\n')
+    fetched = []
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: fetched.append(url))
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.9.10"}))
+    assert up.main() == 1
+    status = json.loads((env["state"] / "status.json").read_text())
+    assert status["state"] == "failed" and "older" in status["message"] and fetched == []
+    assert up.installed_version("engine") == (0, 12, 2)
+    assert up.installed_version("dashboard") is None  # not installed here: nothing to compare with
+
+
+def test_the_engine_settings_check_runs_as_the_service_user(env, monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(up, "sh", lambda run, *cmd, **kw: seen.append(kw.get("user")))
+    up.check_config(None, "engine", up.COMPONENTS["engine"], tmp_path)
+    assert seen == ["nec-ai-attendant"]
