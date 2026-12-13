@@ -3066,6 +3066,8 @@ class CallSession:
                 pin = spoken_digits(text)
                 break
         self.digits.clear()
+        if voice.locked(person, "pin"):  # tries used up (on another call) while this one was typing
+            return "there have been too many PIN tries: don't check it now. Don't control anything. They can try later."
         passed = bool(pin) and check_pin(pin, stored)
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
                               ("no PIN given" if not pin else "wrong PIN"))

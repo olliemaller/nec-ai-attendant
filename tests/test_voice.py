@@ -851,3 +851,22 @@ def test_the_lockout_window_counts_by_the_clock_not_local_time_text(tmp_path):
     # A daylight-saving change can make a recent local time sort before the cut-off as text.
     app.store.db.execute("UPDATE voice_checks SET time = '2000-01-01T00:00:00+11:00'")
     assert app.voice.locked("Alex", "pin")
+
+
+def test_a_lockout_reached_while_typing_the_pin_stops_the_check(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=2)
+    enrol_alex(app, pin="4729")
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex", call_id="c1")
+    s = session_for(app, info)
+    Script(s, [])
+
+    async def listen(timeout):
+        for _ in range(2):  # other calls use up Alex's PIN tries meanwhile
+            app.store.log_voice_check("c9", "Alex", "pin", None, False, "wrong PIN")
+        s.digits.extend(list("4729#"))
+        await asyncio.sleep(0)
+        return None
+
+    s.listen = listen
+    note = asyncio.run(s.pin_check(info, "turn on the lights", ""))
+    assert not info.pin_ok and "too many" in note
