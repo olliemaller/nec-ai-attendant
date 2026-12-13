@@ -480,11 +480,19 @@ class Store:
         return self.get_message(msg_id)
 
     def purge(self, days: int) -> int:
-        """Removes calls (with their turns) older than `days`; messages stay until marked done and old."""
+        """Removes calls (with their turns and recordings) older than `days`, and voice checks and security events
+        as old; messages stay until marked done and old."""
         cutoff = time.time() - days * 86400
+        old = [r[0] for r in self.db.execute("SELECT id FROM calls WHERE started_epoch < ? AND status = 'done'",
+                                             (cutoff,))]
+        for call_id in old:
+            if (path := self.recording_path(call_id)) is not None:
+                path.unlink(missing_ok=True)
         cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done'", (cutoff,))
         self.db.execute("DELETE FROM messages WHERE status = 'done' AND created_at < ?", (self.now(cutoff),))
         self.db.execute("DELETE FROM security_events WHERE epoch < ?", (cutoff,))
+        self.db.execute("DELETE FROM voice_checks WHERE epoch < ? OR (epoch IS NULL AND time < ?)",
+                        (cutoff, self.now(cutoff)))
         return cur.rowcount
 
     # ---- lists and settings ----
