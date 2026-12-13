@@ -5206,9 +5206,14 @@ def ulaw_to_pcm(data: bytes) -> np.ndarray:
 class _Rtp(asyncio.DatagramProtocol):
     def __init__(self, sink: list[tuple[float, np.ndarray]], sources: set[str]) -> None:
         self.sink, self.sources = sink, sources  # only the PBX's addresses: nobody else may put audio in
+        self.dropped, self.logged = 0, 0.0
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
-        if str(addr[0]).removeprefix("::ffff:") not in self.sources:
+        if (host := str(addr[0]).removeprefix("::ffff:")) not in self.sources:
+            self.dropped += 1
+            if time.monotonic() - self.logged > 10:  # at most one line every 10 s
+                self.logged = time.monotonic()
+                LOG.warning("voice check audio from %s dropped: not the PBX (%d so far)", host, self.dropped)
             return
         if len(data) > 12 and len(self.sink) < 60 * 50:  # at most a minute of 20 ms packets
             self.sink.append((time.monotonic(), ulaw_to_pcm(data[12 + 4 * (data[0] & 0x0F):])))

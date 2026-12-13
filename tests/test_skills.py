@@ -877,3 +877,12 @@ def test_only_calls_ava_is_talking_to_count_as_busy(tmp_path, monkeypatch):
     assert skills.app.busy() == 1
     run(skills.call_ended({"call_id": "34.3:a", "outcome": "completed", "transcript": []}))
     assert skills.app.busy() == 0
+
+
+def test_dropped_voice_check_audio_is_logged_but_not_for_every_packet(caplog):
+    rtp = at._Rtp([], {"192.0.2.28"})
+    packet = bytes([0x80, 0]) + bytes(10) + b"\xff" * 160
+    for _ in range(50):
+        rtp.datagram_received(packet, ("192.0.2.99", 5000))
+    dropped = [r for r in caplog.records if "192.0.2.99" in r.getMessage()]
+    assert len(dropped) == 1 and rtp.dropped == 50
