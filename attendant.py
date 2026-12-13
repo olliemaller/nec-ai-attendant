@@ -5121,6 +5121,12 @@ class Skills:
 
         async def route(request: Any) -> Any:
             q = request.query
+            # A dialplan that pastes caller ID into the URL raw lets "103&mode=internal" add a parameter: refuse
+            # repeats and a caller that isn't a plain number, and treat the call as outside with no handover.
+            if any(len(q.getall(k)) > 1 for k in q) or not re.fullmatch(r"\+?\d{0,15}", q.get("caller", "")):
+                LOG.warning("/ava/route with a repeated parameter or a caller ID that isn't a number: outside")
+                uid = q.get("uid") if len(q.getall("uid", [])) == 1 else ""
+                return web.Response(text=self.route(q.get("caller"), uid))
             return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", ""),
                                                 q.get("mode", "")))
 

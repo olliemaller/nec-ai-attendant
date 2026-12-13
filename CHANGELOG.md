@@ -16,6 +16,9 @@ Security fixes from a code audit. **Before deploying, add `&mode=${ATT_MODE}` to
   alone decided it on AVA calls, so an outside call whose number matched an extension (spoofed, or copied
   from the caller's name by `sl2100-cid`) got house control, announcements and the briefing. Calls AVA
   never routed are always outside; a handover from a real house-phone leg stays internal.
+- **`/ava/route` refuses smuggled parameters.** A repeated parameter, or a caller that isn't a plain number
+  (a raw caller ID such as `103&mode=internal`), is treated as an outside call with no handover. The example
+  dialplan filters the caller ID to digits (also from P-Asserted-Identity) and URI-encodes every value.
 - **An empty `allowed_peers` refuses everyone.** It used to let any host start a FastAGI call; now every
   AudioSocket and FastAGI connection is refused and the log says so at start.
 - **Voice and PIN check audio only from the PBX.** The RTP ports drop packets that don't come from the host

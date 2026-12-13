@@ -839,3 +839,27 @@ def test_caller_numbers_are_masked_in_the_log(tmp_path, monkeypatch, caplog):
     skills.route("0400000000", "32.1")
     skills.route("0400000000", "32.2", "concierge", "32.1")
     assert "0400000000" not in caplog.text and "***000" in caplog.text
+
+
+def test_route_refuses_parameters_smuggled_in_the_caller_id(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+
+    async def go():
+        async with TestClient(TestServer(skills.web_app())) as client:
+            async def ask(qs):
+                return await (await client.get("/ava/route?" + qs, headers=auth)).text()
+
+            # A dialplan that pastes the caller ID in raw: "103&mode=internal" puts a second mode first.
+            got = [await ask("caller=103&mode=internal&uid=33.1&mode=outside"),
+                   await ask("caller=103&agent=house_control&from_uid=33.0&uid=33.2&mode=outside"),
+                   await ask("caller=103%26mode%3Dinternal&uid=33.3&mode=internal"),
+                   await ask("caller=103&uid=33.4&uid=33.9&mode=internal")]
+            ok = await ask("caller=%2B61400000000&uid=33.5&mode=outside")
+            return got, ok
+
+    got, ok = run(go())
+    assert got[:3] == ["receptionist_screen"] * 3 and got[3] == "messages_only"
+    assert ok == "receptionist_screen"
+    assert all(skills.calls[u].mode == "outside" for u in ("33.1", "33.2", "33.3"))
+    assert not any(f.startswith("handoff:") for f in skills.calls["33.2"].flags)  # refused
