@@ -134,7 +134,7 @@ simulated call. Then add the dialplan from
 addresses to your own.
 
 > **Required since 0.13.0: pass the route mode to `/ava/route`.** If you use AVA, every
-> `/ava/route` lookup in your dialplan must end in `&mode=${ATT_MODE}`, with `ATT_MODE=internal`
+> `/ava/route` lookup in your dialplan must end in `&mode=${URIENCODE(${ATT_MODE})}`, with `ATT_MODE=internal`
 > set only in the house phones' context (900) and `ATT_MODE=outside` on 990, as in the example
 > file. Without it, house phones are treated as outside callers: no house control, no briefing,
 > no household Agent.
