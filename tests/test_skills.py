@@ -813,3 +813,21 @@ def test_voice_check_audio_only_from_the_pbx():
     assert sink == []
     rtp.datagram_received(packet, ("::ffff:192.0.2.28", 5000))
     assert len(sink) == 1
+
+
+def test_a_lockout_reached_during_the_pin_stops_the_check(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [(True, True)])
+    import voiceid
+    compared = []
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: compared.append(pin) or True)
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9), "2468")
+    skills.route("0491570156", "31.1")
+    m = meta("31.1", "It's Alex, read my messages please.")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    run(skills.call_tool("voice_result", {}, m))
+    assert run(skills.call_tool("read_messages", {}, m))["ok"]  # the PIN is asked for
+    # Meanwhile other calls used up Alex's PIN tries.
+    monkeypatch.setattr(type(skills.app.voice), "locked", lambda self, p, k: k == "pin")
+    result = run(skills.call_tool("pin_result", {}, m))
+    assert result["ok"] is False and "too many" in result["error"] and compared == []

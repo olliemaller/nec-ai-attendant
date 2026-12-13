@@ -829,3 +829,25 @@ def test_phone_house_control_is_published(tmp_path):
     assert len(alerts) == 1 and alerts[0]["kind"] == "house_control" and alerts[0]["caller"] == "***000"
     assert alerts[0]["action"] == "turn on the lights" and alerts[0]["person"] == "Alex"
     assert set(alerts[0]) == {"kind", "person", "call_id", "caller", "action", "time"}
+
+
+def test_a_daily_cap_on_failed_checks_until_unlocked(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=3, voice_daily_max_fails=6)
+    for hours_ago in (20, 15, 10, 6, 3):  # under the hourly limit every hour
+        app.store.log_voice_check("c1", "Alex", "pin", None, False, "wrong PIN")
+        app.store.db.execute("UPDATE voice_checks SET epoch = ? WHERE id = (SELECT MAX(id) FROM voice_checks)",
+                             (time.time() - hours_ago * 3600,))
+    assert not app.voice.locked("Alex", "pin")
+    app.store.log_voice_check("c2", "Alex", "pin", None, False, "wrong PIN")
+    assert app.voice.locked("Alex", "pin")  # six today: only the dashboard's unlock (or tomorrow) lets them in
+    app.store.unlock("Alex")
+    assert not app.voice.locked("Alex", "pin")
+
+
+def test_the_lockout_window_counts_by_the_clock_not_local_time_text(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=2)
+    for _ in range(2):
+        app.store.log_voice_check("c1", "Alex", "pin", None, False, "wrong PIN")
+    # A daylight-saving change can make a recent local time sort before the cut-off as text.
+    app.store.db.execute("UPDATE voice_checks SET time = '2000-01-01T00:00:00+11:00'")
+    assert app.voice.locked("Alex", "pin")

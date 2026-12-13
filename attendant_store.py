@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
 VERSION = "0.12.2"
+SCHEMA_VERSION = 1  # PRAGMA user_version: raise it with each new step in Store.__init__ (1 = 0.13.0)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
@@ -130,7 +131,8 @@ CREATE TABLE IF NOT EXISTS voice_checks (
     score   REAL,
     passed  INTEGER NOT NULL,
     detail  TEXT NOT NULL DEFAULT '',
-    round   INTEGER                           -- which challenge round (1, 2, ...); NULL for PINs and older rows
+    round   INTEGER,                          -- which challenge round (1, 2, ...); NULL for PINs and older rows
+    epoch   REAL                              -- Unix time (0.13.0; NULL in older rows): lockouts count by this
 );
 
 CREATE TABLE IF NOT EXISTS security_events ( -- the "security" events, kept for the dashboard's log (0.12.1)
@@ -380,9 +382,16 @@ class Store:
         self.db.executescript(SCHEMA)
         for table, column, kind in (("voiceprints", "line", "TEXT"),  # 0.11.1; older rows read as 'house'
                                     ("calls", "verified_by", "TEXT NOT NULL DEFAULT ''"),  # 0.12.1
-                                    ("voice_checks", "round", "INTEGER")):  # 0.12.1
+                                    ("voice_checks", "round", "INTEGER"),  # 0.12.1
+                                    ("voice_checks", "epoch", "REAL")):  # 0.13.0
             if column not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        have = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if have > SCHEMA_VERSION:  # an older version put back (roll-back): the steps so far only add columns
+            LOG.warning("%s is from a newer version (schema %d, this one knows %d): columns it added are ignored",
+                        path, have, SCHEMA_VERSION)
+        else:
+            self.db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self.recordings = Path(recordings_dir)
         self.tz = ZoneInfo(timezone)
         self.listeners: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -569,10 +578,10 @@ class Store:
 
     def log_voice_check(self, call_id: str | None, person: str, kind: str, score: float | None, passed: bool,
                         detail: str = "", round_no: int | None = None) -> None:
-        self.db.execute("INSERT INTO voice_checks (time, call_id, person, kind, score, passed, detail, round) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        self.db.execute("INSERT INTO voice_checks (time, call_id, person, kind, score, passed, detail, round, epoch) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (self.now(), call_id, person, kind, None if score is None else round(float(score), 4),
-                         int(passed), detail[:200], round_no))
+                         int(passed), detail[:200], round_no, time.time()))
         self.publish("voice_check", {"person": person, "kind": kind, "passed": passed})
 
     def voice_people(self) -> dict[str, dict[str, Any]]:
@@ -600,8 +609,10 @@ class Store:
     def failed_checks_since(self, person: str, kind: str, since_epoch: float) -> int:
         # An unlock from the dashboard starts the count again after the last check it saw (0.12.1).
         after = int((self.get_state("unlocked") or {}).get(f"{person}/{kind}", 0))
+        # By epoch: local-time text sorts wrongly across a daylight-saving change. Older rows only have the text.
         return self.db.execute("SELECT COUNT(*) FROM voice_checks WHERE person = ? AND kind = ? AND passed = 0 "
-                               "AND time >= ? AND id > ?", (person, kind, self.now(since_epoch), after)).fetchone()[0]
+                               "AND (epoch >= ? OR (epoch IS NULL AND time >= ?)) AND id > ?",
+                               (person, kind, since_epoch, self.now(since_epoch), after)).fetchone()[0]
 
     def unlock(self, person: str, kinds: tuple[str, ...] = ("voice", "pin")) -> None:
         last = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM voice_checks").fetchone()[0]

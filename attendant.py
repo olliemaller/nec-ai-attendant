@@ -133,6 +133,7 @@ DEFAULTS: dict[str, Any] = {
     "voice_enrol_minutes": 3,  # how long an Enrol press in the dashboard waits for the person's call
     "voice_enrol_dial": "900",  # what they dial from their own house phone to enrol
     "voice_max_fails": 3,  # failed voice or PIN checks per person in an hour before checks stop for that hour
+    "voice_daily_max_fails": 6,  # ... and in a day: then they stop until the dashboard unlocks (or a day passes)
     "voice_margin": 0.05,  # the caller must sound this much closer to the person than to anyone else enrolled
     "voice_answer_within": 3.5,  # seconds to start saying the challenge: a recording takes longer to line up
     "pin_spoken": False,  # PINs are typed on the keypad; True also accepts one said aloud (anyone nearby hears it)
@@ -482,7 +483,7 @@ def config_problems(cfg: Config) -> list[str]:
                 "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
                 "silence_end_ms", "min_speech_ms", "max_utterance_ms", "echo_tail_ms", "barge_min_ms",
                 "stt_early_ms", "turn_extend_ms", "voice_answer_start_within", "voice_challenge_rounds",
-                "approval_timeout",
+                "approval_timeout", "voice_daily_max_fails",
                 "barge_echo_margin",
                 "tts_gap_ms", "greeting_lead_ms", "retention_days", "api_port", "audiosocket_port", "agi_port"):
         value = cfg.get(key)
@@ -3435,7 +3436,9 @@ def check_failed(app: Any, info: CallInfo, person: str, kind: str, action: str =
     """After a failed voice or PIN check is logged: alert a wrong PIN, and the failure that starts a lockout."""
     if kind == "pin":
         security_alert(app, info, "pin_failed", person, action)
-    if app.store.failed_checks_since(person, kind, time.time() - 3600) == int(app.cfg.voice_max_fails):
+    now, store = time.time(), app.store
+    if (store.failed_checks_since(person, kind, now - 3600) == int(app.cfg.voice_max_fails)
+            or store.failed_checks_since(person, kind, now - 86400) == int(app.cfg.voice_daily_max_fails)):
         security_alert(app, info, "lockout", person, kind)
 
 
@@ -3473,7 +3476,9 @@ class VoiceControl:
         return bool(self.store.pin_hash(person))
 
     def locked(self, person: str, kind: str) -> bool:
-        return self.store.failed_checks_since(person, kind, time.time() - 3600) >= int(self.cfg.voice_max_fails)
+        now, store = time.time(), self.store
+        return (store.failed_checks_since(person, kind, now - 3600) >= int(self.cfg.voice_max_fails)
+                or store.failed_checks_since(person, kind, now - 86400) >= int(self.cfg.voice_daily_max_fails))
 
     async def embed(self, pcm: bytes) -> Any:
         return await asyncio.get_running_loop().run_in_executor(None, self.model.embed, pcm)
@@ -4943,6 +4948,9 @@ class Skills:
         then = check["then"]
         verify = then.get("then") == "verify"  # a PIN instead of a near-miss voice: the person being checked
         person = str(then.get("person") or "") if verify else info.voice_person
+        if person and self.app.voice.locked(person, "pin"):  # tries used up (on another call) since pin_start
+            return {"ok": False, "error": "there have been too many PIN tries: don't check it now. "
+                                          "Don't read messages or control anything."}
         store = self.app.store
         passed = bool(pin) and bool(person) and check_pin(pin, store.pin_hash(person) or "")
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
