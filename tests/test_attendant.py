@@ -2303,3 +2303,28 @@ def test_the_database_records_its_schema_version(tmp_path, caplog):
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")  # a newer version wrote it, then a roll-back
     Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
     assert "from a newer version" in caplog.text
+
+
+def test_one_stuck_recording_doesnt_stop_the_purge(tmp_path, monkeypatch, caplog):
+    from pathlib import Path
+
+    from attendant_store import Store
+
+    store = Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
+    (tmp_path / "rec").mkdir()
+    old = time.time() - 100 * 86400
+    for call_id in ("1764300000.1", "1764300000.2"):
+        store.call_started(call_id, "0400000000", "outside", False, epoch=old)
+        store.call_ended(call_id, "hangup")
+        (tmp_path / "rec" / f"{call_id}.wav").write_bytes(b"RIFF0000WAVE")
+    real = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self.name == "1764300000.1.wav":
+            raise PermissionError("read-only")
+        return real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert store.purge(90) == 2
+    assert not (tmp_path / "rec" / "1764300000.2.wav").exists()
+    assert "1764300000.1.wav" in caplog.text

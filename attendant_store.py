@@ -487,7 +487,10 @@ class Store:
                                              (cutoff,))]
         for call_id in old:
             if (path := self.recording_path(call_id)) is not None:
-                path.unlink(missing_ok=True)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:  # one stuck file mustn't stop the rest of the clean-up
+                    LOG.warning("couldn't delete the old recording %s: %s", path, exc)
         cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done'", (cutoff,))
         self.db.execute("DELETE FROM messages WHERE status = 'done' AND created_at < ?", (self.now(cutoff),))
         self.db.execute("DELETE FROM security_events WHERE epoch < ?", (cutoff,))
