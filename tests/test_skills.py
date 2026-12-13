@@ -30,7 +30,8 @@ def skills_for(tmp_path, monkeypatch, **over):
 
     monkeypatch.setattr(app, "ha_event", ha_event)
     monkeypatch.setattr(at, "after_hours_now", lambda cfg, when=None: False)
-    return at.Skills(app, TOKEN), events
+    app.skills = at.Skills(app, TOKEN)  # as start_skills does
+    return app.skills, events
 
 
 def meta(uid, *heard, caller="0491570156"):

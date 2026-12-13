@@ -3670,7 +3670,7 @@ class App:
             await asyncio.sleep(self.seconds_to_review())
             if not self.cfg.get("learn_lessons", True):
                 continue
-            while self.guard.active:       # never compete with a live call for the model
+            while self.busy():       # never compete with a live call for the model
                 await asyncio.sleep(60)
             try:
                 await self.review_now()
@@ -3805,7 +3805,7 @@ class App:
         cfg = self.cfg
         return {
             "version": VERSION, "uptime_s": round(time.time() - self.started),
-            "answering_outside": bool(cfg.answering_outside), "active_calls": self.guard.active,
+            "answering_outside": bool(cfg.answering_outside), "active_calls": self.busy(),
             "models": {"stt": f"faster-whisper {cfg.whisper_model} on {getattr(self.stt, 'device', '?')}",
                        "tts": f"{getattr(self.tts, 'engine', cfg.tts_engine)} {cfg.kokoro_voice}",
                        "llm": cfg.llm_model},
@@ -3814,6 +3814,13 @@ class App:
             "updater": self.updater_dir() is not None,
             "skills": self.skills_status(),
         }
+
+    def busy(self) -> int:
+        """Live calls of both kinds: answered here (AudioSocket) and AVA's (routed, end-of-call webhook not yet in).
+        An AVA call older than AVA_CALL_STALE_S stops counting, so a missed webhook can't block updates for ever."""
+        cutoff = time.time() - AVA_CALL_STALE_S
+        ava = 0 if self.skills is None else sum(i.created > cutoff for i in list(self.skills.calls.values()))
+        return self.guard.active + ava
 
     def skills_status(self) -> dict[str, Any] | None:
         """Skills for AVA: None when off; otherwise its port, AVA calls open now and whether voice ID/PIN can run."""
@@ -3841,7 +3848,7 @@ class App:
             raise RuntimeError("the speech models aren't loaded")
         if self.testing is not None:
             raise RuntimeError("a test call is already running")
-        if self.guard.active:
+        if self.busy():
             raise RuntimeError("a call is in progress: try again when it has finished")
         directory = self.cfg.directory
         if caller == "internal":
@@ -3966,7 +3973,7 @@ class App:
 
     def restart(self) -> None:
         """Exits so systemd starts the engine again (Restart=always); refused while a call is in progress."""
-        if self.guard.active:
+        if self.busy():
             raise RuntimeError("a call is in progress: try again when it has finished")
         LOG.info("restart asked for from the dashboard")
         asyncio.get_running_loop().call_later(0.5, os._exit, 75)
@@ -3997,7 +4004,7 @@ class App:
         status = self.install_status()
         if status.get("state") in ("queued", "running"):
             raise RuntimeError("an update is already being installed")
-        if component == "engine" and self.guard.active:
+        if component == "engine" and self.busy():
             raise RuntimeError("a call is in progress: try again when it has finished")
         d = self.updater_dir()
         tmp = d / "request.json.tmp"
@@ -4605,6 +4612,7 @@ SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "ann
                "verify_caller", "voice_result", "pin_result", "approval_result")
 HANDOFF_AGENTS = ("concierge", "house_control")  # Agents a call can be handed to mid-call (ava_agents keys)
 HANDOFF_WITHIN = 1800  # seconds: a handover must come from a call that started this recently
+AVA_CALL_STALE_S = 3600  # an AVA call this old whose end-of-call webhook never came no longer counts as live
 VOICE_RESULT_TOOL = {"type": "function", "function": {
     "name": "voice_result",
     "description": "After the caller has repeated the voice-check words, get the result of the voice check.",
@@ -5037,7 +5045,7 @@ class Skills:
             return  # the AI offering a message, or the caller asking to hear theirs, isn't a message to keep
         info.heard = said  # the attendant's own guards check the model's fields against these words
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
-            if not self.calls and not self.app.guard.active:
+            if not self.app.busy():
                 break
             await asyncio.sleep(5)
         try:
