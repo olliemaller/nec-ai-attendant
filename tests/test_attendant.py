@@ -648,6 +648,26 @@ def test_peers_outside_the_allowlist_are_refused():
     assert data == b"" and "x" not in calls
 
 
+def test_an_empty_peer_list_refuses_everyone(caplog):
+    async def go():
+        app, _ = make_app([], [])
+        app.cfg["allowed_peers"] = []
+        await app.start("127.0.0.1", 29902, 29903)
+        r, w = await asyncio.open_connection("127.0.0.1", 29903)
+        w.write(b"agi_network_script: start\nagi_arg_1: x\n\n")
+        await w.drain()
+        try:
+            data = await asyncio.wait_for(r.read(), timeout=2)
+        except ConnectionResetError:
+            data = b""
+        w.close()
+        return data, app.calls
+
+    data, calls = asyncio.run(go())
+    assert data == b"" and "x" not in calls
+    assert "allowed_peers is empty" in caplog.text  # said loudly at start, not only per refused call
+
+
 def test_tts_failure_skips_the_sentence_not_the_call():
     async def go():
         app, _ = make_app([], [])

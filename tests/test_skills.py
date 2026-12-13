@@ -803,3 +803,13 @@ def test_a_house_phone_needs_the_internal_route_as_well_as_its_number(tmp_path, 
     # A handover from a real house-phone leg keeps it internal (the new leg may not carry the route).
     assert skills.route("103", "30.7", "concierge", "30.5") == "concierge"
     assert skills.route("103", "30.8", "concierge", "30.1") == "receptionist_screen"
+
+
+def test_voice_check_audio_only_from_the_pbx():
+    sink = []
+    rtp = at._Rtp(sink, {"192.0.2.28"})
+    packet = bytes([0x80, 0]) + bytes(10) + b"\xff" * 160
+    rtp.datagram_received(packet, ("192.0.2.99", 5000))  # another LAN host injecting audio
+    assert sink == []
+    rtp.datagram_received(packet, ("::ffff:192.0.2.28", 5000))
+    assert len(sink) == 1

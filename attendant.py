@@ -34,6 +34,7 @@ import uuid as uuidlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -3686,9 +3687,7 @@ class App:
         self.recent[info.uuid] = (now, info, list(history))
 
     def _peer_ok(self, writer: asyncio.StreamWriter) -> bool:
-        allowed = self.cfg.get("allowed_peers") or []
-        if not allowed:
-            return True
+        allowed = self.cfg.get("allowed_peers") or []  # empty refuses everyone: FastAGI has no other auth
         peer = writer.get_extra_info("peername")
         host = str(peer[0]).removeprefix("::ffff:") if peer else ""
         if host in allowed or (host == "127.0.0.1" and self.testing is not None):
@@ -4603,6 +4602,9 @@ class App:
             await asyncio.start_server(self.handle_agi, host, agi_port),
         ]
         LOG.info("listening: AudioSocket %s:%d, FastAGI %s:%d", host, audio_port, host, agi_port)
+        if not self.cfg.get("allowed_peers"):
+            LOG.error("allowed_peers is empty: every AudioSocket and FastAGI connection is refused. "
+                      "Set it to the PBX's address.")
         return servers
 
 
@@ -5181,10 +5183,12 @@ def ulaw_to_pcm(data: bytes) -> np.ndarray:
 
 
 class _Rtp(asyncio.DatagramProtocol):
-    def __init__(self, sink: list[tuple[float, np.ndarray]]) -> None:
-        self.sink = sink
+    def __init__(self, sink: list[tuple[float, np.ndarray]], sources: set[str]) -> None:
+        self.sink, self.sources = sink, sources  # only the PBX's addresses: nobody else may put audio in
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
+        if str(addr[0]).removeprefix("::ffff:") not in self.sources:
+            return
         if len(data) > 12 and len(self.sink) < 60 * 50:  # at most a minute of 20 ms packets
             self.sink.append((time.monotonic(), ulaw_to_pcm(data[12 + 4 * (data[0] & 0x0F):])))
 
@@ -5314,10 +5318,13 @@ class AriTap:
         listening.echo_s = int(self.cfg.get("echo_tail_ms", 350)) / 1000
         loop = asyncio.get_running_loop()
         try:
+            # The externalMedia RTP comes from the PBX, the host in ari_url.
+            pbx = {str(a[4][0]) for a in await loop.getaddrinfo(urlsplit(self.url).hostname, None)}
             for spy, sink in (("in", listening.caller), ("out", listening.heard)):
                 port = self.free.pop(0)
                 listening.ports.append(port)
-                transport, _ = await loop.create_datagram_endpoint(lambda s=sink: _Rtp(s), local_addr=("0.0.0.0", port))
+                transport, _ = await loop.create_datagram_endpoint(lambda s=sink: _Rtp(s, pbx),
+                                                                   local_addr=("0.0.0.0", port))
                 listening.transports.append(transport)
                 snoop = await self._req("POST", f"/channels/{call_id}/snoop", spy=spy, app=self.app_name)
                 listening.made.append(("channels", snoop["id"]))
