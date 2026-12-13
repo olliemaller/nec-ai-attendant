@@ -11,10 +11,9 @@ fixes stay as they were.
 
 ### Changed
 
-- **The caller's own phone plus their PIN is enough.** On AVA calls from an allowlisted number, the voice
-  check asks for the keypad PIN straight away, with no words to repeat, and the PIN also covers
-  `voice_two_factor` (the number is the second check). Phone approval, the hourly and daily lockouts and
-  the voice check for other numbers are unchanged.
+- **The PIN comes first from the caller's own phone.** On AVA calls from an allowlisted number, the voice
+  check asks for the keypad PIN first; once it's right, the spoken words follow and `voice_result` decides
+  as before. The PIN alone confirms nothing, and phone approval and the lockouts are unchanged.
 - **Challenge words are said once, slowly.** The words are read one at a time, the numbers as separate
   sentences at a slower speed, and repeated only if the caller asks. Callers couldn't follow them at
   normal speed.

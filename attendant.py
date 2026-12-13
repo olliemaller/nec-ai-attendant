@@ -3495,8 +3495,7 @@ async def learn_from_speech(app: Any, info: CallInfo, person: str, pcm: bytes) -
 def needs_voice_too(cfg: Any, info: CallInfo, action: str) -> str:
     """The refusal when action ("house", "messages", "who_is_home") needs a real voice match as well as the PIN
     (voice_two_factor) but this caller's voice was only confirmed by their PIN; "" when it may go ahead."""
-    # an allowlisted number plus the PIN is already two checks; voice ID sat on the pass mark.
-    if info.verified_by == "pin" and not info.allowlisted and action in (cfg.get("voice_two_factor") or []):
+    if info.verified_by == "pin" and action in (cfg.get("voice_two_factor") or []):
         return ("For that I need a voice match as well as your PIN; please try the words again. (Tell the caller "
                 f"that, then call verify_caller for {info.voice_person} to check their voice again.)")
     return ""
@@ -4983,9 +4982,10 @@ class Skills:
         if self.tap is None or not person:
             return {"ok": False, "error": "the voice check isn't available on this line: offer to take a message"}
         voice = self.app.voice
-        if info.allowlisted and voice is not None and voice.has_pin(person) and not voice.locked(person, "pin"):
-            # from an allowlisted number the PIN alone confirms the caller, no spoken words.
-            pin = await self.pin_start(info, {"then": "verify", "person": person})
+        if (info.allowlisted and not info.pin_ok and voice is not None and voice.has_pin(person)
+                and not voice.locked(person, "pin")):
+            # From an allowlisted number the PIN comes first; the voice check still follows (pin_result starts it).
+            pin = await self.pin_start(info, {"then": "voice", "person": person})
             if pin.get("ok"):
                 line = "Please type your PIN on the keypad, then the hash key."
                 return {**pin, "speak": line, "say": line}
@@ -5053,6 +5053,10 @@ class Skills:
         if not words_ok and retry:
             return {"ok": False, "error": "the words didn't match: call verify_caller again for new words"}
         voice = self.app.voice
+        if words_ok and not late and info.pin_ok and info.verified_by != "pin":
+            # The PIN came first (allowlisted number): it stands in for the near miss without being asked again.
+            security_alert(self.app, info, "pin_fallback", person, "verify")
+            return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
         if (words_ok and not late and info.verified_by != "pin" and voice is not None and voice.has_pin(person)
                 and not voice.locked(person, "pin")):
             # The right words but the voice was a near miss (a bad line, a cold): their PIN can confirm it's them.
@@ -5109,7 +5113,8 @@ class Skills:
             return {"ok": False, "error": "ask the caller to type their PIN first, then call pin_result"}
         then = check["then"]
         verify = then.get("then") == "verify"  # a PIN instead of a near-miss voice: the person being checked
-        person = str(then.get("person") or "") if verify else info.voice_person
+        first = then.get("then") == "voice"  # an allowlisted number: the PIN first, then the voice check
+        person = str(then.get("person") or "") if verify or first else info.voice_person
         if person and self.app.voice.locked(person, "pin"):  # tries used up (on another call) since pin_start
             self.checks.pop(info.call_id, None)
             await self.tap.stop(check["listening"])
@@ -5133,13 +5138,23 @@ class Skills:
         LOG.info("[ava %s] PIN check %s: %s (digits %s, hash %s)", info.call_id, person, "pass" if passed else "fail",
                  "none" if not n else "4 to 6" if 4 <= n <= 6 else "too few" if n < 4 else "too many", "#" in typed)
         if not passed:
-            check_failed(self.app, info, person, "pin", "verify" if verify else str(then.get("then") or "house"))
+            check_failed(self.app, info, person, "pin", "verify" if verify or first else str(then.get("then") or "house"))
+            if first:
+                return {"ok": False, "error": "the PIN was wrong, so you can't confirm the caller is " + person +
+                        ". Don't read messages or control anything; offer to take a message or put them through."}
             if verify:
                 return {"ok": False, "status": voice_failed(self.app, info, person)}
             locked = self.app.voice.locked(person, "pin")
             return {"ok": False, "error": "the PIN was wrong" + (
                 ", and there have been too many tries this hour" if locked else "") +
                 ". Don't read messages or control anything."}
+        if first:  # not verified yet: only the voice check confirms who they are
+            info.pin_ok = True
+            started = await self.voice_start(info, person)
+            if started.get("ok"):
+                line = "Thanks. " + started["say"]
+                return {**started, "speak": line, "say": line}
+            return started
         pin_given(info)
         if verify:
             self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages

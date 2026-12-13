@@ -767,22 +767,14 @@ def test_pin_only_is_refused_house_and_messages(tmp_path):
     assert res["ok"] and info.pending == "verify" and info.pending_args == {"person": "Alex"}
 
 
-def test_an_allowlisted_number_and_the_pin_need_no_voice_match(tmp_path):
-    # The caller's own phone plus their PIN is already two checks: voice_two_factor doesn't ask for a voice too.
+def test_an_allowlisted_number_and_the_pin_still_need_a_voice_match(tmp_path):
     app = make_voice_app(tmp_path)
     enrol_alex(app, pin="4729")
-    sent = []
-
-    async def converse(info, request, home=""):
-        sent.append(request)
-        return {"ok": True, "result": "Done."}
-
-    app.ha_converse = converse
     info = at.CallInfo("u1", caller="0491570156", mode="outside", voice_person="Alex", pin_ok=True,
                        verified_by="pin", allowlisted=True)
-    assert at.needs_voice_too(app.cfg, info, "house") == ""
-    assert tool(app, info, "house_control", {"request": "turn on the lights"})[0]["ok"] and sent
-
+    for name, args in (("house_control", {"request": "turn on the lights"}), ("read_messages", {})):
+        res, _ = tool(app, info, name, args)
+        assert res["ok"] is False and "voice match as well as your PIN" in res["error"]
 
 def test_pin_only_is_refused_who_is_home_but_not_other_look_ups(tmp_path):
     app = make_voice_app(tmp_path)

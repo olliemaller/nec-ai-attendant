@@ -335,26 +335,27 @@ def test_the_challenge_is_said_slowly_once(tmp_path, monkeypatch):
         f"To check it's you, please say these words after me, with the numbers one at a time. {words}.")
 
 
-def test_an_allowlisted_number_confirms_with_the_pin_alone(tmp_path, monkeypatch):
+def test_an_allowlisted_number_gives_the_pin_then_still_needs_the_voice(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     import voiceid
     monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor one one two nine")
     skills.app.store.set_numbers("allow", ["0491570100"])
     skills.route("0491570100", "19.1")
-    voice_ready(skills, monkeypatch, [])  # no spoken words: judge_voice is never asked
-    skills.tap = FakeTap("2468")
-    m = meta("19.1", "It's Alex.", caller="0491570100")
+    voice_ready(skills, monkeypatch, [(True, True)])
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": "ring me"}])
+    skills.tap = FakeTap("2468", (b"\0\0" * 800, 0.9))
+    m = meta("19.1", "It's Alex, read my messages please.", caller="0491570100")
     asked = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
-    assert asked["ok"] and asked["say"].startswith("Please type your PIN") and skills.tap.listened == [("19.1", True)]
-    done = run(skills.call_tool("pin_result", {}, m))
-    assert done["ok"] and "confirmed by their PIN" in done["status"]
-    assert skills.calls["19.1"].voice_person == "Alex" and skills.calls["19.1"].verified_by == "pin"
-    # Not allowlisted: the spoken words as before.
-    skills.tap = FakeTap()
-    skills.route("0491570156", "19.2")
-    words = run(skills.call_tool("verify_caller", {"person": "Alex"}, meta("19.2", "It's Alex.")))
-    assert words["ok"] and "say these words" in words["say"]
-
+    assert asked["ok"] and asked["say"] == "Please type your PIN on the keypad, then the hash key."
+    pinned = run(skills.call_tool("pin_result", {}, m))  # the right PIN: the voice check follows
+    assert pinned["ok"] and pinned["say"].startswith("Thanks. To check it's you, please say these words")
+    info = skills.calls["19.1"]
+    assert info.pin_ok and info.voice_person == "" and skills.checks["19.1"]["kind"] == "voice"
+    early = run(skills.call_tool("read_messages", {}, m))  # the PIN alone reads nothing
+    assert early["ok"] is False and "messages" not in early and skills.checks["19.1"]["kind"] == "voice", early
+    done = run(skills.call_tool("voice_result", {}, m))
+    assert done["ok"] and info.voice_person == "Alex" and info.verified_by == "voice+pin"
 
 def test_ava_asking_again_gets_the_running_check(tmp_path, monkeypatch):
     """AVA keeps no tool history between turns: after the caller answers it calls verify_caller (or the tool
