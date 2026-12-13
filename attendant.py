@@ -3824,7 +3824,9 @@ class App:
         """Live calls of both kinds: answered here (AudioSocket) and AVA's (routed, end-of-call webhook not yet in).
         An AVA call older than AVA_CALL_STALE_S stops counting, so a missed webhook can't block updates for ever."""
         cutoff = time.time() - AVA_CALL_STALE_S
-        ava = 0 if self.skills is None else sum(i.created > cutoff for i in list(self.skills.calls.values()))
+        # Blocked calls are hung up and voice set-up calls are answered here (guard.active): AVA never talks to them.
+        ava = 0 if self.skills is None else sum(i.created > cutoff and not i.blocked and "voice_setup" not in i.flags
+                                                for i in list(self.skills.calls.values()))
         return self.guard.active + ava
 
     def skills_status(self) -> dict[str, Any] | None:

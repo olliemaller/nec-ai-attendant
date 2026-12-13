@@ -863,3 +863,17 @@ def test_route_refuses_parameters_smuggled_in_the_caller_id(tmp_path, monkeypatc
     assert ok == "receptionist_screen"
     assert all(skills.calls[u].mode == "outside" for u in ("33.1", "33.2", "33.3"))
     assert not any(f.startswith("handoff:") for f in skills.calls["33.2"].flags)  # refused
+
+
+def test_only_calls_ava_is_talking_to_count_as_busy(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("block", ["0491570199"])
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    monkeypatch.setattr(skills.app.voice, "waiting", lambda: True)
+    assert skills.route("0491570199", "34.1") == "block"  # hung up by the dialplan: no webhook comes
+    assert skills.route("0491570100", "34.2") == "voice_setup"  # answered here (AudioSocket), not by AVA
+    assert skills.app.busy() == 0
+    skills.route("0491570156", "34.3")
+    assert skills.app.busy() == 1
+    run(skills.call_ended({"call_id": "34.3:a", "outcome": "completed", "transcript": []}))
+    assert skills.app.busy() == 0
