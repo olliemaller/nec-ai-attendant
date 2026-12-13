@@ -29,7 +29,8 @@ Security fixes from a code audit. **Before deploying, add `&mode=${ATT_MODE}` to
   daylight-saving change), and `pin_result` refuses when the person was locked out (on another call)
   after the PIN was asked for.
 - **Updater**: a version older than the installed one is refused (go back by hand). `requirements.txt`
-  is now hash-locked (source in `requirements.in`), so the root `pip install` takes exactly those files,
+  is now hash-locked to the running versions (source in `requirements.in`), so the root `pip install` takes
+  exactly those files,
   and the new code's settings check runs as `nec-ai-attendant`.
 - Caller numbers in the log are masked to the last three digits.
 - GitHub Actions are pinned to commits; dependabot watches actions and pip.
@@ -52,8 +53,9 @@ Security fixes from a code audit. **Before deploying, add `&mode=${ATT_MODE}` to
   `asterisk/extensions_custom.conf.example`).
 - Check `allowed_peers` lists the PBX: an empty list now refuses all calls.
 - Adds the `voice_checks.epoch` column on start.
-- The first update to this version installs the locked package versions, which may differ from the ones
-  installed now.
+- `requirements.txt` pins the package versions the attendant already runs (Python 3.12, Linux x86_64), so
+  this update changes no packages. A roll-back now reinstalls exactly the packages that were installed before
+  the update (`pip freeze`, kept with the backup), not the previous loose requirements.
 
 ## [0.12.2] - 2026-12-07
 

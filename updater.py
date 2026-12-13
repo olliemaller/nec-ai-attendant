@@ -344,6 +344,9 @@ def install(run: Run, name: str, version: str) -> None:
             wait_for_quiet(run)
         run.step("Backing up the current version")
         saved = backup(run, name, comp)
+        pip = comp["dir"] / "venv" / "bin" / "pip"
+        if pip.exists():  # the exact packages installed now, for a roll-back (the old requirements may be loose)
+            (saved / "pip-freeze.txt").write_text(sh(run, str(pip), "freeze").strip() + "\n")
         old_reqs = (comp["dir"] / "requirements.txt").read_text() if (comp["dir"] / "requirements.txt").is_file() \
             else ""
         try:
@@ -365,7 +368,11 @@ def install(run: Run, name: str, version: str) -> None:
             if (saved / "requirements.txt").is_file() and (saved / "requirements.txt").read_text() != \
                     (src / "requirements.txt").read_text():
                 try:
-                    pip_install(run, comp, saved / "requirements.txt")
+                    frozen = saved / "pip-freeze.txt"
+                    if frozen.is_file() and frozen.read_text().strip():
+                        sh(run, str(pip), "install", "-q", "--no-deps", "-r", str(frozen), timeout=1800)
+                    else:
+                        pip_install(run, comp, saved / "requirements.txt")
                 except Failed as pip_exc:
                     run.say(f"pip during roll-back: {pip_exc}")
             subprocess.run(["systemctl", "restart", comp["service"]], check=False)

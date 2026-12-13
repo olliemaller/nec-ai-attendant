@@ -143,7 +143,7 @@ def test_unhealthy_update_is_rolled_back(env, monkeypatch):
     assert status["state"] == "failed" and status["rolled_back"] and "put back" in status["message"]
     assert (env["app"] / "attendant.py").read_text() == "old attendant.py\n"
     pips = [c for c in env["calls"] if str(c[0]).endswith("pip")]
-    assert len(pips) == 2  # new requirements, then the old ones again
+    assert len(pips) == 3  # freeze, new requirements, then the old ones again (freeze was empty)
 
 
 def test_unpack_refuses_odd_files(tmp_path):
@@ -206,3 +206,30 @@ def test_the_engine_settings_check_runs_as_the_service_user(env, monkeypatch, tm
     monkeypatch.setattr(up, "sh", lambda run, *cmd, **kw: seen.append(kw.get("user")))
     up.check_config(None, "engine", up.COMPONENTS["engine"], tmp_path)
     assert seen == ["nec-ai-attendant"]
+
+
+def test_roll_back_puts_back_the_exact_packages_that_were_installed(env, monkeypatch):
+    (env["app"] / "venv" / "bin").mkdir(parents=True)
+    (env["app"] / "venv" / "bin" / "pip").write_text("")
+    files = new_files("0.3.0")
+    files["requirements.txt"] = "numpy==9.9.9 --hash=sha256:00\n"
+    urls = release("0.3.0", files)
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: urls[url])
+    monkeypatch.setattr(up, "healthy", lambda name, version, wait_s=0: False)
+    pips = []
+
+    def sh(run, *cmd, **kw):
+        if str(cmd[0]).endswith("pip"):
+            pips.append(cmd)
+            if cmd[1] == "freeze":
+                return "numpy==2.5.5\nscipy==1.18.1"
+        return ""
+
+    monkeypatch.setattr(up, "sh", sh)
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+    assert up.main() == 1
+    assert pips[0][1] == "freeze" and pips[1][-1].endswith("x/nec-ai-attendant/requirements.txt")
+    back = pips[2]
+    assert "--no-deps" in back and back[-1].endswith("pip-freeze.txt")
+    saved = next(env["backups"].glob("engine-*"))
+    assert (saved / "pip-freeze.txt").read_text() == "numpy==2.5.5\nscipy==1.18.1\n"
