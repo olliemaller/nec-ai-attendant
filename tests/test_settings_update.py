@@ -156,3 +156,20 @@ def test_api_routes(tmp_path):
             assert (await c.post("/api/v1/restart", headers=h)).status == 409
 
     asyncio.run(go())
+
+
+def test_a_live_ava_call_counts_as_busy_until_it_goes_stale(tmp_path):
+    app = app_for(tmp_path)
+    (tmp_path / "updater").mkdir()
+
+    class Skills:  # stands in for the AVA skills server: one call routed, no end-of-call webhook yet
+        calls, tap = {"1.1": at.CallInfo("1.1", caller="0400000000")}, None
+
+    app.skills = Skills()
+    assert app.busy() == 1 and app.status()["active_calls"] == 1
+    with pytest.raises(RuntimeError):
+        app.restart()
+    with pytest.raises(RuntimeError):
+        app.install("engine", "0.3.0")
+    Skills.calls["1.1"].created -= at.AVA_CALL_STALE_S + 1  # its webhook never came: not busy for ever
+    assert app.busy() == 0

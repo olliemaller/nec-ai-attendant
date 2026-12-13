@@ -18,7 +18,7 @@ exten => 900,1,Set(ATT_MODE=enrol)
 [sl2100-cid]
 exten => s,1,Set(ATT_PAI=${PJSIP_HEADER(read,P-Asserted-Identity)})
  same => n,Log(NOTICE,SL2100 caller: From=${PJSIP_HEADER(read,From)} PAI=${ATT_PAI} RPID=${PJSIP_HEADER(read,Remote-Party-ID)})
- same => n,ExecIf($["${ATT_PAI}" != ""]?Set(CALLERID(num)=${CUT(CUT(ATT_PAI,@,1),:,2)}))
+ same => n,ExecIf($["${ATT_PAI}" != ""]?Set(CALLERID(num)=${FILTER(0-9+,${CUT(CUT(ATT_PAI,@,1),:,2)})}))
  same => n,ExecIf($["${ATT_PAI}" = "" & ${REGEX("^[+]?[0-9]{3,15}$" ${CALLERID(name)})}]?Set(CALLERID(num)=${CALLERID(name)}))
  same => n,Log(NOTICE,SL2100 caller number used: ${CALLERID(num)})
  same => n,Return()
@@ -69,6 +69,13 @@ exten => s,1,NoOp(NEC AI attendant for ${CALLERID(num)} mode ${ATT_MODE})
  same => n,Dial(PJSIP/101@nec-sl2100&PJSIP/102@nec-sl2100&PJSIP/103@nec-sl2100&PJSIP/104@nec-sl2100&PJSIP/105@nec-sl2100&PJSIP/106@nec-sl2100&PJSIP/107@nec-sl2100&PJSIP/108@nec-sl2100,60)
  same => n,Hangup()
 ; ---- nec-ai-attendant end ----
+
+; AVA: wherever your dialplan asks the attendant which Agent takes a call, pass the route it came in on.
+; Set ATT_MODE=internal only in the house phones' context (as 900 above) and ATT_MODE=outside on 990.
+; Without mode=internal the attendant treats every call as an outside one, even from a house extension.
+; Add &mode=${ATT_MODE} to the /ava/route URL you already call (keep its Authorization: Bearer header), e.g.
+; Filter the caller ID to digits and URI-encode every value: a raw "103&mode=internal" would add a parameter.
+;  same => n,Set(ROUTE=${CURL(http://192.0.2.10:8097/ava/route?caller=${URIENCODE(${FILTER(0-9+,${CALLERID(num)})})}&uid=${URIENCODE(${UNIQUEID})}&mode=${URIENCODE(${ATT_MODE})})})
 
 [from-sl2100]
 exten => 900,1,Set(ATT_MODE=internal)

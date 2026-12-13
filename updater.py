@@ -4,7 +4,8 @@
 Runs as root, started by nec-ai-attendant-updater.path when the engine writes request.json into STATE. The engine
 and the dashboard never run as root: they can only ask. For each request this:
 
-1. reads and checks the request (component and an x.y.z version, nothing else),
+1. reads and checks the request (component and an x.y.z version, nothing else, never older than the one
+   installed: an old release can bring back old bugs),
 2. downloads that release from GitHub (fixed repositories, HTTPS only) and checks it against the release's
    SHA256SUMS,
 3. backs up the code it is about to replace (and, for the engine, the config and a copy of the database),
@@ -50,6 +51,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "units": ["nec-ai-attendant.service", "systemd/nec-ai-attendant-updater.service",
                   "systemd/nec-ai-attendant-updater.path"],
         "service": "nec-ai-attendant",
+        "version_file": "attendant_store.py",
     },
     "dashboard": {
         "repo": "olliemaller/nec-ai-attendant-dashboard",
@@ -58,6 +60,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
         "dir": Path(os.environ.get("DASH_DIR", "/opt/attendant-dashboard")),
         "files": ["dashboard", "requirements.txt"],
         "service": "attendant-dashboard",
+        "version_file": "dashboard/__init__.py",
     },
 }
 
@@ -135,6 +138,17 @@ def take_request() -> tuple[str, str] | None:
     return comp, ver
 
 
+def installed_version(name: str) -> tuple[int, ...] | None:
+    """The installed x.y.z, or None when it can't be read (nothing installed yet, or a broken install)."""
+    comp = COMPONENTS[name]
+    try:
+        text = (comp["dir"] / comp["version_file"]).read_text()
+    except OSError:
+        return None
+    m = re.search(r'^(?:VERSION|__version__) = "(\d+\.\d+\.\d+)"', text, re.M)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
 # ---- download and check ----------------------------------------------------------------------------------
 def fetch(url: str, limit: int = MAX_DOWNLOAD) -> bytes:
     if not url.startswith("https://"):
@@ -159,6 +173,9 @@ def download(run: Run, comp: dict[str, Any], version: str, workdir: Path) -> Pat
         raise Failed(f"release {version} has no {comp['asset']}")
     if "SHA256SUMS" not in assets:
         raise Failed(f"release {version} has no SHA256SUMS, so it can't be checked: install it by hand")
+    # shortcut: SHA256SUMS comes from the same release, so it catches corruption, not a tampered release (anyone
+    # who can publish one can ship code that runs as root here). Upgrade: sign releases with a key kept off
+    # GitHub (minisign or ssh-keygen -Y sign), pin its public key in this file and verify before unpacking.
     sums = fetch(assets["SHA256SUMS"], 64 * 1024).decode()
     want = next((line.split()[0] for line in sums.splitlines()
                  if line.split() and line.split()[-1].lstrip("*") == comp["asset"]), "")
@@ -257,7 +274,8 @@ def pip_install(run: Run, comp: dict[str, Any], requirements: Path) -> None:
 def check_config(run: Run, name: str, comp: dict[str, Any], code_root: Path) -> None:
     py = str(comp["dir"] / "venv" / "bin" / "python")
     if name == "engine":
-        sh(run, py, str(code_root / "attendant.py"), "--config", str(ENGINE_CONF), "--check-config", cwd=code_root)
+        sh(run, py, str(code_root / "attendant.py"), "--config", str(ENGINE_CONF), "--check-config",
+           user="nec-ai-attendant", cwd=code_root)
     else:
         sh(run, py, "-m", "dashboard", "--config", str(DASH_CONF), "check-config", user="attendant-dashboard",
            cwd=code_root)
@@ -307,6 +325,10 @@ def healthy(name: str, version: str, wait_s: int = 180) -> bool:
 
 def install(run: Run, name: str, version: str) -> None:
     comp = COMPONENTS[name]
+    have = installed_version(name)
+    if have is not None and tuple(int(x) for x in version.split(".")) < have:
+        raise Failed(f"{version} is older than the installed {'.'.join(map(str, have))}: nothing was changed. "
+                     "To go back a version, install it by hand.")
     with tempfile.TemporaryDirectory(prefix="attendant-update-") as tmp:
         work = Path(tmp)
         # The dashboard's settings check runs as its own user, so it must be able to read the unpacked release
@@ -322,6 +344,9 @@ def install(run: Run, name: str, version: str) -> None:
             wait_for_quiet(run)
         run.step("Backing up the current version")
         saved = backup(run, name, comp)
+        pip = comp["dir"] / "venv" / "bin" / "pip"
+        if pip.exists():  # the exact packages installed now, for a roll-back (the old requirements may be loose)
+            (saved / "pip-freeze.txt").write_text(sh(run, str(pip), "freeze").strip() + "\n")
         old_reqs = (comp["dir"] / "requirements.txt").read_text() if (comp["dir"] / "requirements.txt").is_file() \
             else ""
         try:
@@ -343,7 +368,11 @@ def install(run: Run, name: str, version: str) -> None:
             if (saved / "requirements.txt").is_file() and (saved / "requirements.txt").read_text() != \
                     (src / "requirements.txt").read_text():
                 try:
-                    pip_install(run, comp, saved / "requirements.txt")
+                    frozen = saved / "pip-freeze.txt"
+                    if frozen.is_file() and frozen.read_text().strip():
+                        sh(run, str(pip), "install", "-q", "--no-deps", "-r", str(frozen), timeout=1800)
+                    else:
+                        pip_install(run, comp, saved / "requirements.txt")
                 except Failed as pip_exc:
                     run.say(f"pip during roll-back: {pip_exc}")
             subprocess.run(["systemctl", "restart", comp["service"]], check=False)

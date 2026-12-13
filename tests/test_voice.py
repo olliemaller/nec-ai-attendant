@@ -39,6 +39,16 @@ def test_challenge_phrase_and_check():
     assert not vid.challenge_ok("green teapot nine three five three", "green tractor nine three five three")
     assert not vid.challenge_ok("green teapot nine three five three", "Green T-pop 935")
     assert not vid.challenge_ok("green teapot nine three five three", "Green T-pop 9354")
+    # run together by speech recognition (a real call): words glued, digits glued to the last word
+    assert vid.challenge_ok("brown dolphin nine seven five six", "browndolphin9756")
+    assert vid.challenge_ok("brown dolphin nine seven five six", "Brown dolphin9756.")
+    assert not vid.challenge_ok("brown dolphin nine seven five six", "browndolphin9757")
+    assert not vid.challenge_ok("brown dolphin nine seven five six", "bluedolphin9756")
+    # "red" heard as "head" (a real call); a different colour is still refused
+    assert vid.challenge_ok("red kangaroo four five zero nine", "head kangaroo 4509.")
+    assert not vid.challenge_ok("red kangaroo four five zero nine", "green kangaroo 4509.")
+    assert not vid.challenge_ok("red kangaroo four five zero nine", "head kangaroo 4508.")
+    assert not vid._sounds_like("pink", "nine")  # a spoken digit never stands in for a colour or object
     for p in (vid.challenge_phrase() for _ in range(200)):
         d = p.split()[2:]
         assert all(a != b for a, b in zip(d, d[1:])), p
@@ -819,3 +829,44 @@ def test_phone_house_control_is_published(tmp_path):
     assert len(alerts) == 1 and alerts[0]["kind"] == "house_control" and alerts[0]["caller"] == "***000"
     assert alerts[0]["action"] == "turn on the lights" and alerts[0]["person"] == "Alex"
     assert set(alerts[0]) == {"kind", "person", "call_id", "caller", "action", "time"}
+
+
+def test_a_daily_cap_on_failed_checks_until_unlocked(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=3, voice_daily_max_fails=6)
+    for hours_ago in (20, 15, 10, 6, 3):  # under the hourly limit every hour
+        app.store.log_voice_check("c1", "Alex", "pin", None, False, "wrong PIN")
+        app.store.db.execute("UPDATE voice_checks SET epoch = ? WHERE id = (SELECT MAX(id) FROM voice_checks)",
+                             (time.time() - hours_ago * 3600,))
+    assert not app.voice.locked("Alex", "pin")
+    app.store.log_voice_check("c2", "Alex", "pin", None, False, "wrong PIN")
+    assert app.voice.locked("Alex", "pin")  # six today: only the dashboard's unlock (or tomorrow) lets them in
+    app.store.unlock("Alex")
+    assert not app.voice.locked("Alex", "pin")
+
+
+def test_the_lockout_window_counts_by_the_clock_not_local_time_text(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=2)
+    for _ in range(2):
+        app.store.log_voice_check("c1", "Alex", "pin", None, False, "wrong PIN")
+    # A daylight-saving change can make a recent local time sort before the cut-off as text.
+    app.store.db.execute("UPDATE voice_checks SET time = '2000-01-01T00:00:00+11:00'")
+    assert app.voice.locked("Alex", "pin")
+
+
+def test_a_lockout_reached_while_typing_the_pin_stops_the_check(tmp_path):
+    app = make_voice_app(tmp_path, voice_max_fails=2)
+    enrol_alex(app, pin="4729")
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex", call_id="c1")
+    s = session_for(app, info)
+    Script(s, [])
+
+    async def listen(timeout):
+        for _ in range(2):  # other calls use up Alex's PIN tries meanwhile
+            app.store.log_voice_check("c9", "Alex", "pin", None, False, "wrong PIN")
+        s.digits.extend(list("4729#"))
+        await asyncio.sleep(0)
+        return None
+
+    s.listen = listen
+    note = asyncio.run(s.pin_check(info, "turn on the lights", ""))
+    assert not info.pin_ok and "too many" in note

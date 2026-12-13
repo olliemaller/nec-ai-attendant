@@ -143,7 +143,7 @@ def test_unhealthy_update_is_rolled_back(env, monkeypatch):
     assert status["state"] == "failed" and status["rolled_back"] and "put back" in status["message"]
     assert (env["app"] / "attendant.py").read_text() == "old attendant.py\n"
     pips = [c for c in env["calls"] if str(c[0]).endswith("pip")]
-    assert len(pips) == 2  # new requirements, then the old ones again
+    assert len(pips) == 3  # freeze, new requirements, then the old ones again (freeze was empty)
 
 
 def test_unpack_refuses_odd_files(tmp_path):
@@ -187,3 +187,49 @@ def test_unpacked_release_is_readable_by_the_service_users(tmp_path):
     assert (tmp_path / "x" / "dashboard").stat().st_mode & 0o777 == 0o755
     assert (tmp_path / "x" / "dashboard" / "app.py").stat().st_mode & 0o777 == 0o644
     assert (tmp_path / "x" / "install.sh").stat().st_mode & 0o777 == 0o755
+
+
+def test_older_versions_are_refused(env, monkeypatch):
+    (env["app"] / "attendant_store.py").write_text('VERSION = "0.12.2"\n')
+    fetched = []
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: fetched.append(url))
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.9.10"}))
+    assert up.main() == 1
+    status = json.loads((env["state"] / "status.json").read_text())
+    assert status["state"] == "failed" and "older" in status["message"] and fetched == []
+    assert up.installed_version("engine") == (0, 12, 2)
+    assert up.installed_version("dashboard") is None  # not installed here: nothing to compare with
+
+
+def test_the_engine_settings_check_runs_as_the_service_user(env, monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(up, "sh", lambda run, *cmd, **kw: seen.append(kw.get("user")))
+    up.check_config(None, "engine", up.COMPONENTS["engine"], tmp_path)
+    assert seen == ["nec-ai-attendant"]
+
+
+def test_roll_back_puts_back_the_exact_packages_that_were_installed(env, monkeypatch):
+    (env["app"] / "venv" / "bin").mkdir(parents=True)
+    (env["app"] / "venv" / "bin" / "pip").write_text("")
+    files = new_files("0.3.0")
+    files["requirements.txt"] = "numpy==9.9.9 --hash=sha256:00\n"
+    urls = release("0.3.0", files)
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: urls[url])
+    monkeypatch.setattr(up, "healthy", lambda name, version, wait_s=0: False)
+    pips = []
+
+    def sh(run, *cmd, **kw):
+        if str(cmd[0]).endswith("pip"):
+            pips.append(cmd)
+            if cmd[1] == "freeze":
+                return "numpy==2.5.5\nscipy==1.18.1"
+        return ""
+
+    monkeypatch.setattr(up, "sh", sh)
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+    assert up.main() == 1
+    assert pips[0][1] == "freeze" and pips[1][-1].endswith("x/nec-ai-attendant/requirements.txt")
+    back = pips[2]
+    assert "--no-deps" in back and back[-1].endswith("pip-freeze.txt")
+    saved = next(env["backups"].glob("engine-*"))
+    assert (saved / "pip-freeze.txt").read_text() == "numpy==2.5.5\nscipy==1.18.1\n"

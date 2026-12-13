@@ -34,6 +34,7 @@ import uuid as uuidlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -132,6 +133,7 @@ DEFAULTS: dict[str, Any] = {
     "voice_enrol_minutes": 3,  # how long an Enrol press in the dashboard waits for the person's call
     "voice_enrol_dial": "900",  # what they dial from their own house phone to enrol
     "voice_max_fails": 3,  # failed voice or PIN checks per person in an hour before checks stop for that hour
+    "voice_daily_max_fails": 6,  # ... and in a day: then they stop until the dashboard unlocks (or a day passes)
     "voice_margin": 0.05,  # the caller must sound this much closer to the person than to anyone else enrolled
     "voice_answer_within": 3.5,  # seconds to start saying the challenge: a recording takes longer to line up
     "pin_spoken": False,  # PINs are typed on the keypad; True also accepts one said aloud (anyone nearby hears it)
@@ -481,7 +483,7 @@ def config_problems(cfg: Config) -> list[str]:
                 "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
                 "silence_end_ms", "min_speech_ms", "max_utterance_ms", "echo_tail_ms", "barge_min_ms",
                 "stt_early_ms", "turn_extend_ms", "voice_answer_start_within", "voice_challenge_rounds",
-                "approval_timeout",
+                "approval_timeout", "voice_daily_max_fails",
                 "barge_echo_margin",
                 "tts_gap_ms", "greeting_lead_ms", "retention_days", "api_port", "audiosocket_port", "agi_port"):
         value = cfg.get(key)
@@ -2802,7 +2804,8 @@ class CallSession:
             return
         if info.blocked:
             # Refused before the AI says anything: blocklisted, too many calls this hour, or every line busy.
-            LOG.warning("[%s] call from %s refused: %s", info.uuid[:8], info.caller or "withheld", info.blocked)
+            LOG.warning("[%s] call from %s refused: %s", info.uuid[:8], mask_number(info.caller) or "withheld",
+                        info.blocked)
             info.flags.append(f"refused_{info.blocked}")
             await self.say(cfg.busy_goodbye if info.blocked == "busy" else cfg.blocked_goodbye, barge=False)
             info.action = "hangup"
@@ -3063,6 +3066,8 @@ class CallSession:
                 pin = spoken_digits(text)
                 break
         self.digits.clear()
+        if voice.locked(person, "pin"):  # tries used up (on another call) while this one was typing
+            return "there have been too many PIN tries: don't check it now. Don't control anything. They can try later."
         passed = bool(pin) and check_pin(pin, stored)
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
                               ("no PIN given" if not pin else "wrong PIN"))
@@ -3149,7 +3154,7 @@ class CallSession:
             return
         info.session = True
         self.info = info
-        LOG.info("[%s] call from %s (allowlisted %s, note %r)", uid[:8], info.caller or "withheld",
+        LOG.info("[%s] call from %s (allowlisted %s, note %r)", uid[:8], mask_number(info.caller) or "withheld",
                  info.allowlisted, info.note)
         self.app.call_started(info)
         self._load_profile(info)
@@ -3434,7 +3439,9 @@ def check_failed(app: Any, info: CallInfo, person: str, kind: str, action: str =
     """After a failed voice or PIN check is logged: alert a wrong PIN, and the failure that starts a lockout."""
     if kind == "pin":
         security_alert(app, info, "pin_failed", person, action)
-    if app.store.failed_checks_since(person, kind, time.time() - 3600) == int(app.cfg.voice_max_fails):
+    now, store = time.time(), app.store
+    if (store.failed_checks_since(person, kind, now - 3600) == int(app.cfg.voice_max_fails)
+            or store.failed_checks_since(person, kind, now - 86400) == int(app.cfg.voice_daily_max_fails)):
         security_alert(app, info, "lockout", person, kind)
 
 
@@ -3472,7 +3479,9 @@ class VoiceControl:
         return bool(self.store.pin_hash(person))
 
     def locked(self, person: str, kind: str) -> bool:
-        return self.store.failed_checks_since(person, kind, time.time() - 3600) >= int(self.cfg.voice_max_fails)
+        now, store = time.time(), self.store
+        return (store.failed_checks_since(person, kind, now - 3600) >= int(self.cfg.voice_max_fails)
+                or store.failed_checks_since(person, kind, now - 86400) >= int(self.cfg.voice_daily_max_fails))
 
     async def embed(self, pcm: bytes) -> Any:
         return await asyncio.get_running_loop().run_in_executor(None, self.model.embed, pcm)
@@ -3670,7 +3679,7 @@ class App:
             await asyncio.sleep(self.seconds_to_review())
             if not self.cfg.get("learn_lessons", True):
                 continue
-            while self.guard.active:       # never compete with a live call for the model
+            while self.busy():       # never compete with a live call for the model
                 await asyncio.sleep(60)
             try:
                 await self.review_now()
@@ -3686,9 +3695,7 @@ class App:
         self.recent[info.uuid] = (now, info, list(history))
 
     def _peer_ok(self, writer: asyncio.StreamWriter) -> bool:
-        allowed = self.cfg.get("allowed_peers") or []
-        if not allowed:
-            return True
+        allowed = self.cfg.get("allowed_peers") or []  # empty refuses everyone: FastAGI has no other auth
         peer = writer.get_extra_info("peername")
         host = str(peer[0]).removeprefix("::ffff:") if peer else ""
         if host in allowed or (host == "127.0.0.1" and self.testing is not None):
@@ -3805,7 +3812,7 @@ class App:
         cfg = self.cfg
         return {
             "version": VERSION, "uptime_s": round(time.time() - self.started),
-            "answering_outside": bool(cfg.answering_outside), "active_calls": self.guard.active,
+            "answering_outside": bool(cfg.answering_outside), "active_calls": self.busy(),
             "models": {"stt": f"faster-whisper {cfg.whisper_model} on {getattr(self.stt, 'device', '?')}",
                        "tts": f"{getattr(self.tts, 'engine', cfg.tts_engine)} {cfg.kokoro_voice}",
                        "llm": cfg.llm_model},
@@ -3814,6 +3821,15 @@ class App:
             "updater": self.updater_dir() is not None,
             "skills": self.skills_status(),
         }
+
+    def busy(self) -> int:
+        """Live calls of both kinds: answered here (AudioSocket) and AVA's (routed, end-of-call webhook not yet in).
+        An AVA call older than AVA_CALL_STALE_S stops counting, so a missed webhook can't block updates for ever."""
+        cutoff = time.time() - AVA_CALL_STALE_S
+        # Blocked calls are hung up and voice set-up calls are answered here (guard.active): AVA never talks to them.
+        ava = 0 if self.skills is None else sum(i.created > cutoff and not i.blocked and "voice_setup" not in i.flags
+                                                for i in list(self.skills.calls.values()))
+        return self.guard.active + ava
 
     def skills_status(self) -> dict[str, Any] | None:
         """Skills for AVA: None when off; otherwise its port, AVA calls open now and whether voice ID/PIN can run."""
@@ -3841,7 +3857,7 @@ class App:
             raise RuntimeError("the speech models aren't loaded")
         if self.testing is not None:
             raise RuntimeError("a test call is already running")
-        if self.guard.active:
+        if self.busy():
             raise RuntimeError("a call is in progress: try again when it has finished")
         directory = self.cfg.directory
         if caller == "internal":
@@ -3966,7 +3982,7 @@ class App:
 
     def restart(self) -> None:
         """Exits so systemd starts the engine again (Restart=always); refused while a call is in progress."""
-        if self.guard.active:
+        if self.busy():
             raise RuntimeError("a call is in progress: try again when it has finished")
         LOG.info("restart asked for from the dashboard")
         asyncio.get_running_loop().call_later(0.5, os._exit, 75)
@@ -3997,7 +4013,7 @@ class App:
         status = self.install_status()
         if status.get("state") in ("queued", "running"):
             raise RuntimeError("an update is already being installed")
-        if component == "engine" and self.guard.active:
+        if component == "engine" and self.busy():
             raise RuntimeError("a call is in progress: try again when it has finished")
         d = self.updater_dir()
         tmp = d / "request.json.tmp"
@@ -4550,7 +4566,8 @@ class App:
                 mode = "internal" if args[4] == "internal" else "outside"
                 if mode == "internal" and self.cfg.internal_requires_directory and caller not in self.cfg.directory:
                     # House control is only for the house phones themselves, whatever route the call took.
-                    LOG.warning("internal-mode call from %r is not a house extension: treated as outside", args[1])
+                    LOG.warning("internal-mode call from %r is not a house extension: treated as outside",
+                                mask_number(args[1]))
                     mode = "outside"
                 note = args[3] if re.fullmatch(r"(transfer_failed(:[0-9A-Za-z-]{1,64})?)?", args[3]) else ""
                 call_id = args[5].strip()
@@ -4596,6 +4613,9 @@ class App:
             await asyncio.start_server(self.handle_agi, host, agi_port),
         ]
         LOG.info("listening: AudioSocket %s:%d, FastAGI %s:%d", host, audio_port, host, agi_port)
+        if not self.cfg.get("allowed_peers"):
+            LOG.error("allowed_peers is empty: every AudioSocket and FastAGI connection is refused. "
+                      "Set it to the PBX's address.")
         return servers
 
 
@@ -4605,6 +4625,7 @@ SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "ann
                "verify_caller", "voice_result", "pin_result", "approval_result")
 HANDOFF_AGENTS = ("concierge", "house_control")  # Agents a call can be handed to mid-call (ava_agents keys)
 HANDOFF_WITHIN = 1800  # seconds: a handover must come from a call that started this recently
+AVA_CALL_STALE_S = 3600  # an AVA call this old whose end-of-call webhook never came no longer counts as live
 VOICE_RESULT_TOOL = {"type": "function", "function": {
     "name": "voice_result",
     "description": "After the caller has repeated the voice-check words, get the result of the voice check.",
@@ -4645,9 +4666,11 @@ class Skills:
         self.tap: AriTap | None = None
 
     # ---- who is calling ------------------------------------------------------------------------------------
-    def classify(self, caller_raw: Any, uid: str) -> CallInfo:
+    def classify(self, caller_raw: Any, uid: str, mode: str = "") -> CallInfo:
+        """mode is the route the dialplan says the call came in on. A house phone needs both that route and a
+        directory number: caller ID alone can be spoofed or copied from the caller's name. No mode = outside."""
         caller = phone_number(caller_raw)
-        internal = bool(caller) and caller in self.cfg.directory
+        internal = mode == "internal" and bool(caller) and caller in self.cfg.directory
         allowlisted = bool(caller) and caller in self.app.numbers("allow")
         info = CallInfo(uid, caller=caller, allowlisted=allowlisted, mode="internal" if internal else "outside",
                         call_id=uid)
@@ -4677,31 +4700,34 @@ class Skills:
         prev = self.calls.get(from_uid) or self.recent.get(from_uid) if from_uid else None
         if info.mode == "internal":
             return prev if prev is not None and prev.caller == info.caller else info
-        if (prev is None or not info.caller or prev.caller != info.caller or not prev.voice_person
-                or time.time() - prev.created > HANDOFF_WITHIN):
+        if (prev is None or not info.caller or prev.caller != info.caller
+                or not (prev.voice_person or prev.mode == "internal") or time.time() - prev.created > HANDOFF_WITHIN):
             return None
         return prev
 
-    def route(self, caller_raw: Any, uid: str, agent: str = "", from_uid: str = "") -> str:
+    def route(self, caller_raw: Any, uid: str, agent: str = "", from_uid: str = "", mode: str = "") -> str:
         """Called by the dialplan before AVA answers: which Agent takes this call ('block' = hang up).
+        mode: the dialplan's route ('internal' only from the house phones' context; anything else is outside).
         agent/from_uid: a handover from the call from_uid to that Agent, given only when allowed."""
         uid = self._uid(uid)
         if not uid:
             return agent_safe(self.cfg)
-        info = self.classify(caller_raw, uid)
+        info = self.classify(caller_raw, uid, str(mode or ""))
         want = str(agent or "")
         prev = self.handoff_from(info, want, self._uid(from_uid)) if want else None
         if prev is not None:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
             info.verified_by, info.approvals = prev.verified_by, prev.approvals
+            info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
             info.flags.append(f"handoff:{want}")
             # reception: back to the caller's usual Agent, still verified.
             agent = self.agent_for(info) if want == "reception" else {
                 **DEFAULTS["ava_agents"], **(self.cfg.get("ava_agents") or {})}[want]
         else:
             if want and want != "reception":
-                LOG.warning("[ava %s] handover to %s refused for %s", uid, want, info.caller or "withheld")
+                LOG.warning("[ava %s] handover to %s refused for %s", uid, want,
+                            mask_number(info.caller) or "withheld")
                 info.flags.append(f"handoff_refused:{want}")
             info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
             agent = self.agent_for(info)
@@ -4717,7 +4743,7 @@ class Skills:
         self.app.call_started(info)
         if info.blocked:
             info.flags.append(f"blocked:{info.blocked}")
-        LOG.info("[ava %s] call from %s: %s", uid, info.caller or "withheld", agent)
+        LOG.info("[ava %s] call from %s: %s", uid, mask_number(info.caller) or "withheld", agent)
         return agent
 
     @staticmethod
@@ -4929,6 +4955,9 @@ class Skills:
         then = check["then"]
         verify = then.get("then") == "verify"  # a PIN instead of a near-miss voice: the person being checked
         person = str(then.get("person") or "") if verify else info.voice_person
+        if person and self.app.voice.locked(person, "pin"):  # tries used up (on another call) since pin_start
+            return {"ok": False, "error": "there have been too many PIN tries: don't check it now. "
+                                          "Don't read messages or control anything."}
         store = self.app.store
         passed = bool(pin) and bool(person) and check_pin(pin, store.pin_hash(person) or "")
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
@@ -5033,7 +5062,7 @@ class Skills:
             return  # the AI offering a message, or the caller asking to hear theirs, isn't a message to keep
         info.heard = said  # the attendant's own guards check the model's fields against these words
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
-            if not self.calls and not self.app.guard.active:
+            if not self.app.busy():
                 break
             await asyncio.sleep(5)
         try:
@@ -5096,7 +5125,14 @@ class Skills:
 
         async def route(request: Any) -> Any:
             q = request.query
-            return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", "")))
+            # A dialplan that pastes caller ID into the URL raw lets "103&mode=internal" add a parameter: refuse
+            # repeats and a caller that isn't a plain number, and treat the call as outside with no handover.
+            if any(len(q.getall(k)) > 1 for k in q) or not re.fullmatch(r"\+?\d{0,15}", q.get("caller", "")):
+                LOG.warning("/ava/route with a repeated parameter or a caller ID that isn't a number: outside")
+                uid = q.get("uid") if len(q.getall("uid", [])) == 1 else ""
+                return web.Response(text=self.route(q.get("caller"), uid))
+            return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", ""),
+                                                q.get("mode", "")))
 
         async def briefing(request: Any) -> Any:
             return web.json_response({"briefing": await self.briefing(request.query.get("uid"))})
@@ -5168,10 +5204,17 @@ def ulaw_to_pcm(data: bytes) -> np.ndarray:
 
 
 class _Rtp(asyncio.DatagramProtocol):
-    def __init__(self, sink: list[tuple[float, np.ndarray]]) -> None:
-        self.sink = sink
+    def __init__(self, sink: list[tuple[float, np.ndarray]], sources: set[str]) -> None:
+        self.sink, self.sources = sink, sources  # only the PBX's addresses: nobody else may put audio in
+        self.dropped, self.logged = 0, 0.0
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
+        if (host := str(addr[0]).removeprefix("::ffff:")) not in self.sources:
+            self.dropped += 1
+            if time.monotonic() - self.logged > 10:  # at most one line every 10 s
+                self.logged = time.monotonic()
+                LOG.warning("voice check audio from %s dropped: not the PBX (%d so far)", host, self.dropped)
+            return
         if len(data) > 12 and len(self.sink) < 60 * 50:  # at most a minute of 20 ms packets
             self.sink.append((time.monotonic(), ulaw_to_pcm(data[12 + 4 * (data[0] & 0x0F):])))
 
@@ -5301,10 +5344,13 @@ class AriTap:
         listening.echo_s = int(self.cfg.get("echo_tail_ms", 350)) / 1000
         loop = asyncio.get_running_loop()
         try:
+            # The externalMedia RTP comes from the PBX, the host in ari_url.
+            pbx = {str(a[4][0]) for a in await loop.getaddrinfo(urlsplit(self.url).hostname, None)}
             for spy, sink in (("in", listening.caller), ("out", listening.heard)):
                 port = self.free.pop(0)
                 listening.ports.append(port)
-                transport, _ = await loop.create_datagram_endpoint(lambda s=sink: _Rtp(s), local_addr=("0.0.0.0", port))
+                transport, _ = await loop.create_datagram_endpoint(lambda s=sink: _Rtp(s, pbx),
+                                                                   local_addr=("0.0.0.0", port))
                 listening.transports.append(transport)
                 snoop = await self._req("POST", f"/channels/{call_id}/snoop", spy=spy, app=self.app_name)
                 listening.made.append(("channels", snoop["id"]))

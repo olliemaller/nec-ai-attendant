@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid as uuidlib
 
 import numpy as np
@@ -646,6 +647,26 @@ def test_peers_outside_the_allowlist_are_refused():
 
     data, calls = asyncio.run(go())
     assert data == b"" and "x" not in calls
+
+
+def test_an_empty_peer_list_refuses_everyone(caplog):
+    async def go():
+        app, _ = make_app([], [])
+        app.cfg["allowed_peers"] = []
+        await app.start("127.0.0.1", 29902, 29903)
+        r, w = await asyncio.open_connection("127.0.0.1", 29903)
+        w.write(b"agi_network_script: start\nagi_arg_1: x\n\n")
+        await w.drain()
+        try:
+            data = await asyncio.wait_for(r.read(), timeout=2)
+        except ConnectionResetError:
+            data = b""
+        w.close()
+        return data, app.calls
+
+    data, calls = asyncio.run(go())
+    assert data == b"" and "x" not in calls
+    assert "allowed_peers is empty" in caplog.text  # said loudly at start, not only per refused call
 
 
 def test_tts_failure_skips_the_sentence_not_the_call():
@@ -2251,3 +2272,59 @@ def test_keepalive_stays_out_of_the_echo_measurement():
 
     idle, played, win = asyncio.run(go())
     assert idle >= 2 and played == 20 and win == 20  # no silence slipped into the reply or into out_win
+
+
+def test_retention_also_removes_recordings_and_voice_checks(tmp_path):
+    from attendant_store import Store
+
+    store = Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
+    (tmp_path / "rec").mkdir()
+    old, new = time.time() - 100 * 86400, time.time()
+    for call_id, epoch in (("1764300000.1", old), ("1764300000.2", new)):
+        store.call_started(call_id, "0400000000", "outside", False, epoch=epoch)
+        store.call_ended(call_id, "hangup")
+        (tmp_path / "rec" / f"{call_id}.wav").write_bytes(b"RIFF0000WAVE")
+        store.log_voice_check(call_id, "Sam", "voice", 0.5, True, "ok")
+        store.db.execute("UPDATE voice_checks SET epoch = ? WHERE call_id = ?", (epoch, call_id))
+    assert store.purge(90) == 1
+    assert not (tmp_path / "rec" / "1764300000.1.wav").exists()
+    assert (tmp_path / "rec" / "1764300000.2.wav").exists()
+    assert [c["call_id"] for c in store.voice_checks()] == ["1764300000.2"]
+
+
+def test_the_database_records_its_schema_version(tmp_path, caplog):
+    import sqlite3
+
+    from attendant_store import SCHEMA_VERSION, Store
+
+    Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
+    with sqlite3.connect(tmp_path / "a.db") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")  # a newer version wrote it, then a roll-back
+    Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
+    assert "from a newer version" in caplog.text
+
+
+def test_one_stuck_recording_doesnt_stop_the_purge(tmp_path, monkeypatch, caplog):
+    from pathlib import Path
+
+    from attendant_store import Store
+
+    store = Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
+    (tmp_path / "rec").mkdir()
+    old = time.time() - 100 * 86400
+    for call_id in ("1764300000.1", "1764300000.2"):
+        store.call_started(call_id, "0400000000", "outside", False, epoch=old)
+        store.call_ended(call_id, "hangup")
+        (tmp_path / "rec" / f"{call_id}.wav").write_bytes(b"RIFF0000WAVE")
+    real = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self.name == "1764300000.1.wav":
+            raise PermissionError("read-only")
+        return real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert store.purge(90) == 2
+    assert not (tmp_path / "rec" / "1764300000.2.wav").exists()
+    assert "1764300000.1.wav" in caplog.text
