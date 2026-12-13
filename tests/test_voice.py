@@ -250,7 +250,7 @@ class Script:
     def __init__(self, session, answers):
         self.said, self.answers = [], list(answers)
 
-        async def say(text, barge=True, tail=True):
+        async def say(text, barge=True, tail=True, speed=None):
             self.said.append(text)
             return False
 
@@ -272,6 +272,24 @@ def session_for(app, info):
     session = at.CallSession(app, None, None)
     session.info = info
     return session
+
+
+def test_an_answer_the_system_missed_isnt_a_failed_attempt(tmp_path, monkeypatch):
+    # Audio came but no words were recognised: logged as "nothing heard", left out of the lockout count.
+    app = make_voice_app(tmp_path, voice_max_fails=1)
+    enrol_alex(app)
+    monkeypatch.setattr(vid, "challenge_phrase", lambda rng=None: "purple wombat seven four")
+
+    async def embed_me(pcm):
+        return ME
+
+    app.voice.embed = embed_me
+    info = at.CallInfo("u1", caller="0491570157", mode="outside", call_id="c1")
+    s = session_for(app, info)
+    Script(s, ["", ""])
+    asyncio.run(s.voice_check(info, "Alex"))
+    assert info.voice_person == "" and {c["detail"] for c in app.store.voice_checks()} == {at.NOTHING_HEARD}
+    assert not app.voice.locked("Alex", "voice")
 
 
 def test_voice_check_passes_and_fails(tmp_path, monkeypatch):
@@ -304,7 +322,7 @@ def test_voice_check_passes_and_fails(tmp_path, monkeypatch):
     sc = Script(s3, ["purple wombat", "orange kangaroo"])  # wrong words twice: two goes, then no
     app.voice.embed = embed_me
     note = asyncio.run(s3.voice_check(info3, "Alex"))
-    assert info3.voice_person == "" and len(sc.said) == 2
+    assert info3.voice_person == "" and len(sc.said) == 4  # two goes, each a lead plus the slow words
     checks = app.store.voice_checks()
     assert [c["passed"] for c in checks][:3] == [False, False, False]
     assert {c["detail"] for c in checks} >= {"ok", "voice didn't match", "wrong words"}
@@ -740,13 +758,30 @@ def test_pin_only_is_refused_house_and_messages(tmp_path):
     enrol_alex(app, pin="4729")
     app.store.save_voiceprint("Sam", SOMEONE_ELSE.tolist(), "test.onnx", 6, 0.9)
     info = at.CallInfo("u1", caller="0400000000", mode="outside", voice_person="Alex", pin_ok=True,
-                       verified_by="pin", allowlisted=True)
+                       verified_by="pin")  # not allowlisted: see the next test
     for name, args in (("house_control", {"request": "turn on the lights"}), ("read_messages", {})):
         res, _ = tool(app, info, name, args)
         assert res["ok"] is False and "voice match as well as your PIN" in res["error"] and not info.pending
     # The voice check can be tried again, and only for the person the PIN confirmed.
     res, _ = tool(app, info, "verify_caller", {"person": "Sam"})
     assert res["ok"] and info.pending == "verify" and info.pending_args == {"person": "Alex"}
+
+
+def test_an_allowlisted_number_and_the_pin_need_no_voice_match(tmp_path):
+    # The caller's own phone plus their PIN is already two checks: voice_two_factor doesn't ask for a voice too.
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="4729")
+    sent = []
+
+    async def converse(info, request, home=""):
+        sent.append(request)
+        return {"ok": True, "result": "Done."}
+
+    app.ha_converse = converse
+    info = at.CallInfo("u1", caller="0491570156", mode="outside", voice_person="Alex", pin_ok=True,
+                       verified_by="pin", allowlisted=True)
+    assert at.needs_voice_too(app.cfg, info, "house") == ""
+    assert tool(app, info, "house_control", {"request": "turn on the lights"})[0]["ok"] and sent
 
 
 def test_pin_only_is_refused_who_is_home_but_not_other_look_ups(tmp_path):
@@ -760,7 +795,7 @@ def test_pin_only_is_refused_who_is_home_but_not_other_look_ups(tmp_path):
 
     app.look_up = look_up
     info = at.CallInfo("u1", caller="0400000000", mode="outside", voice_person="Alex", pin_ok=True,
-                       verified_by="pin", allowlisted=True)
+                       verified_by="pin")
     res, _ = tool(app, info, "look_up", {"topic": "who_is_home"})
     assert res["ok"] is False and "voice match as well as your PIN" in res["error"] and not asked
     assert tool(app, info, "look_up", {"topic": "weather"})[0]["ok"] and asked == ["weather"]

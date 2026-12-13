@@ -231,7 +231,7 @@ class FakeListening:
 
 class FakeTap:
     def __init__(self, *answers):
-        self.answers, self.stopped, self.listened = list(answers), 0, []
+        self.answers, self.stopped, self.listened, self.by_channel = list(answers), 0, [], {}
 
     async def listen(self, call_id, digits=False):
         self.listened.append((call_id, digits))
@@ -291,7 +291,9 @@ def test_voice_check_fails_closed(tmp_path, monkeypatch):
     failed = run(skills.call_tool("voice_result", {}, m))
     assert failed["ok"] is False and "failed" in failed["status"]  # right words, wrong voice: no second go
     assert skills.calls["9.1"].voice_person == "" and ("voice_failed", {"person": "Alex"}) in events
-    assert run(skills.call_tool("voice_result", {}, m))["ok"] is False  # nothing running any more
+    # voice_result with no check running (the model skipped verify_caller) starts the real check, with our words
+    again = run(skills.call_tool("voice_result", {}, m))
+    assert again["ok"] and skills.checks["9.1"]["kind"] == "voice" and again["say"].startswith("Let's try different")
     assert run(skills.call_tool("read_messages", {}, m))["ok"] is False
 
 
@@ -321,16 +323,37 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
     assert skills.tap.stopped == stopped + 1 and "10.1" not in skills.checks
 
 
-def test_the_challenge_is_said_slowly_twice(tmp_path, monkeypatch):
+def test_the_challenge_is_said_slowly_once(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     voice_ready(skills, monkeypatch, [])
     monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor one one two nine")
     skills.tap = FakeTap()
     skills.route("0400000000", "16.1")
     started = run(skills.call_tool("verify_caller", {"person": "Alex"}, meta("16.1", caller="0400000000")))
-    words = "golden, tractor, one, one, two, nine"
+    words = "golden. tractor. one. one. two. nine"
     assert started["speak"] == started["say"] == (
-        f"To check it's you, please say these words after me. {words}. Once more: {words}.")
+        f"To check it's you, please say these words after me, with the numbers one at a time. {words}.")
+
+
+def test_an_allowlisted_number_confirms_with_the_pin_alone(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    import voiceid
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    skills.route("0491570100", "19.1")
+    voice_ready(skills, monkeypatch, [])  # no spoken words: judge_voice is never asked
+    skills.tap = FakeTap("2468")
+    m = meta("19.1", "It's Alex.", caller="0491570100")
+    asked = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert asked["ok"] and asked["say"].startswith("Please type your PIN") and skills.tap.listened == [("19.1", True)]
+    done = run(skills.call_tool("pin_result", {}, m))
+    assert done["ok"] and "confirmed by their PIN" in done["status"]
+    assert skills.calls["19.1"].voice_person == "Alex" and skills.calls["19.1"].verified_by == "pin"
+    # Not allowlisted: the spoken words as before.
+    skills.tap = FakeTap()
+    skills.route("0491570156", "19.2")
+    words = run(skills.call_tool("verify_caller", {"person": "Alex"}, meta("19.2", "It's Alex.")))
+    assert words["ok"] and "say these words" in words["say"]
 
 
 def test_ava_asking_again_gets_the_running_check(tmp_path, monkeypatch):
@@ -495,6 +518,36 @@ def test_the_prompt_isnt_over_at_a_pause_between_words():
         lst.caller += [(t0 + 2.5 + i * 0.02, loud) for i in range(40)]  # the caller answers 0.5 s later
         pcm, started = await task
         assert 0.4 < started < 0.6 and len(pcm) >= 40 * 320
+    run(go())
+
+
+def test_a_filler_after_the_answer_isnt_the_end_of_the_prompt():
+    """AVA says "One moment." while it works out its next step, after the caller has answered: the prompt is the
+    long stretch of speech, so the answer before that filler still counts (a real call failed every check)."""
+    async def go():
+        lst = at.Listening("1.4", 500)
+        loud = at.np.full(160, 4000, at.np.int16)
+        t0 = at.time.monotonic() - 12
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(300)]  # the challenge: 6 s
+        lst.caller += [(t0 + 6.5 + i * 0.02, loud) for i in range(100)]  # answered 0.5 s later, for 2 s
+        lst.heard += [(t0 + 10.0 + i * 0.02, loud) for i in range(50)]  # then a 1 s filler
+        pcm, started = await asyncio.wait_for(lst.answer(t0, 3.5), 1.0)
+        assert 0.4 < started < 0.6 and len(pcm) >= 100 * 320
+    run(go())
+
+
+def test_the_answer_stops_where_ava_speaks_again():
+    """A filler ("One moment.") straight after the answer: its echo on the caller's side isn't part of the answer."""
+    async def go():
+        lst = at.Listening("1.5", 500)
+        loud = at.np.full(160, 4000, at.np.int16)
+        t0 = at.time.monotonic() - 12
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(300)]  # the challenge: 6 s
+        lst.caller += [(t0 + 6.5 + i * 0.02, loud) for i in range(100)]  # the answer, 2 s
+        lst.heard += [(t0 + 8.8 + i * 0.02, loud) for i in range(50)]  # a filler 0.3 s later
+        lst.caller += [(t0 + 8.9 + i * 0.02, loud) for i in range(50)]  # its echo, with no pause before it
+        pcm, started = await asyncio.wait_for(lst.answer(t0, 3.5), 1.0)
+        assert 0.4 < started < 0.6 and len(pcm) < 120 * 320  # the answer alone, not the echo
     run(go())
 
 
@@ -831,6 +884,7 @@ def test_a_lockout_reached_during_the_pin_stops_the_check(tmp_path, monkeypatch)
     monkeypatch.setattr(type(skills.app.voice), "locked", lambda self, p, k: k == "pin")
     result = run(skills.call_tool("pin_result", {}, m))
     assert result["ok"] is False and "too many" in result["error"] and compared == []
+    assert "31.1" not in skills.checks and skills.tap.stopped == 2  # the voice check's listener, then the PIN's
 
 
 def test_caller_numbers_are_masked_in_the_log(tmp_path, monkeypatch, caplog):

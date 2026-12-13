@@ -193,3 +193,15 @@ def test_approval_phones_and_a_test_approval(tmp_path):
     assert service == "mobile_app_alexs_phone" and body["title"].startswith("Test")
     assert "nothing happens" in body["message"] and "passed your voice check" not in body["message"]
     assert app.store.security_events() == []  # a test logs no security event and unlocks nothing
+
+
+def test_a_voice_check_that_heard_nothing_doesnt_count_towards_the_lockout(tmp_path):
+    # The system missing an answer (once, a filler hid it) isn't the person failing: only real misses lock them out.
+    app = make_voice_app(tmp_path, voice_max_fails=2)
+    enrol_alex(app, pin="4729")
+    for _ in range(3):
+        app.store.log_voice_check("c1", "Alex", "voice", 0.07, False, "nothing heard")
+    assert not app.voice.locked("Alex", "voice")
+    for _ in range(2):
+        app.store.log_voice_check("c1", "Alex", "voice", 0.4, False, "voice didn't match")
+    assert app.voice.locked("Alex", "voice")
