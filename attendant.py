@@ -4645,9 +4645,11 @@ class Skills:
         self.tap: AriTap | None = None
 
     # ---- who is calling ------------------------------------------------------------------------------------
-    def classify(self, caller_raw: Any, uid: str) -> CallInfo:
+    def classify(self, caller_raw: Any, uid: str, mode: str = "") -> CallInfo:
+        """mode is the route the dialplan says the call came in on. A house phone needs both that route and a
+        directory number: caller ID alone can be spoofed or copied from the caller's name. No mode = outside."""
         caller = phone_number(caller_raw)
-        internal = bool(caller) and caller in self.cfg.directory
+        internal = mode == "internal" and bool(caller) and caller in self.cfg.directory
         allowlisted = bool(caller) and caller in self.app.numbers("allow")
         info = CallInfo(uid, caller=caller, allowlisted=allowlisted, mode="internal" if internal else "outside",
                         call_id=uid)
@@ -4677,24 +4679,26 @@ class Skills:
         prev = self.calls.get(from_uid) or self.recent.get(from_uid) if from_uid else None
         if info.mode == "internal":
             return prev if prev is not None and prev.caller == info.caller else info
-        if (prev is None or not info.caller or prev.caller != info.caller or not prev.voice_person
-                or time.time() - prev.created > HANDOFF_WITHIN):
+        if (prev is None or not info.caller or prev.caller != info.caller
+                or not (prev.voice_person or prev.mode == "internal") or time.time() - prev.created > HANDOFF_WITHIN):
             return None
         return prev
 
-    def route(self, caller_raw: Any, uid: str, agent: str = "", from_uid: str = "") -> str:
+    def route(self, caller_raw: Any, uid: str, agent: str = "", from_uid: str = "", mode: str = "") -> str:
         """Called by the dialplan before AVA answers: which Agent takes this call ('block' = hang up).
+        mode: the dialplan's route ('internal' only from the house phones' context; anything else is outside).
         agent/from_uid: a handover from the call from_uid to that Agent, given only when allowed."""
         uid = self._uid(uid)
         if not uid:
             return agent_safe(self.cfg)
-        info = self.classify(caller_raw, uid)
+        info = self.classify(caller_raw, uid, str(mode or ""))
         want = str(agent or "")
         prev = self.handoff_from(info, want, self._uid(from_uid)) if want else None
         if prev is not None:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
             info.verified_by, info.approvals = prev.verified_by, prev.approvals
+            info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
             info.flags.append(f"handoff:{want}")
             # reception: back to the caller's usual Agent, still verified.
             agent = self.agent_for(info) if want == "reception" else {
@@ -5096,7 +5100,8 @@ class Skills:
 
         async def route(request: Any) -> Any:
             q = request.query
-            return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", "")))
+            return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", ""),
+                                                q.get("mode", "")))
 
         async def briefing(request: Any) -> Any:
             return web.json_response({"briefing": await self.briefing(request.query.get("uid"))})

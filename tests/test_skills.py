@@ -45,7 +45,7 @@ def test_route_picks_the_agent_for_each_caller_class(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     skills.app.store.set_numbers("allow", ["0491570100"])
     skills.app.store.set_numbers("block", ["0491570199"])
-    assert skills.route("103", "1.1") == "household_internal"
+    assert skills.route("103", "1.1", mode="internal") == "household_internal"
     assert skills.route("0491570100", "1.2") == "receptionist"
     assert skills.route("0491570156", "1.3") == "receptionist_screen"
     assert skills.route("0491570199", "1.4") == "block"
@@ -60,7 +60,7 @@ def test_route_picks_the_agent_for_each_caller_class(tmp_path, monkeypatch):
     monkeypatch.setattr(at, "after_hours_now", lambda cfg, when=None: True)
     assert skills.route("0491570158", "1.8") == "after_hours"
     assert skills.route("0491570100", "1.9") == "receptionist"  # allowlisted: no after-hours limit
-    assert skills.route("104", "1.10") == "household_internal"
+    assert skills.route("104", "1.10", mode="internal") == "household_internal"
     assert skills.route("x", "bad id/..") == "messages_only"  # nothing to key on: the safest Agent
 
 
@@ -71,7 +71,7 @@ def test_route_sends_a_known_number_to_voice_setup_while_one_is_waiting(tmp_path
     monkeypatch.setattr(skills.app.voice, "waiting", lambda: waiting[0])
     assert skills.route("0491570100", "9.1") == "voice_setup"  # no model to ask: straight to the set-up line
     assert skills.route("0491570156", "9.2") == "receptionist_screen"  # unknown numbers never
-    assert skills.route("103", "9.3") == "household_internal"  # house phones enrol on 900 as before
+    assert skills.route("103", "9.3", mode="internal") == "household_internal"  # house phones enrol on 900 as before
     skills.app.store.set_numbers("block", ["0491570100"])
     assert skills.route("0491570100", "9.4") == "block"
     skills.app.store.set_numbers("block", [])
@@ -130,7 +130,7 @@ def test_house_control_from_a_house_phone(tmp_path, monkeypatch):
         return {"ok": True, "speech": "Turned on the kitchen light."}
 
     monkeypatch.setattr(skills.app, "ha_converse", ha_converse)
-    skills.route("103", "5.1")
+    skills.route("103", "5.1", mode="internal")
     result = run(skills.call_tool("house_control", {"request": "turn on the kitchen light"}, meta("5.1", caller="103")))
     assert result["ok"] is True and asked == [("internal", "turn on the kitchen light", "")]
     blocked = run(skills.call_tool("house_control", {"request": "unlock the front door"}, meta("5.1", caller="103")))
@@ -146,7 +146,7 @@ def test_look_up_only_for_house_phones_and_verified_callers(tmp_path, monkeypatc
         return {"ok": True, "result": "Today, sunny, with a top of 24 degrees."}
 
     monkeypatch.setattr(skills.app, "look_up", look_up)
-    skills.route("103", "7.1")
+    skills.route("103", "7.1", mode="internal")
     assert run(skills.call_tool("look_up", {"topic": "weather"}, meta("7.1", caller="103")))["ok"] is True
     skills.route("0491570156", "7.2")
     refused = run(skills.call_tool("look_up", {"topic": "who_is_home"}, meta("7.2")))
@@ -181,7 +181,8 @@ def test_http_needs_peer_and_token_and_speaks_mcp(tmp_path, monkeypatch):
             r = await client.get("/ava/route", params={"caller": "103", "uid": "7.1", "token": TOKEN})
             assert r.status == 401  # the token only counts in the header
             auth = {"Authorization": f"Bearer {TOKEN}"}
-            r = await client.get("/ava/route", params={"caller": "103", "uid": "7.1"}, headers=auth)
+            r = await client.get("/ava/route", params={"caller": "103", "uid": "7.1", "mode": "internal"},
+                                 headers=auth)
             assert r.status == 200 and await r.text() == "household_internal"
             init = await (await client.post("/mcp", headers=auth, json={
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -657,9 +658,9 @@ def test_handover_to_the_concierge_is_only_for_the_household(tmp_path, monkeypat
     skills, _ = skills_for(tmp_path, monkeypatch)
     skills.app.store.set_numbers("allow", ["0491570100"])
     # House phones may always be handed over.
-    assert skills.route("103", "20.1") == "household_internal"
+    assert skills.route("103", "20.1", mode="internal") == "household_internal"
     assert skills.route("103", "20.2", "concierge", "20.1") == "concierge"
-    assert skills.route("104", "20.3", "house_control") == "house_control"
+    assert skills.route("104", "20.3", "house_control", mode="internal") == "house_control"
     # An unknown caller asking for house control keeps their normal Agent.
     assert skills.route("0491570156", "20.4") == "receptionist_screen"
     assert skills.route("0491570156", "20.5", "house_control", "20.4") == "receptionist_screen"
@@ -738,7 +739,7 @@ def test_announce_and_shopping_list_follow_the_look_up_rule(tmp_path, monkeypatc
     assert run(skills.call_tool("shopping_list", {"action": "read"}, m))["ok"] is False
     assert posts == []
 
-    skills.route("103", "23.2")
+    skills.route("103", "23.2", mode="internal")
     h = meta("23.2", caller="103")
     assert run(skills.call_tool("announce", {"message": "  "}, h))["ok"] is False
     assert run(skills.call_tool("announce", {"message": "x" * (at.ANNOUNCE_MAX + 1)}, h))["ok"] is False
@@ -772,7 +773,7 @@ def test_the_concierge_briefing_is_only_for_the_household(tmp_path, monkeypatch)
 
     monkeypatch.setattr(skills.app, "weather", weather)
     monkeypatch.setattr(skills.app, "calendar", calendar)
-    skills.route("103", "24.1")
+    skills.route("103", "24.1", mode="internal")
     assert run(skills.briefing("24.1:9a")) == ("Today, sunny, with a top of 24 and a low of 12 degrees. "
                                                "Today: Recycling bin. There are no new messages.")
     skills.route("0491570156", "24.2")
@@ -785,3 +786,19 @@ def test_the_concierge_briefing_is_only_for_the_household(tmp_path, monkeypatch)
     monkeypatch.setattr(skills.app, "weather", slow)
     skills.calls["24.2"].voice_person = "Alex"
     assert run(skills.briefing("24.2")) == "Today: Recycling bin. There are no new messages."
+
+
+def test_a_house_phone_needs_the_internal_route_as_well_as_its_number(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    # An outside call whose caller ID matches an extension (spoofed, or the name copied into the number).
+    assert skills.route("103", "30.1") == "receptionist_screen"
+    assert skills.route("103", "30.2", mode="outside") == "receptionist_screen"
+    assert skills.route("103", "30.3", "house_control") == "receptionist_screen"
+    assert skills.route("0491570156", "30.4", mode="internal") == "receptionist_screen"  # not a house number
+    assert skills.route("103", "30.5", mode="internal") == "household_internal"
+    # A call AVA never routed is never a house phone, whatever caller number its metadata carries.
+    info = skills.info_for({"call_id": "30.6:ab", "caller_number": "103"})
+    assert info.mode == "outside"
+    # A handover from a real house-phone leg keeps it internal (the new leg may not carry the route).
+    assert skills.route("103", "30.7", "concierge", "30.5") == "concierge"
+    assert skills.route("103", "30.8", "concierge", "30.1") == "receptionist_screen"

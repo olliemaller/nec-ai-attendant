@@ -167,8 +167,11 @@ The attendant can back an [AVA](https://github.com/hkjarral/AVA-AI-Voice-Agent-f
 instead of answering itself. On one port (`skills_port`, token in `skills_token_file` sent as an
 `Authorization: Bearer` header, never in the URL; only from the addresses in `skills_peers`) it offers:
 
-- `GET /ava/route?caller=&uid=`: which AVA Agent takes the call, by caller class (house phone,
+- `GET /ava/route?caller=&uid=&mode=`: which AVA Agent takes the call, by caller class (house phone,
   allowlisted, unknown, withheld, after hours) or `block`. The dialplan asks this before AVA answers.
+  `mode` is the route the call came in on: `internal` only from the house phones' context (900), anything
+  else (or nothing) is an outside call. A house phone needs `mode=internal` and a `directory` number, so
+  an outside caller ID that matches an extension never gets house control.
   `&agent=concierge|house_control&from_uid=<earlier leg>` asks for a handover mid-call: given to house
   phones, and to a caller verified (voice, PIN) on that earlier leg from the same number, whose
   verification carries over; anyone else gets their usual Agent. `agent=reception` goes back to the

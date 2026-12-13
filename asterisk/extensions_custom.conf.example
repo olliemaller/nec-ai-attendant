@@ -70,6 +70,11 @@ exten => s,1,NoOp(NEC AI attendant for ${CALLERID(num)} mode ${ATT_MODE})
  same => n,Hangup()
 ; ---- nec-ai-attendant end ----
 
+; AVA: wherever your dialplan asks the attendant which Agent takes a call, pass the route it came in on.
+; Set ATT_MODE=internal only in the house phones' context (as 900 above) and ATT_MODE=outside on 990.
+; Without mode=internal the attendant treats every call as an outside one, even from a house extension.
+;  same => n,Set(ROUTE=${CURL(http://192.0.2.10:8097/ava/route?caller=${CALLERID(num)}&uid=${UNIQUEID}&mode=${ATT_MODE})})
+
 [from-sl2100]
 exten => 900,1,Set(ATT_MODE=internal)
  same => n,Gosub(sl2100-cid,s,1)
