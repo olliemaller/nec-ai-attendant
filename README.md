@@ -133,6 +133,14 @@ simulated call. Then add the dialplan from
 [`asterisk/extensions_custom.conf.example`](asterisk/extensions_custom.conf.example), changing the
 addresses to your own.
 
+> **Required since 0.13.0: pass the route mode to `/ava/route`.** If you use AVA, every
+> `/ava/route` lookup in your dialplan must end in `&mode=${ATT_MODE}`, with `ATT_MODE=internal`
+> set only in the house phones' context (900) and `ATT_MODE=outside` on 990, as in the example
+> file. Without it, house phones are treated as outside callers: no house control, no briefing,
+> no household Agent.
+>
+> Also check `allowed_peers` lists your PBX. An empty list now refuses every call.
+
 ## Configure
 
 Start from [`config.example.json`](config.example.json). The main keys:
@@ -154,8 +162,9 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages", "who_is_home"]` by default (`who_is_home`: a PIN alone can't ask who's home), `[]` for the 0.10 rules. Also what needs phone approval. |
 | `approval_notify`, `approval_required`, `approval_timeout` | Phone approval: person to Home Assistant notify service, e.g. `{"Sam": "mobile_app_sams_phone"}` (default `{}`, off). With `approval_required` true, a person without an entry can't do those things from outside phones. Wait up to 45 s. |
 | `voice_answer_start_within`, `voice_challenge_rounds` | Start answering within 2 s of the prompt (0 = off); 2 rounds of words (1 = one round, as before 0.12). |
+| `voice_max_fails`, `voice_daily_max_fails` | Failed voice or PIN checks before that check locks: 3 in an hour (unlocks after the hour), 6 in a day (unlocks when the dashboard clears it or the day passes). |
+| `allowed_peers` | Hosts allowed to start a call or stream audio (AudioSocket and FastAGI), normally `127.0.0.1` and the PBX. Must be set: an empty list refuses everything. |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
-
 | `skills_port`, `skills_listen`, `skills_token_file`, `skills_peers` | Skills for an AVA voice agent (below). Off while `skills_port` is 0. |
 | `ari_url`, `ari_user`, `ari_secret_file`, `skills_rtp_host` | Voice ID and keypad PIN on AVA calls, through FreePBX's ARI. |
 
@@ -188,7 +197,9 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   unconfirmed.
 
 With `ari_url` and `skills_rtp_host` set, voice ID and the keypad PIN listen to the AVA call through an
-ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). `/api/status` reports the skills server
+ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). Those ports only take audio from the host in
+`ari_url`; packets from anywhere else are dropped (and logged at most every 10 s), so another machine on
+the network can't feed audio into a voice check. `/api/status` reports the skills server
 under `skills`.
 
 **Phone approval, Home Assistant side.** Nothing to set up beyond the mobile app: the attendant sends the
@@ -223,10 +234,19 @@ needs the addresses, ports and token paths.
 From the dashboard: Health → Check for updates → Install. The engine hands the request to
 `updater.py`, which runs as root from `nec-ai-attendant-updater.path`. It checks the release against
 its `SHA256SUMS`, backs up to `/var/backups/nec-ai-attendant`, installs, restarts and waits for the
-new version to answer, and puts the old version back if anything fails. Updates are refused during
-a call (AudioSocket or AVA), and a version older than the installed one is refused: go back by hand.
-Python packages come from the hash-locked `requirements.txt` (edit `requirements.in`, then re-lock with
-the command at the top of `requirements.txt`). The new code's settings check runs as the service user.
+new version to answer, and puts the old version back if anything fails.
+
+- **Live calls come first.** Updates, restarts from the dashboard, the nightly review and test calls wait
+  while a call is in progress, whether answered here (AudioSocket) or by AVA. `/api/status`
+  `active_calls` counts both. An AVA call whose end-of-call webhook never arrives stops counting after an
+  hour.
+- **No downgrades.** A version older than the installed one is refused and nothing is changed. To go
+  back, install the older release by hand.
+- **Exact packages.** Python packages come from the hash-locked `requirements.txt`, so pip installs
+  exactly those files. A roll-back reinstalls exactly the packages that were there before the update
+  (a `pip freeze` kept with the backup). To change a package, edit `requirements.in`, then re-lock with
+  the command at the top of `requirements.txt`.
+- The new code's settings check runs as the service user, not root.
 
 By hand: `git pull && sudo ./install.sh`.
 
