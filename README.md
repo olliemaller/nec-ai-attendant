@@ -39,7 +39,9 @@ delayed share prices (only the ticker is sent).
   "messages", "who_is_home"]`; an empty list gives the old rules: messages from an allowlisted number on
   the voice alone). On AVA calls, the right words in a voice that just misses can be confirmed with the
   PIN instead: that's enough to be recognised, leave a message or be put through, but for house control,
-  messages or who's home (it says whether the house is empty) the caller is asked to try the words again. Failed voice checks and PINs, lockouts, PIN-only
+  messages or who's home (it says whether the house is empty) the caller is asked to try the words again.
+  From an allowlisted number on AVA, the PIN alone confirms the caller (no words to repeat) and counts as
+  both checks: the number is the second one. Phone approval still applies. Failed voice checks and PINs, lockouts, PIN-only
   passes and house control from outside phones are sent as security events (dashboard WebSocket and Home
   Assistant, caller number masked), so an automation can send a phone notification. A
   mobile sounds different from a house phone, so each person can also enrol from an outside phone
@@ -159,7 +161,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `learn_callers`, `learn_lessons`, `review_time` | What it learns between calls (see above). |
 | `fast_transfer`, `first_clause` | Answer "Can I speak to Alex?" without the model; speak a reply's first words early. |
 | `stt_early_ms`, `turn_extend_ms` | Start transcribing at the first pause (200 ms); wait up to 1.2 s more when the caller sounds unfinished. |
-| `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages", "who_is_home"]` by default (`who_is_home`: a PIN alone can't ask who's home), `[]` for the 0.10 rules. Also what needs phone approval. |
+| `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages", "who_is_home"]` by default (`who_is_home`: a PIN alone can't ask who's home; from an allowlisted number the PIN alone is enough, 0.13.1+), `[]` for the 0.10 rules. Also what needs phone approval. |
 | `approval_notify`, `approval_required`, `approval_timeout` | Phone approval: person to Home Assistant notify service, e.g. `{"Sam": "mobile_app_sams_phone"}` (default `{}`, off). With `approval_required` true, a person without an entry can't do those things from outside phones. Wait up to 45 s. |
 | `voice_answer_start_within`, `voice_challenge_rounds` | Start answering within 2 s of the prompt (0 = off); 2 rounds of words (1 = one round, as before 0.12). |
 | `voice_max_fails`, `voice_daily_max_fails` | Failed voice or PIN checks before that check locks: 3 in an hour (unlocks after the hour), 6 in a day (unlocks when the dashboard clears it or the day passes). |
