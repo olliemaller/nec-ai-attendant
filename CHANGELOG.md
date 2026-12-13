@@ -4,6 +4,54 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.0] - 2026-12-13
+
+Security fixes from a code audit. **Before deploying, add `&mode=${ATT_MODE}` to the dialplan's
+`/ava/route` lookup** (see Upgrading below), or every house phone on AVA is treated as an outside caller.
+
+### Security
+
+- **A house phone needs the internal route as well as its number.** `/ava/route` takes `mode=` from the
+  dialplan, and only `mode=internal` with a `directory` number gets the household Agent. Before, a caller ID
+  alone decided it on AVA calls, so an outside call whose number matched an extension (spoofed, or copied
+  from the caller's name by `sl2100-cid`) got house control, announcements and the briefing. Calls AVA
+  never routed are always outside; a handover from a real house-phone leg stays internal.
+- **An empty `allowed_peers` refuses everyone.** It used to let any host start a FastAGI call; now every
+  AudioSocket and FastAGI connection is refused and the log says so at start.
+- **Voice and PIN check audio only from the PBX.** The RTP ports drop packets that don't come from the host
+  in `ari_url`, so another machine on the LAN can't inject audio into a voice check.
+- **A daily cap on failed checks.** `voice_daily_max_fails` (default 6) failed voice or PIN checks in a day
+  lock that check until the dashboard unlocks it or the day passes, on top of the hourly
+  `voice_max_fails`. Lockouts count by the clock, not local-time text (which sorted wrongly across a
+  daylight-saving change), and `pin_result` refuses when the person was locked out (on another call)
+  after the PIN was asked for.
+- **Updater**: a version older than the installed one is refused (go back by hand). `requirements.txt`
+  is now hash-locked (source in `requirements.in`), so the root `pip install` takes exactly those files,
+  and the new code's settings check runs as `nec-ai-attendant`.
+- Caller numbers in the log are masked to the last three digits.
+- GitHub Actions are pinned to commits; dependabot watches actions and pip.
+
+### Fixed
+
+- **Maintenance waits for AVA calls too.** Restart, engine updates, the nightly review, test calls and the
+  after-call message counted only calls answered here, so an update could cut off an AVA call mid-PIN.
+  `/api/status` `active_calls` (which the updater waits on) now counts both. An AVA call whose end-of-call
+  webhook never came stops counting after an hour.
+- **Retention** (`retention_days`) also deletes the recordings of purged calls and old voice checks; both
+  were kept for ever.
+- The database records its schema version (`PRAGMA user_version`); an older version put back by a
+  roll-back logs that the database is newer and carries on (every change so far only adds columns).
+
+### Upgrading
+
+- Dialplan: wherever the dialplan asks `/ava/route`, add `&mode=${ATT_MODE}`, with `ATT_MODE=internal`
+  set only in the house phones' context (900) and `ATT_MODE=outside` on 990 (see
+  `asterisk/extensions_custom.conf.example`).
+- Check `allowed_peers` lists the PBX: an empty list now refuses all calls.
+- Adds the `voice_checks.epoch` column on start.
+- The first update to this version installs the locked package versions, which may differ from the ones
+  installed now.
+
 ## [0.12.2] - 2026-12-07
 
 ### Fixed: voice check failing on words speech recognition mishears

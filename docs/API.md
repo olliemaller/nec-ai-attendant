@@ -6,7 +6,8 @@ This is the contract the [dashboard](https://github.com/olliemaller/nec-ai-atten
 ## Engine HTTP API (aiohttp, default port 8099, bearer token from config `api_token`)
 All JSON. Times ISO 8601 with offset.
 - GET  /api/status -> {"version","uptime_s","answering_outside":bool,"active_calls":int,
-        "models":{"stt","tts","llm"},"last_call_at"}
+        "models":{"stt","tts","llm"},"last_call_at"}. active_calls counts AudioSocket calls and live AVA
+        calls (0.13.0+; an AVA call whose end-of-call webhook never came stops counting after an hour).
 - GET  /api/calls?limit=50&before=<id> -> [{"id","started_at","ended_at","caller","caller_name",
         "mode":"outside|internal","outcome":"transfer|message|hangup|caller_hung_up|fallback"|null,
         "target","target_name","extension","status":"live|done","allowlisted":bool,"flags":[str],
@@ -105,7 +106,8 @@ All JSON. Times ISO 8601 with offset.
         Voiceprints are 512 numbers from a CAM++ speaker-embedding model (sherpa-onnx, CPU); audio is
         never kept. A check on an outside call needs random challenge words AND a voice score at or
         over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
-        that person's checks for the hour. voice_two_factor (default ["house","messages","who_is_home"]) lists
+        that person's checks for the hour, and voice_daily_max_fails (6, 0.13.0+) in a day lock them until
+        the dashboard unlocks them or the day passes. voice_two_factor (default ["house","messages","who_is_home"]) lists
         what needs a real voice match AND the PIN on the same call: a PIN standing in for a near-miss voice
         isn't enough for those, and messages need the PIN even from an allowlisted number. who_is_home
         (0.11.1+) covers look_up's who_is_home topic only: a PIN-only caller is asked to try the voice
@@ -183,7 +185,8 @@ Sent on the WS above as type "security" and fired on the HA bus as `nec_ai_atten
 - `voice_failed`: a voice check failed (action "verify"). The older stage "voice_failed" event is still fired.
 - `pin_failed`: a wrong or missing PIN (action "house", "messages", or "verify" for a PIN standing in for a
   near-miss voice).
-- `lockout`: the failure that reached voice_max_fails this hour, so that person's checks stop for the hour
+- `lockout`: the failure that reached voice_max_fails this hour (or voice_daily_max_fails today), so that
+  person's checks stop
   (action "voice" or "pin": which check is locked).
 - `pin_fallback`: an AVA caller was confirmed by their PIN after a near-miss voice (action "verify"). A late
   answer (over voice_answer_start_within) gets no PIN fallback from 0.12.0.
