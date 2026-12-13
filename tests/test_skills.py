@@ -831,3 +831,11 @@ def test_a_lockout_reached_during_the_pin_stops_the_check(tmp_path, monkeypatch)
     monkeypatch.setattr(type(skills.app.voice), "locked", lambda self, p, k: k == "pin")
     result = run(skills.call_tool("pin_result", {}, m))
     assert result["ok"] is False and "too many" in result["error"] and compared == []
+
+
+def test_caller_numbers_are_masked_in_the_log(tmp_path, monkeypatch, caplog):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    caplog.set_level("INFO")
+    skills.route("0400000000", "32.1")
+    skills.route("0400000000", "32.2", "concierge", "32.1")
+    assert "0400000000" not in caplog.text and "***000" in caplog.text

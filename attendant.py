@@ -2804,7 +2804,8 @@ class CallSession:
             return
         if info.blocked:
             # Refused before the AI says anything: blocklisted, too many calls this hour, or every line busy.
-            LOG.warning("[%s] call from %s refused: %s", info.uuid[:8], info.caller or "withheld", info.blocked)
+            LOG.warning("[%s] call from %s refused: %s", info.uuid[:8], mask_number(info.caller) or "withheld",
+                        info.blocked)
             info.flags.append(f"refused_{info.blocked}")
             await self.say(cfg.busy_goodbye if info.blocked == "busy" else cfg.blocked_goodbye, barge=False)
             info.action = "hangup"
@@ -3151,7 +3152,7 @@ class CallSession:
             return
         info.session = True
         self.info = info
-        LOG.info("[%s] call from %s (allowlisted %s, note %r)", uid[:8], info.caller or "withheld",
+        LOG.info("[%s] call from %s (allowlisted %s, note %r)", uid[:8], mask_number(info.caller) or "withheld",
                  info.allowlisted, info.note)
         self.app.call_started(info)
         self._load_profile(info)
@@ -4561,7 +4562,8 @@ class App:
                 mode = "internal" if args[4] == "internal" else "outside"
                 if mode == "internal" and self.cfg.internal_requires_directory and caller not in self.cfg.directory:
                     # House control is only for the house phones themselves, whatever route the call took.
-                    LOG.warning("internal-mode call from %r is not a house extension: treated as outside", args[1])
+                    LOG.warning("internal-mode call from %r is not a house extension: treated as outside",
+                                mask_number(args[1]))
                     mode = "outside"
                 note = args[3] if re.fullmatch(r"(transfer_failed(:[0-9A-Za-z-]{1,64})?)?", args[3]) else ""
                 call_id = args[5].strip()
@@ -4720,7 +4722,8 @@ class Skills:
                 **DEFAULTS["ava_agents"], **(self.cfg.get("ava_agents") or {})}[want]
         else:
             if want and want != "reception":
-                LOG.warning("[ava %s] handover to %s refused for %s", uid, want, info.caller or "withheld")
+                LOG.warning("[ava %s] handover to %s refused for %s", uid, want,
+                            mask_number(info.caller) or "withheld")
                 info.flags.append(f"handoff_refused:{want}")
             info.blocked = self.app.guard.admit(info, self.app.numbers("block"))
             agent = self.agent_for(info)
@@ -4736,7 +4739,7 @@ class Skills:
         self.app.call_started(info)
         if info.blocked:
             info.flags.append(f"blocked:{info.blocked}")
-        LOG.info("[ava %s] call from %s: %s", uid, info.caller or "withheld", agent)
+        LOG.info("[ava %s] call from %s: %s", uid, mask_number(info.caller) or "withheld", agent)
         return agent
 
     @staticmethod
