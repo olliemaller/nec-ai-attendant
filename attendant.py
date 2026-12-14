@@ -254,6 +254,7 @@ DEFAULTS: dict[str, Any] = {
     "ari_app": "attendant-skills",
     "skills_rtp_host": "",  # this box's address as the PBX reaches it
     "skills_rtp_ports": [40000, 40039],  # two per call being checked
+    "skills_rtp_sources": [],  # the PBX's other addresses its RTP may come from (besides the host in ari_url)
     "skills_speech_rms": 500,  # 20 ms frames louder than this count as speech when listening to a call
     "ava_agents": {  # AVA Agent per caller class: each Agent only has the tools that class may use
         "internal": "household_internal", "allowlisted": "receptionist", "screen": "receptionist_screen",
@@ -497,7 +498,7 @@ def config_problems(cfg: Config) -> list[str]:
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
         problems.append("vad_aggressiveness must be 0, 1, 2 or 3")
     for key in ("blocklist", "allowed_peers", "blocked_words", "lookup_calendars", "lookup_entities",
-                "lookup_stocks", "voice_two_factor"):
+                "lookup_stocks", "voice_two_factor", "skills_rtp_sources"):
         if not isinstance(cfg.get(key), list):
             problems.append(f"{key} must be a list")
     targets = cfg.get("approval_notify")
@@ -5498,6 +5499,13 @@ class AriTap:
                 raise RuntimeError(f"ARI {method} {path.split('?')[0]}: {r.status}")
             return await r.json() if r.content_type == "application/json" else None
 
+    async def pbx_addresses(self) -> set[str]:
+        """Where the PBX's externalMedia RTP may come from: the host in ari_url and any in skills_rtp_sources
+        (Asterisk sends from its interface facing skills_rtp_host, which can be another address)."""
+        loop = asyncio.get_running_loop()
+        hosts = [urlsplit(self.url).hostname, *(str(h) for h in self.cfg.get("skills_rtp_sources") or [])]
+        return {str(a[4][0]) for h in hosts for a in await loop.getaddrinfo(h, None)}
+
     async def listen(self, call_id: str, digits: bool = False) -> Listening:
         """Starts listening to the caller channel `call_id` (its Asterisk id)."""
         if call_id in self.by_channel:
@@ -5508,8 +5516,7 @@ class AriTap:
         listening.echo_s = int(self.cfg.get("echo_tail_ms", 350)) / 1000
         loop = asyncio.get_running_loop()
         try:
-            # The externalMedia RTP comes from the PBX, the host in ari_url.
-            pbx = {str(a[4][0]) for a in await loop.getaddrinfo(urlsplit(self.url).hostname, None)}
+            pbx = await self.pbx_addresses()
             for spy, sink in (("in", listening.caller), ("out", listening.heard)):
                 port = self.free.pop(0)
                 listening.ports.append(port)

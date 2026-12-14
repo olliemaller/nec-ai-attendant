@@ -884,6 +884,19 @@ def test_voice_check_audio_only_from_the_pbx():
     assert len(sink) == 1
 
 
+def test_voice_check_audio_also_from_the_pbxs_other_addresses(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.cfg.update(ari_url="http://192.0.2.28:8088/ari", skills_rtp_sources=["198.51.100.1"])
+    sources = run(at.AriTap(skills.cfg, "secret").pbx_addresses())
+    assert sources == {"192.0.2.28", "198.51.100.1"}
+    sink = []
+    rtp = at._Rtp(sink, sources)
+    packet = bytes([0x80, 0]) + bytes(10) + b"\xff" * 160
+    rtp.datagram_received(packet, ("198.51.100.1", 5000))  # the PBX's tunnel address
+    rtp.datagram_received(packet, ("198.51.100.2", 5000))  # anyone else
+    assert len(sink) == 1 and rtp.dropped == 1
+
+
 def test_a_lockout_reached_during_the_pin_stops_the_check(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     voice_ready(skills, monkeypatch, [(True, True)])

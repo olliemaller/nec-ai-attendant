@@ -167,7 +167,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `allowed_peers` | Hosts allowed to start a call or stream audio (AudioSocket and FastAGI), normally `127.0.0.1` and the PBX. Must be set: an empty list refuses everything. |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 | `skills_port`, `skills_listen`, `skills_token_file`, `skills_peers` | Skills for an AVA voice agent (below). Off while `skills_port` is 0. |
-| `ari_url`, `ari_user`, `ari_secret_file`, `skills_rtp_host` | Voice ID and keypad PIN on AVA calls, through FreePBX's ARI. |
+| `ari_url`, `ari_user`, `ari_secret_file`, `skills_rtp_host`, `skills_rtp_sources` | Voice ID and keypad PIN on AVA calls, through FreePBX's ARI. |
 
 The API and the Home Assistant events are described in [docs/API.md](docs/API.md).
 
@@ -199,7 +199,8 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
 
 With `ari_url` and `skills_rtp_host` set, voice ID and the keypad PIN listen to the AVA call through an
 ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). Those ports only take audio from the host in
-`ari_url`; packets from anywhere else are dropped (and logged at most every 10 s), so another machine on
+`ari_url` and any addresses or host names in `skills_rtp_sources` (default `[]`; add the PBX's other address
+when it reaches `skills_rtp_host` over another interface, such as a VPN tunnel); packets from anywhere else are dropped (and logged at most every 10 s), so another machine on
 the network can't feed audio into a voice check. `/api/status` reports the skills server
 under `skills`.
 

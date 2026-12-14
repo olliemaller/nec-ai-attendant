@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.4] - 2026-12-14
+
+### Fixed
+
+- Voice ID and the keypad PIN on AVA calls heard nothing when the PBX reaches this box over another interface
+  (a VPN tunnel, say) than the address in `ari_url`: Asterisk sends the externalMedia RTP from that other
+  address, so every packet was dropped as "not the PBX". The new `skills_rtp_sources` list (default empty)
+  names the PBX's other addresses or host names; audio from anywhere else is still dropped.
+
 ## [0.13.3] - 2026-12-14
 
 ### Fixed
