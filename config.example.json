@@ -58,5 +58,6 @@
   "ari_url": "",
   "ari_user": "attendant",
   "ari_secret_file": "/etc/nec-ai-attendant.ari-secret",
-  "skills_rtp_host": ""
+  "skills_rtp_host": "",
+  "skills_rtp_sources": []
 }
