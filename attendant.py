@@ -3035,7 +3035,7 @@ class CallSession:
         return await self._turn(info, loop.time())
 
     async def voice_check(self, info: CallInfo, person: str) -> str:
-        from voiceid import challenge_phrase
+        from voiceid import challenge_line, challenge_phrase
 
         store, cfg = self.app.store, self.cfg
         if store.voiceprint(person) is None:
@@ -3044,10 +3044,8 @@ class CallSession:
         rounds, passes, retry, lead = challenge_rounds(cfg), 0, True, "To check it's you, please say these words after me. "
         while passes < rounds:
             phrase = challenge_phrase()
-            w = phrase.split()  # slower, each digit its own sentence: at normal speed callers couldn't follow it
             await self.say(lead, barge=False, tail=False)
-            await self.say(f"{w[0]} {w[1]}. " + " ".join(f"{d}." for d in w[2:]), barge=False, tail=False,
-                           speed=CHALLENGE_SPEED)
+            await self.say(challenge_line(phrase) + ".", barge=False, tail=False, speed=CHALLENGE_SPEED)
             asked = loop.time()  # the end of playback: the start-of-speech limit counts from here
             await self.settle(barge=False)  # the echo tail is thrown away, so it can't count as their answer
             seg, saved = self.seg, (self.seg.base_end, self.seg.end_frames)
@@ -4959,7 +4957,7 @@ class Skills:
 
     # ---- voice ID and PIN on AVA calls (this box listens through ARI) --------------------------------------
     async def voice_start(self, info: CallInfo, person: str) -> dict[str, Any]:
-        from voiceid import challenge_phrase
+        from voiceid import challenge_line, challenge_phrase
 
         if self.tap is None or not person:
             return {"ok": False, "error": "the voice check isn't available on this line: offer to take a message"}
@@ -4984,10 +4982,9 @@ class Skills:
         self.tries[(info.call_id, person)] = tries + 1
         self.checks[info.call_id] = {"kind": "voice", "person": person, "phrase": phrase, "since": time.monotonic(),
                                      "listening": listening, "tries": tries + 1}
-        lead = ("To check it's you, please say these words after me, with the numbers one at a time." if tries == 0 else
+        lead = ("To check it's you, please say these words after me." if tries == 0 else
                 "Thanks. And now these words." if tries == passes else "Let's try different words.")
-        slow = ". ".join(phrase.split())  # a full stop between words: commas still ran the digits together
-        line = f"{lead} {slow}."  # once only; repeated only if the caller asks
+        line = f"{lead} {challenge_line(phrase)}."  # once only; repeated only if the caller asks
         return {"ok": True, "speak": line, "say": line,
                 "next": "Say exactly that to the caller and wait for them to repeat it, then call voice_result. "
                         "Only if the caller asks to hear the words again, say them again exactly."}

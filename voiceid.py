@@ -59,15 +59,20 @@ def similarity(expected: str, heard: str) -> float:
 
 
 def challenge_phrase(rng: secrets.SystemRandom | None = None) -> str:
-    """A random, never-recorded phrase such as "purple wombat seven four two nine": about four seconds of speech,
-    enough for a steady voiceprint (two seconds wasn't), and about 87,000 combinations."""
+    """A random, never-recorded phrase of three colour-and-object pairs, such as "purple wombat silver rocket green
+    teapot": about four seconds of speech, enough for a steady voiceprint. Words only: on an 8 kHz phone line speech
+    recognition got spoken digits wrong, not just written differently ("three one two nine" came back "3923").
+    Three distinct colours and three distinct objects: 10*9*8 * 12*11*10 = 950,400 phrases (more than the 87,000
+    of the old colour, object and four digits), so an old recording almost never fits."""
     rng = rng or secrets.SystemRandom()
-    digits = [rng.choice(DIGIT_WORDS)]
-    while len(digits) < 4:  # never the same digit twice in a row: speech recognition writes "three three three" as "33"
-        d = rng.choice(DIGIT_WORDS)
-        if d != digits[-1]:
-            digits.append(d)
-    return " ".join([rng.choice(COLOURS), rng.choice(THINGS), *digits])
+    colours, things = rng.sample(COLOURS, 3), rng.sample(THINGS, 3)
+    return " ".join(w for pair in zip(colours, things) for w in pair)
+
+
+def challenge_line(phrase: str) -> str:
+    """The phrase as spoken: a full stop after each pair, or callers can't follow it at normal speed."""
+    w = phrase.split()
+    return ". ".join(" ".join(w[i:i + 2]) for i in range(0, len(w), 2))
 
 
 def pass_mark(floor: float, consistency: float | None) -> float:
@@ -81,7 +86,7 @@ def pass_mark(floor: float, consistency: float | None) -> float:
 
 def _sounds_like(want: str, heard: str) -> bool:
     """A colour or object word misheard ("teapot" as "t pop"): it counts when it is nearer the word asked for than
-    to every other word on the same list. Digits must match exactly; they carry most of the phrase's randomness."""
+    to every other word on the same list. Digits must match exactly."""
     vocab = COLOURS if want in COLOURS else THINGS if want in THINGS else None
     if vocab is None or not heard or heard in SPOKEN_DIGITS:  # a digit is never a colour or object ("nine" ~ pink)
         return False

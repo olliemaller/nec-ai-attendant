@@ -25,10 +25,6 @@ def test_enrol_sentence_similarity():
 
 
 def test_challenge_phrase_and_check():
-    phrase = vid.challenge_phrase()
-    colour, thing, *digits = phrase.split()
-    assert colour in vid.COLOURS and thing in vid.THINGS and len(digits) == 4
-    assert all(d in vid.DIGIT_WORDS for d in digits)
     assert vid.challenge_ok("purple wombat seven four", "Purple wombat, 7 4.")
     assert vid.challenge_ok("purple wombat seven four", "um purple wombat seven four")
     assert not vid.challenge_ok("purple wombat seven four", "purple wombat seven")
@@ -49,11 +45,30 @@ def test_challenge_phrase_and_check():
     assert not vid.challenge_ok("red kangaroo four five zero nine", "green kangaroo 4509.")
     assert not vid.challenge_ok("red kangaroo four five zero nine", "head kangaroo 4508.")
     assert not vid._sounds_like("pink", "nine")  # a spoken digit never stands in for a colour or object
+
+
+def test_challenge_phrases_are_words_only():
+    # Real 8 kHz calls got the digits themselves wrong ("three one two nine" heard as "3923"), so no digits now.
     for p in (vid.challenge_phrase() for _ in range(200)):
-        d = p.split()[2:]
-        assert all(a != b for a, b in zip(d, d[1:])), p
+        w = p.split()
+        assert len(w) == 6 and not any(x in vid.SPOKEN_DIGITS for x in w), p
+        assert all(c in vid.COLOURS for c in w[0::2]) and all(t in vid.THINGS for t in w[1::2]), p
+        assert len(set(w)) == 6, p  # three different colours and three different objects
     phrases = {vid.challenge_phrase() for _ in range(50)}
-    assert len(phrases) > 40  # random each time: an old recording won't fit
+    assert len(phrases) > 45  # random each time: an old recording won't fit
+    assert vid.challenge_line("purple wombat silver rocket green teapot") == "purple wombat. silver rocket. green teapot"
+
+
+def test_word_challenge_check():
+    asked = "golden volcano silver kangaroo pink teapot"
+    assert vid.challenge_ok(asked, "Golden volcano, silver kangaroo, pink teapot.")
+    assert vid.challenge_ok(asked, "um, golden volcano. Silver kangaroo. Pink teapot")
+    assert vid.challenge_ok(asked, "goldenvolcano silverkangaroo pink T-pop")  # run together, a misheard object
+    assert not vid.challenge_ok(asked, "golden volcano silver kangaroo")  # a pair missing
+    assert not vid.challenge_ok(asked, "silver kangaroo golden volcano pink teapot")  # out of order
+    # a recording of a different phrase fails, even one sharing most of the words
+    assert not vid.challenge_ok(asked, "golden volcano silver kangaroo pink rocket")
+    assert not vid.challenge_ok(asked, "blue penguin red tractor green koala")
 
 
 def test_spoken_pin_digits():

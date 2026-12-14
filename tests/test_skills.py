@@ -326,20 +326,19 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
 def test_the_challenge_is_said_slowly_once(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     voice_ready(skills, monkeypatch, [])
-    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor one one two nine")
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor pink koala blue rocket")
     skills.tap = FakeTap()
     skills.route("0400000000", "16.1")
     started = run(skills.call_tool("verify_caller", {"person": "Alex"}, meta("16.1", caller="0400000000")))
-    words = "golden. tractor. one. one. two. nine"
     assert started["speak"] == started["say"] == (
-        f"To check it's you, please say these words after me, with the numbers one at a time. {words}.")
+        "To check it's you, please say these words after me. golden tractor. pink koala. blue rocket.")
 
 
 def test_an_allowlisted_number_gives_the_pin_then_still_needs_the_voice(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     import voiceid
     monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
-    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor one one two nine")
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor pink koala blue rocket")
     skills.app.store.set_numbers("allow", ["0491570100"])
     skills.route("0491570100", "19.1")
     voice_ready(skills, monkeypatch, [(True, True)])

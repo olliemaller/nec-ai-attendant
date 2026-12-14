@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.5] - 2026-12-14
+
+### Fixed
+
+- The voice check failed callers who said the challenge right: on an 8 kHz phone line speech recognition got
+  spoken digits wrong, not just written differently ("three one two nine" came back "3923", a trailing "zero"
+  went missing). Challenge phrases are now words only: three colour-and-object pairs such as "purple wombat,
+  silver rocket, green teapot", said a pair at a time. About 950,000 phrases instead of 87,000; the
+  speaker-score check is unchanged.
+
 ## [0.13.4] - 2026-12-14
 
 ### Fixed
