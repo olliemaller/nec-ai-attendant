@@ -5503,8 +5503,13 @@ class AriTap:
         """Where the PBX's externalMedia RTP may come from: the host in ari_url and any in skills_rtp_sources
         (Asterisk sends from its interface facing skills_rtp_host, which can be another address)."""
         loop = asyncio.get_running_loop()
-        hosts = [urlsplit(self.url).hostname, *(str(h) for h in self.cfg.get("skills_rtp_sources") or [])]
-        return {str(a[4][0]) for h in hosts for a in await loop.getaddrinfo(h, None)}
+        found = {str(a[4][0]) for a in await loop.getaddrinfo(urlsplit(self.url).hostname, None)}
+        for h in self.cfg.get("skills_rtp_sources") or []:
+            try:  # one bad extra entry must not cost the call its voice check
+                found |= {str(a[4][0]) for a in await loop.getaddrinfo(str(h), None)}
+            except OSError as exc:
+                LOG.warning("skills_rtp_sources entry %r not resolved (%s): skipped", h, type(exc).__name__)
+        return found
 
     async def listen(self, call_id: str, digits: bool = False) -> Listening:
         """Starts listening to the caller channel `call_id` (its Asterisk id)."""

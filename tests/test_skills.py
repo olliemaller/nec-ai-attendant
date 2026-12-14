@@ -886,7 +886,7 @@ def test_voice_check_audio_only_from_the_pbx():
 
 def test_voice_check_audio_also_from_the_pbxs_other_addresses(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
-    skills.cfg.update(ari_url="http://192.0.2.28:8088/ari", skills_rtp_sources=["198.51.100.1"])
+    skills.cfg.update(ari_url="http://192.0.2.28:8088/ari", skills_rtp_sources=["198.51.100.1", "no-such-host.invalid"])
     sources = run(at.AriTap(skills.cfg, "secret").pbx_addresses())
     assert sources == {"192.0.2.28", "198.51.100.1"}
     sink = []
