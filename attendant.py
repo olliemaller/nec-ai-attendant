@@ -1437,7 +1437,7 @@ class Brain:
                  tool_choice: str, stream: bool) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.cfg.llm_model,
-            "messages": messages,
+            "messages": one_system(messages),
             "tools": tools,
             "tool_choice": tool_choice,
             "temperature": 0.3,
@@ -1852,7 +1852,7 @@ class Brain:
                     nudged = True
                     LOG.info("[%s] claimed an action without a tool call; asking it to act", info.uuid[:8])
                     messages.append({"role": "assistant", "content": " ".join(wrote)})
-                    # A system message, so a caller saying "note from the phone system" can never look like one.
+                    # A phone-system note: one_system() keeps a caller from forging one (no brackets in their words).
                     messages.append({"role": "system", "content": (
                         "[note from the phone system, not the caller: you just said you would do something, or "
                         "that a message was taken, but did not call the tool. Call transfer_call or take_message "
@@ -1955,6 +1955,23 @@ def merge_message(old: str, new: str) -> str:
     if n in o:
         return old
     return f"{old.rstrip(' .')}. {new}"
+
+
+def one_system(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Qwen 3.5's chat template takes one system message, and only first: join the leading ones (the fixed part
+    stays first, so the prompt cache still matches) and send later phone-system notes as user turns. Brackets are
+    taken out of what the caller said, so only the phone system's notes can start with "[note from the phone system"."""
+    lead = 0
+    while lead < len(messages) and messages[lead].get("role") == "system":
+        lead += 1
+    out = [{"role": "system", "content": "\n".join(m["content"] for m in messages[:lead])}] if lead else []
+    for m in messages[lead:]:
+        if m.get("role") == "system":
+            m = {**m, "role": "user"}
+        elif m.get("role") == "user" and isinstance(m.get("content"), str):
+            m = {**m, "content": re.sub(r"[\[\]]", "", m["content"])}
+        out.append(m)
+    return out
 
 
 def clean_arg(value: Any) -> str:
