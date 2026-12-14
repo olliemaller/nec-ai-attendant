@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.3] - 2026-12-14
+
+### Fixed
+
+- Requests to the AI send one system message, first. Qwen 3.5's chat template refuses more than one and any
+  later in the conversation, so the attendant's own AI requests (warm-ups, voice set-up, its own message-taking,
+  the unsaved-message summary) got a 500. Mid-call phone-system notes now go as user turns, and brackets are
+  taken out of the caller's words so a caller can't forge one.
+
 ## [0.13.2] - 2026-12-14
 
 ### Fixed
