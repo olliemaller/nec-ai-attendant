@@ -39,7 +39,8 @@ delayed share prices (only the ticker is sent).
   "messages", "who_is_home"]`; an empty list gives the old rules: messages from an allowlisted number on
   the voice alone). On AVA calls, the right words in a voice that just misses can be confirmed with the
   PIN instead: that's enough to be recognised, leave a message or be put through, but for house control,
-  messages or who's home (it says whether the house is empty) the caller is asked to try the words again. Failed voice checks and PINs, lockouts, PIN-only
+  messages or who's home (it says whether the house is empty) the caller is asked to try the words again.
+  From an allowlisted number on AVA, the PIN is asked for first and the voice check follows. Failed voice checks and PINs, lockouts, PIN-only
   passes and house control from outside phones are sent as security events (dashboard WebSocket and Home
   Assistant, caller number masked), so an automation can send a phone notification. A
   mobile sounds different from a house phone, so each person can also enrol from an outside phone

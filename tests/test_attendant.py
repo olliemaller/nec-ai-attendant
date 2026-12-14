@@ -1940,6 +1940,42 @@ def test_house_tool_offers_other_homes(tmp_path):
     assert 'home="beach" for the beach house' in policy
 
 
+def test_house_control_tries_the_built_in_agent_then_checks_the_llm_agent(tmp_path, monkeypatch):
+    app = _app_with_beach(tmp_path)
+    app.ha_token = "home-token"
+    posts, states = [], [[{"entity_id": "light.study", "last_updated": "1"}]]
+
+    async def post(path, payload, home=""):
+        posts.append(payload["agent_id"])
+        kind = "error" if payload["agent_id"] == "conversation.home_assistant" else "action_done"
+        return {"response": {"response_type": kind, "speech": {"plain": {"speech": "Turning off the lights."}}}}
+
+    async def get(path):
+        return states[-1]
+
+    async def no_wait(_):
+        return None
+
+    app._ha_post, app._ha_get = post, get
+    monkeypatch.setattr(at.asyncio, "sleep", no_wait)
+    info = at.CallInfo("u1", caller="103", mode="internal")
+    # The built-in agent can't do it, the LLM agent says it did, but nothing changed: the caller is asked again.
+    res = asyncio.run(app.ha_converse(info, "turn off the lights"))
+    assert res["ok"] is False and "didn't actually change" in res["error"]
+    assert posts == ["conversation.home_assistant", app.cfg.ha_agent_id]
+
+    async def get_changed(path):  # this time a light reports back
+        states.append([{"entity_id": "light.study", "last_updated": "2"}])
+        return states[-2]
+
+    app._ha_get = get_changed
+    res = asyncio.run(app.ha_converse(info, "turn off the lights"))
+    assert res["ok"] and res["result"] == "Turning off the lights."
+    # A question isn't an action: no state check.
+    app._ha_get = None
+    assert asyncio.run(app.ha_converse(info, "is the heater on"))["ok"]
+
+
 def test_house_control_routes_to_the_named_home(tmp_path):
     app = _app_with_beach(tmp_path)
     posts = []
@@ -1966,8 +2002,8 @@ def test_house_control_routes_to_the_named_home(tmp_path):
     info, here, beach, again, bad, locked, outside = asyncio.run(go())
     assert here[0]["ok"] and beach[0]["ok"] and beach[0]["home"] == "the beach house"
     assert [p[2] for p in posts] == ["", "beach", "beach"]
-    assert posts[1][1]["agent_id"] == "conversation.home_assistant"
-    assert "conversation_id" not in posts[1][1] and posts[2][1]["conversation_id"] == "c-beach"
+    # HA's built-in agent goes first; it acted, so the configured agent isn't asked as well
+    assert all(p[1]["agent_id"] == "conversation.home_assistant" and "conversation_id" not in p[1] for p in posts)
     assert info.ha_conversation_id == "c-here" and info.home_conversations == {"beach": "c-beach"}
     assert bad[0]["ok"] is False and "unknown home" in bad[0]["error"]
     assert locked[0]["ok"] is False and outside[0]["ok"] is False and len(posts) == 3

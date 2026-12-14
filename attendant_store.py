@@ -36,7 +36,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 SCHEMA_VERSION = 1  # PRAGMA user_version: raise it with each new step in Store.__init__ (1 = 0.13.0)
 
 SCHEMA = """
@@ -570,6 +570,14 @@ class Store:
             "SELECT embedding, consistency FROM voiceprints_extra WHERE person = ?", (person,))]
         return out
 
+    def enrolled_voiceprints(self, person: str) -> list[tuple[list[float], float | None]]:
+        """all_voiceprints without the one learnt from calls (line "calls")."""
+        out = [(json.loads(r[0]), r[1]) for r in self.db.execute(
+            "SELECT embedding, consistency FROM voiceprints WHERE person = ? AND embedding IS NOT NULL", (person,))]
+        out += [(json.loads(r[0]), r[1]) for r in self.db.execute(
+            "SELECT embedding, consistency FROM voiceprints_extra WHERE person = ? AND line != 'calls'", (person,))]
+        return out
+
     def forget_voice(self, person: str) -> bool:
         """Deletes the voiceprint and the PIN: the person is back to not enrolled."""
         self.db.execute("DELETE FROM voiceprints_extra WHERE person = ?", (person,))
@@ -622,6 +630,7 @@ class Store:
         after = int((self.get_state("unlocked") or {}).get(f"{person}/{kind}", 0))
         # By epoch: local-time text sorts wrongly across a daylight-saving change. Older rows only have the text.
         return self.db.execute("SELECT COUNT(*) FROM voice_checks WHERE person = ? AND kind = ? AND passed = 0 "
+                               "AND COALESCE(detail, '') != 'nothing heard' "
                                "AND (epoch >= ? OR (epoch IS NULL AND time >= ?)) AND id > ?",
                                (person, kind, since_epoch, self.now(since_epoch), after)).fetchone()[0]
 

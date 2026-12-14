@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.1] - 2026-12-13
+
+Changes that had been running on a live system, now released on top of 0.13.0. All of 0.13.0's security
+fixes stay as they were.
+
+### Changed
+
+- **The PIN comes first from the caller's own phone.** On AVA calls from an allowlisted number, the voice
+  check asks for the keypad PIN first; once it's right, the spoken words follow and `voice_result` decides
+  as before. The PIN alone confirms nothing, and phone approval and the lockouts are unchanged.
+- **Challenge words are said once, slowly.** The words are read one at a time, the numbers as separate
+  sentences at a slower speed, and repeated only if the caller asks. Callers couldn't follow them at
+  normal speed.
+- **House control asks Home Assistant's built-in agent first.** It either acts or says it can't. Only then
+  does the configured (LLM) agent get the request, and for an action the attendant checks that a light,
+  switch, cover or similar device actually changed. If nothing changed, the caller is asked which room or
+  device they mean, instead of being told it was done.
+- **The approval notification says "Press and hold to approve"**, since the buttons only show on a long
+  press. A hang-up while an approval is pending is still logged as a timeout or denial, and a late
+  `approval_result` gets what already happened instead of an error.
+- **The voice is learnt from confirmed calls.** After a voice pass, the caller's answer is added to a
+  separate "calls" voiceprint, the last 8 calls. Never after a PIN fallback: that voice failed the check. Enrolment is left
+  as it is, and the learnt voiceprint is never used to judge what is learnt next.
+- `take_message` always names who the message is for ("anyone" if nobody), so the model can't leave it out;
+  a later "anyone" doesn't replace a named person.
+
+### Fixed
+
+- **An answer the system missed isn't a failed attempt.** A voice check where no words were recognised is
+  logged as "nothing heard" and doesn't count towards the hourly or daily lockout.
+- **Lost key presses aren't a wrong PIN.** When fewer than four digits arrive, the caller is asked once to
+  type the PIN again, with nothing logged or counted.
+- AVA's short "one moment" fillers no longer end the challenge prompt early or get counted as part of the
+  caller's answer, which made correct answers look missing.
+- When the model calls `voice_result` without starting a check, the real check starts (with the attendant's
+  own words) instead of the model making up words; with no check to start, the caller is asked their name.
+- A `pin_result` refused by a lockout now stops listening to the call.
+
 ## [0.13.0] - 2026-12-13
 
 Security fixes from a code audit. **Before deploying, add `&mode=${ATT_MODE}` to the dialplan's
