@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.2] - 2026-12-14
+
+### Fixed
+
+- The prompt-cache warm-ups (at start-up and at the start of each call) add a user turn when there is none.
+  Chat templates that require one (Qwen 3.5) answered them with a 500, so calls started with a cold cache.
+
 ## [0.13.1] - 2026-12-13
 
 Changes that had been running on a live system, now released on top of 0.13.0. All of 0.13.0's security

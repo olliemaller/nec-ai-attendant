@@ -925,7 +925,7 @@ def test_injection_attempts_end_the_call_without_the_llm():
 
     res, seen = asyncio.run(go())
     assert res["ATT_ACTION"] == "hangup"
-    assert not [m for m in seen if any(x.get("role") == "user" for x in m)]  # at most the warm-up
+    assert not [m for m in seen if any(x.get("role") == "user" for x in m)]  # the warm-up is not recorded in seen
 
 
 def test_spoofed_internal_mode_is_treated_as_outside():
@@ -2364,3 +2364,25 @@ def test_one_stuck_recording_doesnt_stop_the_purge(tmp_path, monkeypatch, caplog
     assert store.purge(90) == 2
     assert not (tmp_path / "rec" / "1764300000.2.wav").exists()
     assert "1764300000.1.wav" in caplog.text
+
+
+def test_warm_up_always_ends_with_a_user_turn():
+    """Qwen 3.5's chat template refuses a prompt with no user turn (500), so both warm-ups add one."""
+    cfg = at.load_config(None)
+    cfg["db_file"] = ""
+    brain = at.App(cfg, load_models=False).brain
+    sent = []
+
+    async def chat(messages, tools=None, max_tokens=None, tool_choice="auto"):
+        sent.append(messages)
+        return {"content": ""}
+
+    brain._chat = chat
+    greeting = [{"role": "assistant", "content": "Hello, who's calling?"}]
+    asyncio.run(brain.warm(at.CallInfo("startup"), []))
+    asyncio.run(brain.warm(at.CallInfo("w1"), greeting))
+    assert all(m[-1]["role"] == "user" for m in sent) and len(sent) == 2
+    assert sent[1][-2] == greeting[0]  # the cached prefix still ends with the greeting
+    asked = [{"role": "user", "content": "Is Sam home?"}]
+    asyncio.run(brain.warm(at.CallInfo("w2"), asked))
+    assert sent[2][-1] == asked[0]  # a real user turn is left alone

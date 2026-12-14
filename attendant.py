@@ -1766,6 +1766,9 @@ class Brain:
         """Load this call's prompt into llama's cache while the greeting plays, so the first reply is fast."""
         t0 = time.time()
         try:
+            if not any(m.get("role") == "user" for m in history):
+                # Some chat templates (Qwen 3.5) refuse a prompt with no user turn; the cached prefix ends before it.
+                history = [*history, {"role": "user", "content": "Hello."}]
             await self._chat([*self.system_messages(info), *history], self.tools_for(info), max_tokens=1)
             LOG.info("[%s] AI warmed in %.2f s", info.uuid[:8], time.time() - t0)
         except asyncio.CancelledError:
