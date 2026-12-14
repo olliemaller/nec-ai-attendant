@@ -3436,7 +3436,7 @@ def voice_failed(app: Any, info: CallInfo, person: str) -> str:
 def learn_voice(app: Any, info: CallInfo, person: str) -> None:
     """Enrolment records the caller directly, checks on AVA calls hear them through the ARI
     tap, and the two sound different to the model. So each confirmed call's challenge answer (right words, then
-    a voice pass or the PIN from an allowlisted number) feeds a separate "calls" voiceprint, recorded the same
+    a voice pass) feeds a separate "calls" voiceprint, recorded the same
     way the checks are. Numbers only (embeddings), the last 8 calls; enrolment is left as it is."""
     from voiceid import combine
 
@@ -3451,45 +3451,6 @@ def learn_voice(app: Any, info: CallInfo, person: str) -> None:
         app.store.save_extra_voiceprint(person, "calls", voiceprint.tolist(), app.voice.model.name, len(samples),
                                         consistency)
     LOG.info("[%s] voice learnt from this call for %s (%d calls kept)", info.uuid[:8], person, len(samples))
-
-
-def speech_only(listening: Any, since: float, min_s: float = 2.0) -> bytes:
-    """The caller's loud 20 ms frames since `since`, leaving out any frame within 0.5 s of AVA talking (its
-    echo, or both talking at once). b"" when there's under `min_s` of it."""
-    talk = np.array(sorted(listening._loud(listening.heard, since)))
-
-    def near_talk(t: float) -> bool:  # binary search: this runs on the event loop during a call
-        i = int(np.searchsorted(talk, t))
-        return any(0 <= j < talk.size and abs(t - talk[j]) < 0.5 for j in (i - 1, i))
-    keep = [f for t, f in listening.caller if t >= since and f.size
-            and float(np.sqrt(np.mean(f.astype(np.float64) ** 2))) > listening.speech_rms and not near_talk(t)]
-    # shortcut: frames are 20 ms of 8 kHz audio; assumes that frame size, check if the tap's framing changes
-    if sum(f.size for f in keep) < min_s * 8000:
-        return b""
-    return np.concatenate(keep).astype("<i2").tobytes()
-
-
-async def learn_from_speech(app: Any, info: CallInfo, person: str, pcm: bytes) -> str:
-    """Learn `person`'s voice from `pcm` if it already sounds like them; returns what happened (for the log)."""
-    from voiceid import cosine
-    if not pcm:
-        return "under 2 s of speech, skipped"
-    emb = await app.voice.embed(pcm)
-    store = app.store
-    prints = store.enrolled_voiceprints(person)  # not the learnt "calls" one, so it can't drift call by call
-    if not prints:
-        return "no voiceprint to compare with, skipped"
-    score = max(cosine(emb, v) for v, _ in prints)
-    rival = max((max((cosine(emb, v) for v, _ in store.all_voiceprints(p)), default=-1.0) for p in store.voiceprints()
-                 if p != person),
-                default=None)
-    if score < float(app.cfg.voice_threshold):
-        return f"score {score:.2f} below the floor, skipped"
-    if rival is not None and score - rival < float(app.cfg.get("voice_margin", 0.05)):
-        return f"score {score:.2f} too close to someone else ({rival:.2f}), skipped"
-    info.__dict__["voice_emb"] = (person, emb)
-    learn_voice(app, info, person)
-    return f"learnt (score {score:.2f})"
 
 
 def needs_voice_too(cfg: Any, info: CallInfo, action: str) -> str:
@@ -5080,28 +5041,6 @@ class Skills:
                 "say": "Please type your PIN on the keypad, then the hash key.",
                 "next": "Say exactly that to the caller, then call pin_result."}
 
-    async def _learn_after_pin(self, info: CallInfo, person: str) -> None:
-        """With PIN-only checks there's no spoken answer to learn from, so listen to the
-        caller's own speech for the next minute (never while AVA talks) and feed it to learn_voice. Two guards:
-        it must already sound like `person` (at least the voice floor, and closer to them than to anyone else in
-        the house by voice_margin), so someone else who knows the PIN can't train it; and it needs 2 s of speech."""
-        if info.call_id in self.checks:  # listen() would stop that check's listener
-            LOG.info("[ava %s] voice not learnt: a check is under way", info.call_id)
-            return
-        try:
-            listening = await self.tap.listen(info.call_id)
-        except Exception as exc:  # noqa: BLE001
-            LOG.info("[ava %s] voice not learnt (can't listen): %s", info.call_id, exc)
-            return
-        try:
-            since = time.monotonic()
-            await asyncio.sleep(75)  # the tap stops itself at 90 s
-            pcm = speech_only(listening, since)
-        finally:
-            await self.tap.stop(listening)
-        why = await learn_from_speech(self.app, info, person, pcm)
-        LOG.info("[ava %s] voice from normal speech for %s: %s", info.call_id, person, why)
-
     async def pin_result(self, info: CallInfo) -> dict[str, Any]:
         from voiceid import check_pin
 
@@ -5160,10 +5099,7 @@ class Skills:
             self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages
             self.passes.pop((info.call_id, person), None)
             security_alert(self.app, info, "pin_fallback", person, "verify")
-            if info.allowlisted:  # the right phone and the PIN: safe to learn this call's voice from
-                learn_voice(self.app, info, person)
-                if self.tap is not None and self.app.voice is not None:  # and from their normal speech
-                    self.app.spawn(self._learn_after_pin(info, person))
+            # never learn here: this voice failed the check, and learning it would let a PIN holder retrain it
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
         args = {**then, "then": str(then.get("then") or "house")}
         step = approval_step(self.cfg, info, args["then"])

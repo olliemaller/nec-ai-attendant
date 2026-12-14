@@ -24,9 +24,8 @@ fixes stay as they were.
 - **The approval notification says "Press and hold to approve"**, since the buttons only show on a long
   press. A hang-up while an approval is pending is still logged as a timeout or denial, and a late
   `approval_result` gets what already happened instead of an error.
-- **The voice is learnt from confirmed calls.** After a voice pass, or the PIN from an allowlisted number,
-  the caller's answer (or up to a minute of their normal speech, if it already sounds like them and not like
-  anyone else in the house) is added to a separate "calls" voiceprint, the last 8 calls. Enrolment is left
+- **The voice is learnt from confirmed calls.** After a voice pass, the caller's answer is added to a
+  separate "calls" voiceprint, the last 8 calls. Never after a PIN fallback: that voice failed the check. Enrolment is left
   as it is, and the learnt voiceprint is never used to judge what is learnt next.
 - `take_message` always names who the message is for ("anyone" if nobody), so the model can't leave it out;
   a later "anyone" doesn't replace a named person.

@@ -357,6 +357,21 @@ def test_an_allowlisted_number_gives_the_pin_then_still_needs_the_voice(tmp_path
     done = run(skills.call_tool("voice_result", {}, m))
     assert done["ok"] and info.voice_person == "Alex" and info.verified_by == "voice+pin"
 
+
+def test_an_allowlisted_number_with_the_wrong_pin_gets_no_voice_check(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    import voiceid
+    monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    skills.route("0491570100", "19.2")
+    voice_ready(skills, monkeypatch, [(True, True)])
+    skills.tap = FakeTap("1357")
+    m = meta("19.2", "It's Alex.", caller="0491570100")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    wrong = run(skills.call_tool("pin_result", {}, m))
+    info = skills.calls["19.2"]
+    assert wrong["ok"] is False and not info.pin_ok and info.voice_person == "" and "19.2" not in skills.checks
+
 def test_ava_asking_again_gets_the_running_check(tmp_path, monkeypatch):
     """AVA keeps no tool history between turns: after the caller answers it calls verify_caller (or the tool
     that needed the PIN) again. That must give the result of the check under way, not start a new one."""
