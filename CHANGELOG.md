@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.6] - 2026-12-17
+
+### Fixed
+
+- After a failed voice check the AI could start a second one on the same call, with new words, by calling
+  `verify_caller` again (or `voice_result` with no check running). The one retry inside the check already
+  covers silence and misheard words, so a failed check is now final for the call: both are refused and the
+  AI is told to take a message or put the caller through. Only the hourly lockout used to stop this.
+- The failed check now also carries over when the AI hands the call to another agent, and a PIN-only caller
+  whose voice check failed is no longer told to try the voice check again.
+
 ## [0.13.5] - 2026-12-14
 
 ### Fixed
