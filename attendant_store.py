@@ -36,7 +36,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.13.5"
+VERSION = "0.13.6"
 SCHEMA_VERSION = 1  # PRAGMA user_version: raise it with each new step in Store.__init__ (1 = 0.13.0)
 
 SCHEMA = """

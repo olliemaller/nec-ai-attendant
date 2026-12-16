@@ -291,9 +291,11 @@ def test_voice_check_fails_closed(tmp_path, monkeypatch):
     failed = run(skills.call_tool("voice_result", {}, m))
     assert failed["ok"] is False and "failed" in failed["status"]  # right words, wrong voice: no second go
     assert skills.calls["9.1"].voice_person == "" and ("voice_failed", {"person": "Alex"}) in events
-    # voice_result with no check running (the model skipped verify_caller) starts the real check, with our words
-    again = run(skills.call_tool("voice_result", {}, m))
-    assert again["ok"] and skills.checks["9.1"]["kind"] == "voice" and again["say"].startswith("Let's try different")
+    # a failed check is final for the call: neither a new verify_caller (any name) nor voice_result starts another
+    for name, args in (("verify_caller", {"person": "Alex"}), ("verify_caller", {"person": "Sam"}), ("voice_result", {})):
+        again = run(skills.call_tool(name, args, m))
+        assert again["ok"] is False and "already failed" in again["error"], (name, again)
+    assert "9.1" not in skills.checks
     assert run(skills.call_tool("read_messages", {}, m))["ok"] is False
 
 
@@ -493,6 +495,23 @@ def test_handover_carries_how_the_caller_was_verified(tmp_path, monkeypatch):
     assert skills.calls["33.2"].verified_by == "pin"
     m = meta("33.2", "Turn on the lights", caller="0400000000")
     assert run(skills.call_tool("house_control", {"request": "turn on the lights"}, m))["ok"] is False
+
+
+def test_a_failed_voice_check_stays_final_across_a_handover(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [])
+    skills.route("0400000000", "33.3")
+    first = skills.calls["33.3"]
+    first.voice_person, first.pin_ok, first.verified_by = "Alex", True, "pin"
+    first.flags.append("voice_failed")  # the two-factor voice check after the PIN failed
+    assert skills.route("0400000000", "33.4", "house_control", "33.3") == "house_control"
+    assert "voice_failed" in skills.calls["33.4"].flags
+    m = meta("33.4", "Turn on the lights", caller="0400000000")
+    house = run(skills.call_tool("house_control", {"request": "turn on the lights"}, m))
+    assert house["ok"] is False and "already failed" in house["error"], house
+    again = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert again["ok"] is False and "already failed" in again["error"], again
+    assert "33.4" not in skills.checks
 
 
 def test_no_voice_tools_without_the_tap(tmp_path, monkeypatch):

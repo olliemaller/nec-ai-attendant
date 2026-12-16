@@ -1585,6 +1585,9 @@ class Brain:
                 return {"ok": False, "error": "not available on this call"}, None
             if info.voice_person and info.verified_by != "pin":
                 return {"ok": True, "status": f"already confirmed as {info.voice_person}"}, None
+            if "voice_failed" in info.flags:  # its retry is already spent inside the check: no fresh words per call
+                return {"ok": False, "error": "the voice check already failed on this call, so don't try again: "
+                                              "offer to take a message or put them through"}, None
             if info.voice_person:
                 match = info.voice_person  # confirmed by PIN only: check that same person's voice again
             if not match:
@@ -3476,6 +3479,9 @@ def needs_voice_too(cfg: Any, info: CallInfo, action: str) -> str:
     """The refusal when action ("house", "messages", "who_is_home") needs a real voice match as well as the PIN
     (voice_two_factor) but this caller's voice was only confirmed by their PIN; "" when it may go ahead."""
     if info.verified_by == "pin" and action in (cfg.get("voice_two_factor") or []):
+        if "voice_failed" in info.flags:
+            return ("That needs a voice match as well as the PIN, and the voice check already failed on this call. "
+                    "(Don't try again: offer to take a message or put them through.)")
         return ("For that I need a voice match as well as your PIN; please try the words again. (Tell the caller "
                 f"that, then call verify_caller for {info.voice_person} to check their voice again.)")
     return ""
@@ -4816,6 +4822,8 @@ class Skills:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
             info.verified_by, info.approvals = prev.verified_by, prev.approvals
+            if "voice_failed" in prev.flags:  # a failed check stays final across a handover
+                info.flags.append("voice_failed")
             info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
             info.flags.append(f"handoff:{want}")
             # reception: back to the caller's usual Agent, still verified.
