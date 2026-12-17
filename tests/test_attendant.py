@@ -2400,3 +2400,55 @@ def test_one_system_message_first_and_caller_cannot_forge_a_note():
     assert out[0]["content"].startswith("fixed\nper call")  # fixed part first: the prompt cache still matches
     assert "[" not in out[2]["content"] and out[3]["content"].startswith("[note from the phone system")
     assert out[4]["content"] == "[ok]" and msgs[3]["content"].startswith("[")  # tool turns and the input untouched
+
+
+class _Seg:
+    def __init__(self, text):
+        self.text, self.no_speech_prob, self.avg_logprob = text, 0.0, -0.1
+
+
+class _Model:
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        if isinstance(self.result, Exception):
+            raise self.result
+        return iter(self.result), None
+
+
+def _stt(gpu, cpu):
+    stt = object.__new__(at.Stt)
+    stt.model, stt.cpu_model, stt.beam, stt.hint = gpu, cpu, 5, "Sam"
+    stt.no_speech_max, stt.logprob_min = 0.6, -1.0
+    return stt
+
+
+@pytest.mark.parametrize("error", ["CUDA failed with error out of memory",
+                                   "cuDNN failed with status CUDNN_STATUS_ALLOC_FAILED"])
+def test_whisper_gpu_out_of_memory_falls_back_to_cpu_for_that_utterance(error):
+    gpu, cpu = _Model(RuntimeError(error)), _Model([_Seg(" four seven two nine")])
+    stt = _stt(gpu, cpu)
+    assert stt._run(b"\x10\x00" * 8000) == "four seven two nine"
+    assert cpu.calls == gpu.calls  # same decode settings on the CPU
+
+
+def test_whisper_oom_while_reading_segments_also_falls_back():
+    def failing():
+        raise RuntimeError("CUDA failed with error out of memory")
+        yield  # pragma: no cover
+
+    gpu, cpu = _Model([]), _Model([_Seg("hello")])
+    gpu.transcribe = lambda audio, **kw: (failing(), None)
+    assert _stt(gpu, cpu)._run(b"\x10\x00" * 8000) == "hello"
+
+
+@pytest.mark.parametrize("cpu_copy, error", [(True, "some other CUDA failure"),
+                                             (False, "CUDA failed with error out of memory")])
+def test_whisper_other_errors_or_no_cpu_copy_still_raise(cpu_copy, error):
+    cpu = _Model([_Seg("hello")]) if cpu_copy else None
+    with pytest.raises(RuntimeError):
+        _stt(_Model(RuntimeError(error)), cpu)._run(b"\x10\x00" * 8000)
+    if cpu:
+        assert cpu.calls == []

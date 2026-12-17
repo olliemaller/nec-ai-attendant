@@ -46,6 +46,9 @@ OFFLINE_ENV = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISAB
                "DO_NOT_TRACK": "1"}
 for _key, _value in OFFLINE_ENV.items():
     os.environ.setdefault(_key, _value)
+# The GPU is shared: let CTranslate2 keep Whisper's encoder buffers (up to 256 MiB blocks, 1 GiB cache) after the
+# warm-up decode, so a neighbour that grows between calls can't take them. The default caches only 16 MiB blocks.
+os.environ.setdefault("CT2_CUDA_CACHING_ALLOCATOR_CONFIG", "2,10,28,1073741824")
 
 LOG = logging.getLogger("attendant")
 
@@ -826,6 +829,12 @@ class Stt:
         else:
             raise RuntimeError(f"no usable Whisper device: {last}")
         LOG.info("Whisper %s on %s (%s)", cfg.whisper_model, self.device, cfg.whisper_compute)
+        self.cpu_model = None
+        if self.device == "cuda":
+            try:  # loaded now, so a GPU out-of-memory mid-call falls back without a load pause
+                self.cpu_model = WhisperModel(self.path, device="cpu", compute_type="int8", local_files_only=True)
+            except Exception as exc:  # noqa: BLE001 - without it a GPU OOM just loses that utterance, as before
+                LOG.warning("Whisper CPU fallback copy not loaded: %s", exc)
         self.beam = int(cfg.get("stt_beam_size", 5))
         self.no_speech_max = float(cfg.stt_no_speech_max)
         self.logprob_min = float(cfg.stt_logprob_min)
@@ -841,14 +850,7 @@ class Stt:
         top = float(np.max(np.abs(x))) if x.size else 0.0
         if 0.0 < top < 0.5:  # lift quiet callers, at most 8x, so Whisper hears them clearly
             x = x * min(8.0, 0.8 / top)
-        segments, _ = self.model.transcribe(
-            resample(x, RATE, 16000).astype(np.float32),
-            language="en",
-            beam_size=int(self.beam),
-            condition_on_previous_text=False,
-            without_timestamps=True,
-            hotwords=self.hint or None,
-        )
+        segments = self._decode(resample(x, RATE, 16000).astype(np.float32))
         kept, unclear = [], False
         for seg in segments:
             if seg.no_speech_prob <= self.no_speech_max and seg.avg_logprob < self.logprob_min and seg.text.strip():
@@ -863,6 +865,19 @@ class Stt:
         if not bare or bare in HALLUCINATIONS:
             return "", unclear
         return text, False
+
+    def _decode(self, audio: np.ndarray) -> list:
+        """Whisper segments; on a GPU out-of-memory, this one utterance is decoded by the CPU copy instead."""
+        args = dict(language="en", beam_size=int(self.beam), condition_on_previous_text=False,
+                    without_timestamps=True, hotwords=self.hint or None)
+        try:
+            return list(self.model.transcribe(audio, **args)[0])  # segments decode lazily: OOM can surface here
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if self.cpu_model is None or not ("out of memory" in msg or "alloc_failed" in msg):
+                raise
+            LOG.warning("Whisper GPU out of memory, this utterance runs on the CPU: %s", exc)
+            return list(self.cpu_model.transcribe(audio, **args)[0])
 
     async def transcribe(self, pcm8k: bytes) -> str:
         return (await self.transcribe_detail(pcm8k))[0]
