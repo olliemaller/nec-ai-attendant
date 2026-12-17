@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.7] - 2026-12-17
+
+### Fixed
+
+- When the shared GPU ran out of memory, Whisper failed every transcription (seen as `CUDA failed with error out
+  of memory`), so the caller's answers, PIN included, were lost until a restart. A CPU copy of the model is now
+  loaded at start-up next to the GPU one, and an utterance that hits a GPU out-of-memory or cuDNN/cuBLAS
+  allocation failure is transcribed on the CPU instead, more slowly than on the GPU. The next
+  utterance tries the GPU again. Other errors are handled as before.
+- CTranslate2 now keeps Whisper's GPU working memory after the start-up warm-up
+  (`CT2_CUDA_CACHING_ALLOCATOR_CONFIG`, only set when not already in the environment), so a neighbour that grows
+  between calls can't take it.
+
 ## [0.13.6] - 2026-12-17
 
 ### Fixed
