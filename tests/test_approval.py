@@ -494,9 +494,9 @@ def rounds_check(tmp_path, monkeypatch, embeddings, answers, late=0.0, **cfg):
 def test_two_rounds_with_fresh_words(tmp_path, monkeypatch):
     app, info, sc, note = rounds_check(tmp_path, monkeypatch, [ME, ME], ["purple wombat 7 4", "golden tractor 1 9"])
     assert "passed" in note and info.voice_person == "Alex"
-    # each round: the lead at normal speed, then the words slowly, one sentence per digit
-    assert sc.said[0].startswith("To check it's you") and sc.said[1].startswith("purple wombat. ")
-    assert sc.said[2].startswith("Thanks. And now these words") and sc.said[3].startswith("golden tractor. ")
+    # each round: the lead at normal speed, then the words slowly, two at a time with an answer after each
+    assert sc.said[0].startswith("To check it's you") and sc.said[1:3] == ["purple wombat.", "seven four."]
+    assert sc.said[3].startswith("Thanks. And now these words") and sc.said[4:] == ["golden tractor.", "one nine."]
     assert [c["passed"] for c in app.store.voice_checks()] == [True, True]
 
 
@@ -504,13 +504,13 @@ def test_the_second_round_must_pass_too(tmp_path, monkeypatch):
     # The voice must pass in each round on its own (the minimum counts): one good round doesn't carry a bad one.
     app, info, sc, note = rounds_check(tmp_path, monkeypatch, [ME, SOMEONE_ELSE],
                                        ["purple wombat 7 4", "golden tractor 1 9"])
-    assert "failed" in note and info.voice_person == "" and len(sc.said) == 4
+    assert "failed" in note and info.voice_person == "" and len(sc.said) == 6
     _, info, _, note = rounds_check(tmp_path / "b", monkeypatch, [ME, ME, ME],
                                     ["purple wombat 7 4", "orange kangaroo", "pink koala 8 2"])
     assert "passed" in note  # misheard words get the one retry, in either round
     _, info, sc, note = rounds_check(tmp_path / "c", monkeypatch, [ME, ME, ME],
                                      ["purple wombat 7 4", "orange kangaroo", "orange kangaroo"])
-    assert "failed" in note and len(sc.said) == 6
+    assert "failed" in note and len(sc.said) == 9
 
 
 def test_a_slow_start_fails_the_start_limit(tmp_path, monkeypatch):

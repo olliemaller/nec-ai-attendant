@@ -337,7 +337,7 @@ def test_voice_check_passes_and_fails(tmp_path, monkeypatch):
     sc = Script(s3, ["purple wombat", "orange kangaroo"])  # wrong words twice: two goes, then no
     app.voice.embed = embed_me
     note = asyncio.run(s3.voice_check(info3, "Alex"))
-    assert info3.voice_person == "" and len(sc.said) == 4  # two goes, each a lead plus the slow words
+    assert info3.voice_person == "" and len(sc.said) == 6  # two goes, each a lead plus two pairs of words
     checks = app.store.voice_checks()
     assert [c["passed"] for c in checks][:3] == [False, False, False]
     assert {c["detail"] for c in checks} >= {"ok", "voice didn't match", "wrong words"}
@@ -588,7 +588,7 @@ def test_challenge_answer_waits_through_a_pause(tmp_path, monkeypatch):
     before = s.seg.end_frames
     app.voice.embed = embed_me
     assert "passed" in asyncio.run(s.voice_check(info, "Alex"))
-    assert seen == [int(at.CHALLENGE_PAUSE_S * 1000)] and s.seg.end_frames == before
+    assert seen == [int(at.CHALLENGE_PAUSE_S * 1000)] * 2 and s.seg.end_frames == before
 
 
 # ---- a second voiceprint from an outside phone (the voice set-up line) ----

@@ -3063,19 +3063,27 @@ class CallSession:
         while passes < rounds:
             phrase = challenge_phrase()
             await self.say(lead, barge=False, tail=False)
-            await self.say(challenge_line(phrase) + ".", barge=False, tail=False, speed=CHALLENGE_SPEED)
-            asked = loop.time()  # the end of playback: the start-of-speech limit counts from here
-            await self.settle(barge=False)  # the echo tail is thrown away, so it can't count as their answer
-            seg, saved = self.seg, (self.seg.base_end, self.seg.end_frames)
-            seg.base_end = seg.end_frames = max(saved[1], int(CHALLENGE_PAUSE_S * 1000) // FRAME_MS)
-            try:
-                utt = await self._answer(8)
-            finally:
-                seg.base_end, seg.end_frames = saved
+            answers: list[tuple[bytes, float]] = []
+            for pair in challenge_line(phrase).split(". "):  # two words at a time: six are too many to remember
+                await self.say(pair + ".", barge=False, tail=False, speed=CHALLENGE_SPEED)
+                asked = loop.time()  # the end of playback: the start-of-speech limit counts from here
+                await self.settle(barge=False)  # the echo tail is thrown away, so it can't count as their answer
+                seg, saved = self.seg, (self.seg.base_end, self.seg.end_frames)
+                seg.base_end = seg.end_frames = max(saved[1], int(CHALLENGE_PAUSE_S * 1000) // FRAME_MS)
+                try:
+                    utt = await self._answer(8)
+                finally:
+                    seg.base_end, seg.end_frames = saved
+                if utt is None:
+                    break
+                # When they started talking: the end of the utterance, less its length and the silence after it.
+                silence = self.seg.last_silence_ms / 1000
+                started = loop.time() - asked - len(utt) / (2 * RATE) - silence
+                # Without the silence at its end, or the joined answer would be mostly gaps.
+                answers.append((utt[:len(utt) - int(silence * RATE) * 2], started))
             passed = words_ok = False
             if utt is not None:
-                # When they started talking: the end of the utterance, less its length and the silence after it.
-                started = loop.time() - asked - len(utt) / (2 * RATE) - self.seg.last_silence_ms / 1000
+                utt, started = join_answers(answers)
                 text, _ = await self._transcribe(utt)
                 try:
                     passed, words_ok = await judge_voice(self.app, info, person, phrase, text, utt, started,
@@ -3354,6 +3362,12 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
     if not passed and detail != NOTHING_HEARD:
         check_failed(app, info, person, "voice")
     return passed, words_ok
+
+
+def join_answers(answers: list[tuple[bytes, float]]) -> tuple[bytes, float]:
+    """The answers to a challenge's word pairs as one: joined, there is enough speech for a steady voiceprint. The
+    slowest start counts, so every pair must be answered in time."""
+    return b"".join(utt for utt, _ in answers), max(started for _, started in answers)
 
 
 def answer_late(cfg: Any, started: float) -> bool:
@@ -5003,12 +5017,19 @@ class Skills:
             return {"ok": False, "error": VOICE_BROKEN}
         phrase = challenge_phrase()
         self.tries[(info.call_id, person)] = tries + 1
+        first, *more = challenge_line(phrase).split(". ")  # two words at a time: six are too many to remember
         self.checks[info.call_id] = {"kind": "voice", "person": person, "phrase": phrase, "since": time.monotonic(),
-                                     "listening": listening, "tries": tries + 1}
+                                     "listening": listening, "tries": tries + 1, "more": more, "answers": [],
+                                     "lock": asyncio.Lock()}
         lead = ("To check it's you, please say these words after me." if tries == 0 else
-                "Thanks. And now these words." if tries == passes else "Let's try different words.")
-        line = f"{lead} {challenge_line(phrase)}."  # once only; repeated only if the caller asks
-        return {"ok": True, "speak": line, "say": line,
+                "Thanks. And now these words, please." if tries == passes else
+                "Let's try different words. Please say these two words:")
+        return self._say_words(self.checks[info.call_id], f"{lead} {first}.")
+
+    @staticmethod
+    def _say_words(check: dict[str, Any], line: str) -> dict[str, Any]:
+        check["line"] = line
+        return {"ok": True, "speak": line, "say": line,  # once only; repeated only if the caller asks
                 "next": "Say exactly that to the caller and wait for them to repeat it, then call voice_result. "
                         "Only if the caller asks to hear the words again, say them again exactly."}
 
@@ -5018,10 +5039,25 @@ class Skills:
             line = "Sorry, who am I speaking with?"  # never read the tool error to the caller
             return {"ok": False, "speak": line, "say": line,
                     "error": "no voice check is running: when they say their name, call verify_caller with it"}
+        async with check["lock"]:  # a pause between the two words can make AVA ask twice at once
+            if self.checks.get(info.call_id) is check:
+                check.pop("result", None)  # if this one fails unexpectedly, the last pair's line must not be reused
+                check["result"] = await self._voice_answer(info, check)
+        # The one that waited gets the same result: AVA may have dropped the first reply.
+        return check.get("result") or {"ok": False, "error": VOICE_BROKEN}
+
+    async def _voice_answer(self, info: CallInfo, check: dict[str, Any]) -> dict[str, Any]:
         heard = await check["listening"].answer(check["since"], float(self.cfg.get("voice_answer_within", 3.5)))
-        if heard == "not_said":
-            return {"ok": False, "error": "say the words to the caller first, then call voice_result once they've "
-                                          "repeated them"}
+        if heard == "not_said":  # AVA drops a line when the caller speaks before it starts: say it again
+            check["since"] = time.monotonic()
+            return self._say_words(check, check["line"])
+        if heard is not None:
+            check["answers"].append(heard)
+            if check["more"]:
+                check["listening"].caller.clear()  # done with: the audio kept is limited to a minute
+                check["listening"].heard.clear()
+                check["since"] = time.monotonic()
+                return self._say_words(check, f"Thanks. Now please say these two words: {check['more'].pop(0)}.")
         self.checks.pop(info.call_id, None)
         await self.tap.stop(check["listening"])
         person = check["person"]
@@ -5031,7 +5067,7 @@ class Skills:
             if retry:
                 return {"ok": False, "error": "the caller didn't say anything: call verify_caller again for new words"}
             return {"ok": False, "status": voice_failed(self.app, info, person)}
-        utt, started = heard
+        utt, started = join_answers(check["answers"])
         late = answer_late(self.cfg, started)
         text = ""
         if self.app.stt is not None:
@@ -5421,14 +5457,17 @@ class Listening:
             if not loud and now - since > wait:
                 return None
             if loud and now - loud[-1] > 1.2:  # the challenge pauses between words; 1.2 s quiet is its end
-                # The longest stretch is the prompt: AVA's short "one moment" fillers, before it or after the
-                # caller's answer, must not count as its end (a late one made every answer look missing).
+                # The prompt is the first real stretch of speech. Nothing AVA says later may count as its end: a
+                # filler would hide the answer, and "are you still there?" would restart the clock for a late one.
+                # A stretch already playing at `since` is the tail of a filler (up to 2.35 s), unless it is longer:
+                # then the prompt followed it without a gap.
                 runs, start = [], loud[0]
                 for a, b in zip(loud, loud[1:] + [None]):
                     if b is None or b - a > 1.2:
                         runs.append((start, a))
                         start = b
-                return max(runs, key=lambda r: r[1] - r[0])[1]
+                return next((b for a, b in runs if b - a >= (1.0 if a > since + 0.1 else 2.4)),
+                            max(runs, key=lambda r: r[1] - r[0])[1])
             await asyncio.sleep(0.1)
         return None
 

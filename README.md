@@ -33,7 +33,7 @@ delayed share prices (only the ticker is sent).
 - **Call recording** through Asterisk MixMonitor, with automatic deletion after 90 days.
 - **Ignores tones, TV and its own echo**, and can be interrupted mid-sentence.
 - **Voice ID:** household members enrol by phone (six sentences); calling from outside, they repeat
-  six random words straight away and must sound like themselves, by their own pass mark, and more like
+  six random words, two at a time, straight away and must sound like themselves, by their own pass mark, and more like
   themselves than anyone else in the house. Hearing their messages and controlling the house need both
   the voice match and their keypad PIN on the same call (`voice_two_factor`, default `["house",
   "messages", "who_is_home"]`; an empty list gives the old rules: messages from an allowlisted number on
