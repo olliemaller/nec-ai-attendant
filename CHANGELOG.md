@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.9] - 2026-12-22
+
+### Changed
+
+- AVA calls: when one pair of voice check words is misheard, or the caller says something else such as "can you
+  repeat that?", the check asks for two different words instead of failing the whole answer. At most twice a go, and
+  never words from earlier in the check, so there is no extra time to prepare a cloned voice. A pair that is still
+  wrong after that fails the go, even if a later answer contains its words. The voice match is unchanged.
+
 ## [0.13.8] - 2026-12-22
 
 ### Changed
