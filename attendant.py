@@ -3471,6 +3471,9 @@ def pin_given(info: CallInfo) -> None:
         info.verified_by = "voice+pin" + ("+app" if info.verified_by.endswith("+app") else "")
 
 
+NOT_CONFIRMED = "Sorry, I couldn't confirm it's you on this call, but I can take a message or put you through."
+
+
 def voice_failed(app: Any, info: CallInfo, person: str) -> str:
     info.flags.append("voice_failed")
     app.spawn(app.ha_event(info, "voice_failed", person=person))
@@ -4989,6 +4992,10 @@ class Skills:
             elif info.pending == "approve":
                 result = self.approval_start(info, dict(info.pending_args))
             info.pending = ""
+        if ("voice_failed" in info.flags and not info.voice_person and name != "take_message"
+                and not result.get("ok")):
+            # Said word for word: a small model keeps asking for the check again when the caller insists who they are.
+            result = {**result, "speak": NOT_CONFIRMED, "say": NOT_CONFIRMED}
         self.app.log_turn(info, "tool", "", tool=name, args=args, result=result)
         return result
 

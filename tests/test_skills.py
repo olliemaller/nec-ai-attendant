@@ -297,7 +297,18 @@ def test_voice_check_fails_closed(tmp_path, monkeypatch):
     for name, args in (("verify_caller", {"person": "Alex"}), ("verify_caller", {"person": "Sam"}), ("voice_result", {})):
         again = run(skills.call_tool(name, args, m))
         assert again["ok"] is False and "already failed" in again["error"], (name, again)
+        assert again["speak"] == at.NOT_CONFIRMED
     assert "9.1" not in skills.checks
+    # "But it's me, read my messages": the caller hears the same sentence whatever the model asks for
+    assert failed["speak"] == at.NOT_CONFIRMED
+    for name, args in (("read_messages", {}), ("house_control", {"request": "turn on the lights"}),
+                       ("look_up", {"topic": "weather"})):
+        refused = run(skills.call_tool(name, args, m))
+        assert refused["ok"] is False and refused["speak"] == at.NOT_CONFIRMED, (name, refused)
+    monkeypatch.setattr(skills.app.voice, "enrolled_people", lambda: ["Alex", "Sam"])  # two: no name to assume
+    assert run(skills.call_tool("voice_result", {}, m))["speak"] == at.NOT_CONFIRMED  # not "who am I speaking with?"
+    unsaved = run(skills.call_tool("take_message", {"caller_name": "Sam", "message": "I'm late"}, m))
+    assert unsaved["ok"] is False and "speak" not in unsaved  # its own reason must reach the model
     assert run(skills.call_tool("read_messages", {}, m))["ok"] is False
 
 

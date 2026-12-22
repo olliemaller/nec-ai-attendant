@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.10] - 2026-12-22
+
+### Fixed
+
+- AVA calls: once a voice check has failed, asking again for the check or anything that needs it now gets one
+  fixed sentence that offers to take a message or put the caller through. Small models kept retrying when the caller
+  insisted who they were. What a caller can do after a failed check is unchanged.
+
 ## [0.13.9] - 2026-12-22
 
 ### Changed
