@@ -221,6 +221,7 @@ def test_skills_stay_off_without_a_proper_token(tmp_path, monkeypatch, token):
 class FakeListening:
     def __init__(self, answers):
         self.answers = answers  # shared with the tap: each listen takes the next answer
+        self.caller, self.heard = [], []
 
     async def answer(self, since, within):
         return self.answers.pop(0)
@@ -254,6 +255,7 @@ def voice_ready(skills, monkeypatch, verdicts, pin=True):
         return verdicts.pop(0)
 
     monkeypatch.setattr(at, "judge_voice", judge)
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor")  # one pair: one answer a round
     return seen
 
 
@@ -269,7 +271,7 @@ def test_voice_check_on_an_ava_call(tmp_path, monkeypatch):
     assert started["ok"] and started["say"].startswith("To check it's you")
     assert skills.tap.listened == [("8.1", False)]
     early = run(skills.call_tool("voice_result", {}, m))
-    assert "say the words" in early["error"]  # AVA hadn't said the prompt yet: still listening
+    assert early["speak"] == started["speak"]  # AVA hadn't said the prompt yet: said again, still listening
     wrong = run(skills.call_tool("voice_result", {}, m))
     assert "verify_caller again" in wrong["error"]  # wrong words: one more go with new words
     again = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
@@ -325,22 +327,45 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
     assert skills.tap.stopped == stopped + 1 and "10.1" not in skills.checks
 
 
-def test_the_challenge_is_said_slowly_once(tmp_path, monkeypatch):
+def test_the_challenge_is_two_words_at_a_time(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
-    voice_ready(skills, monkeypatch, [])
+    seen = voice_ready(skills, monkeypatch, [(True, True)])
     monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor pink koala blue rocket")
-    skills.tap = FakeTap()
+    skills.tap = FakeTap((b"\1\0" * 800, 0.9), "not_said", (b"\2\0" * 800, 2.6), (b"\3\0" * 800, 0.8))
     skills.route("0400000000", "16.1")
-    started = run(skills.call_tool("verify_caller", {"person": "Alex"}, meta("16.1", caller="0400000000")))
-    assert started["speak"] == started["say"] == (
-        "To check it's you, please say these words after me. golden tractor. pink koala. blue rocket.")
+    m = meta("16.1", caller="0400000000")
+    started = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    assert started["speak"] == started["say"] == "To check it's you, please say these words after me. golden tractor."
+    skills.checks["16.1"]["listening"].caller.append("old audio")
+    second = run(skills.call_tool("voice_result", {}, m))
+    assert second["speak"] == second["say"] == "Thanks. Now please say these two words: pink koala." and not seen
+    assert skills.checks["16.1"]["listening"].caller == []
+    assert run(skills.call_tool("voice_result", {}, m))["speak"] == second["speak"]  # never said: nothing is skipped
+    third = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))  # AVA asks again: the same check goes on
+    assert third["say"] == "Thanks. Now please say these two words: blue rocket." and skills.calls["16.1"].voice_person == ""
+    assert run(skills.call_tool("voice_result", {}, m))["ok"]
+    # judged once, on all three answers together, and one slow start makes the whole answer late
+    assert seen == [("Alex", b"\1\0" * 800 + b"\2\0" * 800 + b"\3\0" * 800, True)]
+    assert len(skills.tap.listened) == 1 and skills.tap.stopped == 1
+
+
+def test_no_answer_to_a_later_pair_fails_the_go(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    seen = voice_ready(skills, monkeypatch, [])
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor pink koala")
+    skills.tap = FakeTap((b"\0\0" * 800, 0.9), None)
+    skills.route("0400000000", "16.2")
+    m = meta("16.2", caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    run(skills.call_tool("voice_result", {}, m))
+    res = run(skills.call_tool("voice_result", {}, m))
+    assert "didn't say anything" in res["error"] and "16.2" not in skills.checks and not seen
 
 
 def test_an_allowlisted_number_gives_the_pin_then_still_needs_the_voice(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     import voiceid
     monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
-    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor pink koala blue rocket")
     skills.app.store.set_numbers("allow", ["0491570100"])
     skills.route("0491570100", "19.1")
     voice_ready(skills, monkeypatch, [(True, True)])
@@ -583,6 +608,94 @@ def test_the_answer_stops_where_ava_speaks_again():
         pcm, started = await asyncio.wait_for(lst.answer(t0, 3.5), 1.0)
         assert 0.4 < started < 0.6 and len(pcm) < 120 * 320  # the answer alone, not the echo
     run(go())
+
+
+def test_fillers_longer_than_a_two_word_prompt_dont_hide_the_answer():
+    async def go():
+        for filler_before in (False, True):
+            lst = at.Listening("1.6", 500)
+            loud = at.np.full(160, 4000, at.np.int16)
+            t0 = at.time.monotonic() - 14
+            if filler_before:
+                lst.heard += [(t0 + i * 0.02, loud) for i in range(75)]  # the end of an earlier filler, 1.5 s
+            lst.heard += [(t0 + 3 + i * 0.02, loud) for i in range(100)]  # "Thanks. Now please say these two words: ...": 2 s
+            lst.caller += [(t0 + 5.4 + i * 0.02, loud) for i in range(60)]  # answered 0.4 s later, for 1.2 s
+            lst.heard += [(t0 + 8.0 + i * 0.02, loud) for i in range(80)]  # two fillers, 0.9 s apart
+            lst.heard += [(t0 + 10.5 + i * 0.02, loud) for i in range(80)]
+            pcm, started = await asyncio.wait_for(lst.answer(t0, 3.5), 1.0)
+            assert 0.3 < started < 0.5 and 60 * 320 <= len(pcm) < 90 * 320
+    run(go())
+
+
+@pytest.mark.parametrize("tail", [0, 1.0])
+def test_are_you_still_there_doesnt_restart_the_clock(tail):
+    """A caller who says nothing until AVA asks again is late, also when the prompt ran on from a filler's tail."""
+    async def go():
+        lst = at.Listening("1.7", 500)
+        loud = at.np.full(160, 4000, at.np.int16)
+        t0 = at.time.monotonic() - 20
+        lst.heard += [(t0 + i * 0.02, loud) for i in range(int(tail * 50))]
+        lst.heard += [(t0 + 1.5 + i * 0.02, loud) for i in range(100)]  # the two words: 2 s, over at 3.5
+        lst.heard += [(t0 + 13.0 + i * 0.02, loud) for i in range(75)]  # "Are you still there?"
+        lst.caller += [(t0 + 15.0 + i * 0.02, loud) for i in range(60)]  # answered 0.5 s after that
+        return await asyncio.wait_for(lst.answer(t0, 3.5), 1.0)
+
+    heard = run(go())
+    assert heard is None or heard[1] > 11
+
+
+@pytest.mark.parametrize("verdict, expected", [((False, False), "call verify_caller again"), ((False, True), "PIN")])
+def test_the_waiting_voice_result_gets_the_same_failed_result(tmp_path, monkeypatch, verdict, expected):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    seen = voice_ready(skills, monkeypatch, [verdict])
+    skills.tap = FakeTap((b"\1\0" * 800, 0.9))
+    skills.route("0400000000", "16.4")
+    m = meta("16.4", caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    skills.calls["16.4"].voice_person, skills.calls["16.4"].verified_by = "Alex", ""  # from an earlier step
+    inner = FakeListening.answer
+
+    async def slow(self, since, within):
+        await asyncio.sleep(0.01)
+        return await inner(self, since, within)
+
+    monkeypatch.setattr(FakeListening, "answer", slow)
+
+    async def both():
+        return await asyncio.gather(*[skills.call_tool("voice_result", {}, m) for _ in range(2)])
+
+    one, two = run(both())
+    assert one == two and expected in str(two) and "passed" not in str(two) and len(seen) == 1
+
+
+def test_two_voice_results_at_once_check_the_answer_once(tmp_path, monkeypatch):
+    """"golden" ... "tractor": AVA hears two turns and asks twice. One takes the answer, the other says where we are."""
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    seen = voice_ready(skills, monkeypatch, [(True, True)])
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden tractor pink koala")
+    skills.tap = FakeTap((b"\1\0" * 800, 0.9), "not_said", (b"\2\0" * 800, 0.9))
+    skills.route("0400000000", "16.3")
+    m = meta("16.3", caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    inner = FakeListening.answer
+
+    async def slow(self, since, within):
+        await asyncio.sleep(0.01)
+        return await inner(self, since, within)
+
+    monkeypatch.setattr(FakeListening, "answer", slow)
+
+    async def both():
+        return await asyncio.gather(*[skills.call_tool("voice_result", {}, m) for _ in range(2)])
+
+    async def go():
+        one, two = await both()
+        assert one["speak"] == two["speak"] == "Thanks. Now please say these two words: pink koala." and not seen
+        return await both()
+
+    one, two = run(go())
+    assert one["ok"] and one["status"] == two["status"] and "the caller is Alex" in two["status"]
+    assert len(seen) == 1 and skills.tap.stopped == 1
 
 
 def test_a_long_answer_stops_waiting_at_eight_seconds():

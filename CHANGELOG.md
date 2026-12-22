@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.8] - 2026-12-22
+
+### Changed
+
+- The voice check asks for its six words two at a time and waits for the caller to repeat each pair, on AVA calls
+  and on calls answered here: callers couldn't remember six words at once and swapped them. The answers are
+  joined and judged once, by the same words and voice match as before. Each of the three answers must now start
+  within `voice_answer_start_within`, not just one.
+
+### Fixed
+
+- AVA calls: a pause between two words could make AVA ask for the result twice and drop the next line. The
+  answer is now taken once, and a line the caller never heard is said again.
+- AVA calls: fillers such as "one moment" that together outlast the prompt no longer hide the caller's answer.
+
 ## [0.13.7] - 2026-12-17
 
 ### Fixed
