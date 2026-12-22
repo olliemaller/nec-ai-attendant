@@ -5020,6 +5020,7 @@ class Skills:
         first, *more = challenge_line(phrase).split(". ")  # two words at a time: six are too many to remember
         self.checks[info.call_id] = {"kind": "voice", "person": person, "phrase": phrase, "since": time.monotonic(),
                                      "listening": listening, "tries": tries + 1, "more": more, "answers": [],
+                                     "texts": [], "swaps": 0, "used": phrase.split(),
                                      "lock": asyncio.Lock()}
         lead = ("To check it's you, please say these words after me." if tries == 0 else
                 "Thanks. And now these words, please." if tries == passes else
@@ -5046,18 +5047,53 @@ class Skills:
         # The one that waited gets the same result: AVA may have dropped the first reply.
         return check.get("result") or {"ok": False, "error": VOICE_BROKEN}
 
+    async def _words_heard(self, utt: bytes) -> str | None:
+        """None when speech recognition isn't working: other words wouldn't help then."""
+        if self.app.stt is None:
+            return None
+        try:
+            return (await self.app.stt.transcribe_detail(utt))[0]
+        except Exception:  # noqa: BLE001
+            LOG.exception("speech recognition failed")
+            return None
+
+    def _other_words(self, info: CallInfo, check: dict[str, Any], text: str | None) -> str:
+        """The line asking for two new words when this pair was misheard, or the caller said something else ("can
+        you repeat that?"); "" to go on. At most twice a go, after that the go fails. Never words from earlier in
+        this go: that would give someone time to make a cloned voice say them."""
+        from voiceid import challenge_ok, other_pair
+
+        said, at = check["phrase"].split(), 2 * len(check["answers"])
+        if text is None or challenge_ok(" ".join(said[at:at + 2]), text):
+            return ""
+        if check["swaps"] >= 2:
+            check["wrong"] = text  # judged alone: a later answer can't make up for this pair
+            return ""
+        LOG.info("[ava %s] voice check %s: asked %r, heard %r: asking for two other words", info.call_id,
+                 check["person"], " ".join(said[at:at + 2]), text)
+        said[at:at + 2] = other_pair(check["used"])
+        check["used"] += said[at:at + 2]
+        check["phrase"], check["swaps"] = " ".join(said), check["swaps"] + 1
+        return f"Let's try two different words: {' '.join(said[at:at + 2])}."
+
     async def _voice_answer(self, info: CallInfo, check: dict[str, Any]) -> dict[str, Any]:
         heard = await check["listening"].answer(check["since"], float(self.cfg.get("voice_answer_within", 3.5)))
         if heard == "not_said":  # AVA drops a line when the caller speaks before it starts: say it again
             check["since"] = time.monotonic()
             return self._say_words(check, check["line"])
         if heard is not None:
-            check["answers"].append(heard)
-            if check["more"]:
+            text = await self._words_heard(heard[0])
+            line = self._other_words(info, check, text)
+            if not line:
+                check["answers"].append(heard)
+                check["texts"].append(text)
+                if check["more"]:
+                    line = f"Thanks. Now please say these two words: {check['more'].pop(0)}."
+            if line:
                 check["listening"].caller.clear()  # done with: the audio kept is limited to a minute
                 check["listening"].heard.clear()
                 check["since"] = time.monotonic()
-                return self._say_words(check, f"Thanks. Now please say these two words: {check['more'].pop(0)}.")
+                return self._say_words(check, line)
         self.checks.pop(info.call_id, None)
         await self.tap.stop(check["listening"])
         person = check["person"]
@@ -5069,12 +5105,7 @@ class Skills:
             return {"ok": False, "status": voice_failed(self.app, info, person)}
         utt, started = join_answers(check["answers"])
         late = answer_late(self.cfg, started)
-        text = ""
-        if self.app.stt is not None:
-            try:
-                text, _ = await self.app.stt.transcribe_detail(utt)
-            except Exception:  # noqa: BLE001
-                LOG.exception("speech recognition failed")
+        text = "" if None in check["texts"] else check.get("wrong", " ".join(check["texts"]))  # None: not their fault
         try:
             passed, words_ok = await judge_voice(self.app, info, person, check["phrase"], text, utt, started, late,
                                                  self.passes.get(key, 0) + 1)

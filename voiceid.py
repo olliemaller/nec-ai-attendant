@@ -69,6 +69,12 @@ def challenge_phrase(rng: secrets.SystemRandom | None = None) -> str:
     return " ".join(w for pair in zip(colours, things) for w in pair)
 
 
+def other_pair(used: list[str], rng: secrets.SystemRandom | None = None) -> list[str]:
+    """A colour and an object that aren't in the phrase yet."""
+    rng = rng or secrets.SystemRandom()
+    return [rng.choice([w for w in vocab if w not in used]) for vocab in (COLOURS, THINGS)]
+
+
 def challenge_line(phrase: str) -> str:
     """The phrase as spoken: a full stop after each pair, or callers can't follow it at normal speed."""
     w = phrase.split()

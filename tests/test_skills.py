@@ -1100,3 +1100,92 @@ def test_dropped_voice_check_audio_is_logged_but_not_for_every_packet(caplog):
         rtp.datagram_received(packet, ("192.0.2.99", 5000))
     dropped = [r for r in caplog.records if "192.0.2.99" in r.getMessage()]
     assert len(dropped) == 1 and rtp.dropped == 50
+
+
+class PairStt:
+    """Hears the given texts, one per answer; None: it fails."""
+
+    def __init__(self, *texts):
+        self.texts = list(texts)
+
+    async def transcribe_detail(self, pcm8k):
+        text = self.texts.pop(0)
+        if text is None:
+            raise RuntimeError("speech recognition is down")
+        return text, False
+
+
+def voice_check(tmp_path, monkeypatch, uid, answers, texts, verdict):
+    """Alex is asked for "golden teapot pink koala"; returns (each reply, what was judged, skills)."""
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    voice_ready(skills, monkeypatch, [])
+    judged = []
+
+    async def judge(app, info, person, phrase, text, utt, started, late, round_no=None):
+        judged.append((phrase, text, utt, late))
+        return verdict
+
+    monkeypatch.setattr(at, "judge_voice", judge)
+    monkeypatch.setattr("voiceid.challenge_phrase", lambda rng=None: "golden teapot pink koala")
+    monkeypatch.setattr(skills.app, "stt", PairStt(*texts))
+    skills.tap = FakeTap(*answers)
+    skills.route("0400000000", uid)
+    m = meta(uid, caller="0400000000")
+    run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
+    return [run(skills.call_tool("voice_result", {}, m)) for _ in answers], judged, skills
+
+
+@pytest.mark.parametrize("instead", ["hold him tight thought", "Sorry, can you repeat that please?", ""])
+def test_a_misheard_pair_is_asked_again_with_other_words(tmp_path, monkeypatch, instead):
+    a, b, c = b"\1\0" * 800, b"\2\0" * 800, b"\3\0" * 800
+    monkeypatch.setattr("voiceid.other_pair", lambda used, rng=None: ["blue", "rocket"])
+    replies, judged, _ = voice_check(tmp_path, monkeypatch, "30.1", [(a, 5.0), (b, 0.9), (c, 0.8)],
+                                     [instead, "Blue rocket.", "Pink koala."], (True, True))
+    assert replies[0]["speak"] == "Let's try two different words: blue rocket."
+    assert "then call voice_result" in replies[0]["next"]  # AVA runs the step this names
+    assert replies[1]["speak"] == "Thanks. Now please say these two words: pink koala."
+    assert replies[2]["ok"]
+    # the misheard answer is left out altogether: its sound, its words and its late start
+    assert judged == [("blue rocket pink koala", "Blue rocket. Pink koala.", b + c, False)]
+
+
+def test_other_words_are_offered_twice_at_most(tmp_path, monkeypatch):
+    answers = [(b"\1\0" * 800, 0.9)] * 4
+    replies, judged, skills = voice_check(tmp_path, monkeypatch, "30.2", answers, ["no"] * 4, (False, False))
+    assert [r.get("speak", "").startswith("Let's try two different") for r in replies] == [True, True, False, False]
+    assert len(judged) == 1 and "verify_caller again" in replies[3]["error"]
+    assert not skills.calls["30.2"].voice_person
+
+
+def test_a_later_answer_cannot_make_up_for_a_wrong_pair(tmp_path, monkeypatch):
+    texts = ["no", "no", "hmm", "blue rocket pink koala"]
+    monkeypatch.setattr("voiceid.other_pair", lambda used, rng=None: ["blue", "rocket"])
+    _, judged, _ = voice_check(tmp_path, monkeypatch, "30.3", [(b"\1\0" * 800, 0.9)] * 4, texts, (False, False))
+    assert [(phrase, text) for phrase, text, _, _ in judged] == [("blue rocket pink koala", "hmm")]
+
+
+def test_words_already_replaced_never_come_back(tmp_path, monkeypatch):
+    import voiceid
+    real, seen = voiceid.other_pair, []
+    monkeypatch.setattr(voiceid, "other_pair", lambda used, rng=None: seen.append(list(used)) or real(used))
+    voice_check(tmp_path, monkeypatch, "30.4", [(b"\1\0" * 800, 0.9)] * 2, ["no", "no"], (False, False))
+    assert "golden teapot pink koala".split() == seen[1][:4] and len(seen[1]) == 6
+
+
+def test_no_other_words_when_speech_recognition_fails(tmp_path, monkeypatch):
+    replies, judged, _ = voice_check(tmp_path, monkeypatch, "30.5", [(b"\1\0" * 800, 0.9)] * 2, [], (False, False))
+    assert replies[0]["speak"].startswith("Thanks. Now") and judged[0][1] == ""
+
+
+def test_one_speech_recognition_error_is_not_wrong_words(tmp_path, monkeypatch):
+    _, judged, _ = voice_check(tmp_path, monkeypatch, "30.6", [(b"\1\0" * 800, 0.9)] * 2, [None, "Pink koala."],
+                               (False, False))
+    assert judged[0][1] == ""  # judged as nothing heard, which doesn't count towards the lockout
+
+
+def test_other_words_are_new_ones():
+    import voiceid
+    used = "golden teapot pink koala blue rocket".split()
+    for _ in range(200):
+        colour, thing = voiceid.other_pair(used)
+        assert colour in voiceid.COLOURS and thing in voiceid.THINGS and not {colour, thing} & set(used)
