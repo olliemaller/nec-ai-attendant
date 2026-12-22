@@ -711,6 +711,7 @@ class CallInfo:
     pending: str = ""  # a scripted step to run after this turn: "verify", "pin" or "approve"
     pending_args: dict[str, Any] = field(default_factory=dict)
     test: bool = False  # a test call from the dashboard: nothing is saved, announced, transferred or changed
+    read_after: bool = False  # they asked for their messages, which started the check under way: read them if it passes
     fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
     timings: list[dict[str, Any]] = field(default_factory=list)  # one entry per reply: what the caller waited for
 
@@ -3472,6 +3473,7 @@ def pin_given(info: CallInfo) -> None:
 
 
 NOT_CONFIRMED = "Sorry, I couldn't confirm it's you on this call, but I can take a message or put you through."
+WRONG_PIN = "Sorry, that PIN wasn't right, but I can take a message or put you through."
 
 
 def voice_failed(app: Any, info: CallInfo, person: str) -> str:
@@ -4958,6 +4960,13 @@ class Skills:
             return {"ok": False, "error": "not available on this call"}
         args = args if isinstance(args, dict) else {}
         check = self.checks.get(info.call_id)
+        people = self.app.voice.enrolled_people() if self.app.voice is not None else []
+        if (name in ("read_messages", "house_control") and not check and info.allowlisted and info.mode != "internal"
+                and not info.voice_person and "voice_failed" not in info.flags and self.tap is not None
+                and len(people) == 1 and self.app.voice.has_pin(people[0])):
+            # Only one person it can be: start their check now. A house request is never kept: it must be asked again.
+            info.read_after = name == "read_messages"
+            name, args = "verify_caller", {"person": people[0]}
         if (name == "verify_caller" and check and check["kind"] == "voice"
                 and str(args.get("person") or check["person"]) == check["person"]):
             name = "voice_result"  # AVA keeps no tool history between turns, so after the reply it asks to verify again
@@ -4969,7 +4978,6 @@ class Skills:
         if name == "voice_result" and not (check and check["kind"] == "voice") and not info.voice_person:
             # the model made up its own check words and skipped verify_caller. Start the real
             # check (the one enrolled person, or the name it gave) so the caller hears the attendant's words.
-            people = self.app.voice.enrolled_people() if self.app.voice is not None else []
             person = clean_arg(args.get("person")) or (people[0] if len(people) == 1 else "")
             if person:
                 name, args = "verify_caller", {"person": person}
@@ -4997,6 +5005,10 @@ class Skills:
             # Said word for word: a small model keeps asking for the check again when the caller insists who they are.
             result = {**result, "speak": NOT_CONFIRMED, "say": NOT_CONFIRMED}
         self.app.log_turn(info, "tool", "", tool=name, args=args, result=result)
+        if info.call_id not in self.checks:  # passed, failed or never started: either way the request is used up
+            read, info.read_after = info.read_after, False
+            if read and result.get("ok") and info.voice_person and self.calls.get(info.call_id) is info:  # not hung up
+                return await self.call_tool("read_messages", {}, meta)
         return result
 
     # ---- voice ID and PIN on AVA calls (this box listens through ARI) --------------------------------------
@@ -5015,7 +5027,7 @@ class Skills:
                 return {**pin, "speak": line, "say": line}
         key = (info.call_id, person)
         tries, passes = self.tries.get(key, 0), self.passes.get(key, 0)
-        if tries - passes >= 2:  # one go may fail (silence, misheard words); a second ends the check
+        if tries - passes >= 2:  # one go may fail (nothing heard); a second ends the check
             return {"ok": False, "status": voice_failed(self.app, info, person)}
         try:
             listening = await self.tap.listen(info.call_id)
@@ -5050,7 +5062,11 @@ class Skills:
         async with check["lock"]:  # a pause between the two words can make AVA ask twice at once
             if self.checks.get(info.call_id) is check:
                 check.pop("result", None)  # if this one fails unexpectedly, the last pair's line must not be reused
-                check["result"] = await self._voice_answer(info, check)
+                try:
+                    check["result"] = await self._voice_answer(info, check)
+                finally:  # only now: a call that comes while the answer is judged must not start a second check
+                    if check.get("done") and self.checks.get(info.call_id) is check:
+                        del self.checks[info.call_id]
         # The one that waited gets the same result: AVA may have dropped the first reply.
         return check.get("result") or {"ok": False, "error": VOICE_BROKEN}
 
@@ -5094,21 +5110,21 @@ class Skills:
             if not line:
                 check["answers"].append(heard)
                 check["texts"].append(text)
-                if check["more"]:
+                if check["more"] and "wrong" not in check:  # a wrong pair has failed the go: ask for no more
                     line = f"Thanks. Now please say these two words: {check['more'].pop(0)}."
             if line:
                 check["listening"].caller.clear()  # done with: the audio kept is limited to a minute
                 check["listening"].heard.clear()
                 check["since"] = time.monotonic()
                 return self._say_words(check, line)
-        self.checks.pop(info.call_id, None)
+        check["done"] = True
         await self.tap.stop(check["listening"])
         person = check["person"]
         key = (info.call_id, person)
         retry = check["tries"] - self.passes.get(key, 0) < 2
         if heard is None:
             if retry:
-                return {"ok": False, "error": "the caller didn't say anything: call verify_caller again for new words"}
+                return await self.voice_start(info, person)
             return {"ok": False, "status": voice_failed(self.app, info, person)}
         utt, started = join_answers(check["answers"])
         late = answer_late(self.cfg, started)
@@ -5126,8 +5142,8 @@ class Skills:
             self.tries.pop(key, None)
             self.passes.pop(key, None)
             return {"ok": True, "status": voice_passed(info, person)}
-        if not words_ok and retry:
-            return {"ok": False, "error": "the words didn't match: call verify_caller again for new words"}
+        if not words_ok and retry and not text.strip():  # nothing was heard: not a wrong answer, so new words
+            return await self.voice_start(info, person)
         voice = self.app.voice
         if words_ok and not late and info.pin_ok and info.verified_by != "pin":
             # The PIN came first (allowlisted number): it stands in for the near miss without being asked again.
@@ -5194,7 +5210,8 @@ class Skills:
         if not passed:
             check_failed(self.app, info, person, "pin", "verify" if verify or first else str(then.get("then") or "house"))
             if first:
-                return {"ok": False, "error": "the PIN was wrong, so you can't confirm the caller is " + person +
+                return {"ok": False, "speak": WRONG_PIN, "say": WRONG_PIN,
+                        "error": "the PIN was wrong, so you can't confirm the caller is " + person +
                         ". Don't read messages or control anything; offer to take a message or put them through."}
             if verify:
                 return {"ok": False, "status": voice_failed(self.app, info, person)}

@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.13.11] - 2026-12-22
+
+### Changed
+
+- AVA calls: a wrong answer now ends the voice check for that call. The caller used to get a second go with new
+  words, and all the word pairs were asked even after one had already failed. A misheard pair is still swapped at most
+  twice, and hearing nothing at all still gets one more go.
+
+### Fixed
+
+- AVA calls: a caller on the allowlist who asks for their messages or house control before saying who they are was
+  refused. When only one person is enrolled, and has a PIN, their PIN and voice check now start straight away.
+  Messages are read once they pass; a house request is never kept, so it can't run later by surprise. What a caller
+  must pass is unchanged.
+- AVA calls: after a check with nothing heard, or a wrong PIN, the next sentence is said word for word. Small models
+  made up their own and repeated old check words.
+- AVA calls: a tool call that came while the last answer was being judged could start a second voice check.
+
 ## [0.13.10] - 2026-12-22
 
 ### Fixed
