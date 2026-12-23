@@ -1151,6 +1151,24 @@ def test_a_refused_message_gives_words_to_say_and_no_household_names(tmp_path, m
     assert ask("Alex Taylor", "sell the boat tomorrow")["say"] == message_first
     wrong = ask("Alex Taylor", "I'm running late", "Morgan")
     assert wrong["say"] == "Who is the message for?" and "Sam" not in str(wrong)
+    skills.cfg["ask_name_prompt"] = ""  # an empty prompt is off
+    assert "say" not in ask("unknown", "I'm running late")
+
+
+def test_a_message_that_could_not_be_saved_is_not_called_saved(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0491570156", "74.1", mode="outside")
+    args = {"caller_name": "Alex Taylor", "message": "I'm running late", "for_person": "Sam"}
+    ask = lambda: run(skills.call_tool("take_message", args, meta("74.1", "It's Alex Taylor.", "I'm running late")))
+    real = skills.app._append, skills.app._store
+    monkeypatch.setattr(skills.app, "_append", lambda *a: False)
+    monkeypatch.setattr(skills.app, "_store", lambda *a, **k: None)
+    lost = ask()
+    assert lost["ok"] is False and lost["say"] == at.MESSAGE_LOST
+    monkeypatch.setattr(skills.app, "_append", real[0])  # the disk has room again: the second try is kept
+    monkeypatch.setattr(skills.app, "_store", real[1])
+    again = ask()
+    assert again["ok"] is True and "note" not in again
 
 
 def test_route_takes_the_switches_parameter(tmp_path, monkeypatch):

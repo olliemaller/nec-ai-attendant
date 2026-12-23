@@ -272,6 +272,7 @@ DEFAULTS: dict[str, Any] = {
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
 NAME_FIRST = "Ask the caller's name first, then call transfer_call again with caller_name as they said it."
 # The message refusal that only needs the message itself: answered with ask_message_prompt, no extra LLM round.
+MESSAGE_LOST = "Sorry, I couldn't save that message."
 MESSAGE_FIRST = ("Not saved: the message must be what the caller actually said. Ask them what their message is, "
                  "then use their own words.")
 PROMISE = re.compile(r"\b((put|get)(ting)? you through|transfer(ring)? you|connect(ing)? you)\b[^?]*$", re.I | re.M)
@@ -1753,7 +1754,12 @@ class Brain:
                 self.app.update_message(info, prior["id"], merged)
                 return {"ok": True, "saved": True, "note": "added to the message already saved on this call"}, None
             info.saved.append(key)
-            msg_id = await self.app.save_message(info, record)
+            try:
+                msg_id = await self.app.save_message(info, record)
+            except OSError as exc:
+                LOG.error("[%s] %s", info.uuid[:8], exc)
+                info.saved.remove(key)  # so a second try isn't answered with "already saved"
+                return {"ok": False, "error": MESSAGE_LOST}, None
             info.messages[target] = {"id": msg_id, "record": record}
             return {"ok": True, "saved": True}, None
         if name == "end_call":
@@ -4814,14 +4820,18 @@ class App:
             info.flags.append("test_message_not_saved")
             LOG.info("[%s] test call: message not saved", info.uuid[:8])
             return None
-        self._append(self.cfg.messages_file, record)  # saved before anything else can fail
+        kept = self._append(self.cfg.messages_file, record)  # saved before anything else can fail
         msg_id = self._store("message", "message", info.call_id or None, record)
-        LOG.info("[%s] message saved", info.uuid[:8])
+        kept = kept or msg_id is not None
+        if kept:
+            LOG.info("[%s] message saved", info.uuid[:8])
         self.spawn(self.ha_event(info, "message", for_person=record.get("for_person", ""),
                                  callback_number=record.get("callback_number", ""),
                                  message=record.get("message", "")))
         if self.cfg.notify_url:
             self.spawn(self._notify(record))
+        if not kept:  # after the event and the notification: they may be the only trace of it
+            raise OSError("message not saved: neither the messages file nor the database took it")
         return msg_id
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
@@ -5202,10 +5212,10 @@ class Skills:
                 if "isn't in the household" in error:
                     result = {"ok": False, "error": "Not saved: nobody by that name here. Ask who it's for.",
                               "say": "Who is the message for?"}
-                elif error == MESSAGE_FIRST:
-                    result = {**result, "say": str(self.cfg.get("ask_message_prompt") or "")}
-                elif "name" in error:
-                    result = {**result, "say": str(self.cfg.get("ask_name_prompt") or "")}
+                elif say := (error if error == MESSAGE_LOST
+                             else self.cfg.get("ask_message_prompt") if error == MESSAGE_FIRST
+                             else self.cfg.get("ask_name_prompt") if "name" in error else ""):
+                    result = {**result, "say": str(say)}
             if info.pending == "verify":
                 result = await self.voice_start(info, str(info.pending_args.get("person", "")))
             elif info.pending == "pin":
@@ -5617,8 +5627,12 @@ class Skills:
             LOG.warning("[%s] after-call message failed: %s", info.uuid[:8], exc)
         text = " / ".join(said)[:1500]
         LOG.warning("[%s] message talked about but never saved: keeping the caller's words", info.uuid[:8])
-        await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
-                                                      f"everything the caller said) {text}"})
+        try:
+            await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
+                                                          f"everything the caller said) {text}"})
+        except OSError as exc:
+            LOG.error("[%s] %s", info.uuid[:8], exc)
+            return
         info.flags.append("message_unconfirmed")
         self._mark_message(info, ended)
 
