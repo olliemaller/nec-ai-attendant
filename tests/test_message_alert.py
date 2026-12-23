@@ -231,6 +231,37 @@ def test_past_the_limit_the_alert_is_an_ordinary_one(tmp_path):
     assert body["title"] == "Phone message for Alex" and "push" not in body["data"]
 
 
+def test_faked_numbers_share_a_daily_total_of_urgent_alerts(tmp_path):
+    guard = alert_app(tmp_path).guard
+    admitted = [guard.admit_urgent(caller(caller=f"04000001{n:02}")) for n in range(at.URGENT_PER_DAY_ALL + 5)]
+    assert admitted == [True] * at.URGENT_PER_DAY_ALL + [False] * 5
+
+
+def test_a_flood_of_messages_ends_in_one_last_alert(tmp_path, monkeypatch):
+    monkeypatch.setattr(at, "ALERTS_PER_DAY", 2)
+    app = alert_app(tmp_path)
+
+    async def scenario(ha):
+        for n in range(5):
+            info = caller(caller=f"040000010{n}", call_id=f"f{n}")
+            app.call_started(info)
+            await leave(app, info)
+            await asyncio.sleep(0.05)
+        await until(lambda: len(ha.sent) == 4)  # two alerts, then the last one on both phones
+        info.heard.append("it's urgent")  # an urgent one still gets through
+        await app.call_ended(info, hung_up=True)
+        await until(lambda: len(ha.sent) == 5)
+        await asyncio.sleep(0.1)
+        app.guard.alerts = (app.guard.alerts[0] - 86401, app.guard.alerts[1])  # a day later
+        await leave(app, caller(caller="0400000200"))
+        await until(lambda: len(ha.sent) == 6)
+
+    titles = [b["title"] for _, b in with_ha(app, scenario).sent]
+    assert titles == ["Phone message for Alex"] * 2 + ["More phone messages"] * 2 + [
+        "Urgent phone message for Alex", "Phone message for Alex"]
+    assert len(app.store.list_messages()) == 5  # all saved (the sixth had no call on record)
+
+
 # ---- AVA calls -----------------------------------------------------------------------------------------------
 def ava(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts=True, ha_timeout=1)

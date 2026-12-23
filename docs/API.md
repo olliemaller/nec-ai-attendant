@@ -232,6 +232,8 @@ approval_notify phone of the person it's for, or for all of them when nobody it 
 [{"action": "ATT_BLOCK_<nonce>", "title": "Block number", "destructive": true}] (when it may be blocked)}}`.
 Urgent comes from the caller's own words, not from the model: take_message has no field for it. An update of the
 message sends nothing more unless it has become urgent; that is looked at once more when the call ends.
+In 24 hours: 3 urgent alerts per number and 10 in all (then ordinary ones), and 30 ordinary ones, then one last
+"More phone messages". All counts are in memory and start again when the engine restarts.
 While any button is out (12 hours each) the engine keeps one WebSocket subscription to
 `mobile_app_notification_action`, as above, and connects again when it drops. An event whose data.action is exactly
 that name adds the number to the "block" list of /api/lists/block, once, and the same phones get "Number blocked" or

@@ -2184,6 +2184,7 @@ class Guard:
         self.cfg = cfg
         self.recent: dict[str, collections.deque[float]] = {}
         self.urgent: dict[str, list[float]] = {}  # number -> when it caused an urgent alert
+        self.alerts = (0.0, 0)  # when this day of ordinary message alerts began, and how many there were
         self.active = 0
         words = [w for w in cfg.get("blocked_words") or [] if w]
         self.words = re.compile(r"\b(" + "|".join(map(re.escape, words)) + r")\w*", re.I) if words else None
@@ -2214,10 +2215,17 @@ class Guard:
         """Whether this caller may cause another urgent alert (withheld callers share one count); counts it if so."""
         now, number = time.time(), info.caller or "withheld"
         self.urgent = {n: kept for n, times in self.urgent.items() if (kept := [t for t in times if t > now - 86400])}
-        if len(self.urgent.get(number, [])) >= URGENT_PER_DAY:
+        if len(self.urgent.get(number, [])) >= URGENT_PER_DAY or sum(map(len, self.urgent.values())) >= URGENT_PER_DAY_ALL:
             return False
         self.urgent.setdefault(number, []).append(now)
         return True
+
+    def admit_alert(self) -> str:
+        """Counts an ordinary message alert: "send" it, make it the "last" one, or "" for none."""
+        now, (since, count) = time.time(), self.alerts
+        since, count = (since, count + 1) if now - since < 86400 else (now, 1)
+        self.alerts = (since, count)
+        return "send" if count <= ALERTS_PER_DAY else "last" if count == ALERTS_PER_DAY + 1 else ""
 
     def check_input(self, info: CallInfo, text: str) -> tuple[str, str]:
         """('ok', '') or (verdict, fixed reply) for what the caller just said, before the LLM sees it."""
@@ -2308,6 +2316,8 @@ NOT_A_MESSAGE = re.compile(r"\bmessages\b|\bwrong number\b|\bmis-?dial", re.I)
 DECLINED = re.compile(r"\bnot interested\b|\bno,? thank(s| you)\b|\b(sales|marketing) calls?\b", re.I)
 ALERT_CHARS = 100  # of a message shown in its phone alert
 URGENT_PER_DAY = 3  # urgent alerts one number can cause in 24 hours; after that its alerts are ordinary ones
+URGENT_PER_DAY_ALL = 10  # ... and all numbers together, since caller ID can be faked
+ALERTS_PER_DAY = 30  # ordinary alerts from all numbers in 24 hours; then one last one points to the dashboard
 BLOCK_FOR = 12 * 3600  # seconds an alert's "Block number" button works
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
@@ -4944,7 +4954,15 @@ class App:
         if msg.get("alerted") and not urgent:
             return
         msg["alerted"] = "urgent" if urgent else "normal"
-        self.spawn(self._message_alert(info, dict(msg), urgent))
+        admitted = "send" if urgent else self.guard.admit_alert()
+        if admitted == "send":
+            self.spawn(self._message_alert(info, dict(msg), urgent))
+        elif admitted:
+            LOG.warning("%d message alerts in a day: no more ordinary ones until it is over", ALERTS_PER_DAY)
+            phones = {str(service).removeprefix("notify.") for service in self.cfg.approval_notify.values()}
+            self.spawn(self._notify_phones(sorted(phones), {
+                "title": "More phone messages", "message": f"There have been {ALERTS_PER_DAY} message alerts in a day, "
+                "so only urgent ones come through for now. The other messages are on the dashboard."}))
 
     async def _message_alert(self, info: CallInfo, msg: dict[str, Any], urgent: bool) -> None:
         targets, for_person = self.cfg.approval_notify, clean_arg(msg.get("for_person"))

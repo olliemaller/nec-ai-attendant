@@ -234,8 +234,11 @@ and with the same administrator token:
   notification previews for the Home Assistant app.
 - **Urgent:** when the caller says it's urgent or an emergency (and not "it's not urgent"), the alert is
   time-sensitive, never critical. It has to be in their own words: a bare "yes" to "is it urgent?" isn't recognised,
-  and anything unclear is an ordinary alert. One number can cause 3 of those in 24 hours; after that its alerts are ordinary.
+  and anything unclear is an ordinary alert. One number can cause 3 of those in 24 hours, and all numbers
+  together 10; after that alerts are ordinary.
   If they only say so after the message is saved, a second, urgent alert follows.
+- **Limit:** 30 ordinary alerts in 24 hours, so a flood of faked numbers can't fill your phone. One last alert then
+  says that more messages are on the dashboard. Every message is still saved.
 - **Block number** (press and hold) puts the caller on the dashboard's block list, and a short notification confirms
   it. No confirmation means the number wasn't blocked. The button works for 12 hours. It isn't there for withheld
   numbers, numbers of six digits or fewer, house phones, the directory, the allowlist, or a number a household member
