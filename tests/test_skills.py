@@ -1134,6 +1134,25 @@ def test_a_waiting_voice_setup_ignores_the_switches(tmp_path, monkeypatch):
     assert skills.route("0491570100", "72.2", mode="outside", switches=True) == "voice_setup"
 
 
+def test_a_refused_message_gives_words_to_say_and_no_household_names(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0491570156", "73.1", mode="outside")
+    said = ("My name is Alex Taylor.", "I'm running late")
+
+    def ask(name, message, person="Sam"):
+        got = run(skills.call_tool("take_message", {"caller_name": name, "message": message, "for_person": person},
+                                   meta("73.1", *said)))
+        assert got["ok"] is False
+        return got
+
+    name_first, message_first = skills.cfg["ask_name_prompt"], skills.cfg["ask_message_prompt"]
+    assert ask("unknown", "I'm running late")["say"] == name_first
+    assert ask("Jordan Lee", "I'm running late")["say"] == name_first
+    assert ask("Alex Taylor", "sell the boat tomorrow")["say"] == message_first
+    wrong = ask("Alex Taylor", "I'm running late", "Morgan")
+    assert wrong["say"] == "Who is the message for?" and "Sam" not in str(wrong)
+
+
 def test_route_takes_the_switches_parameter(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     skills.cfg["answering_outside"] = False

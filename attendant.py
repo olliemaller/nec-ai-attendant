@@ -5196,6 +5196,16 @@ class Skills:
             if name == "take_message" and isinstance(result, dict) and result.get("ok"):
                 # Small models read this out word for word, so it must be fit to say. No promise of a callback.
                 result = {**result, "say": "Your message has been saved. Is there anything else I can help with?"}
+            elif name == "take_message" and isinstance(result, dict):
+                # The same for a refusal. Never the household's names: anyone can call and get one.
+                error = str(result.get("error", ""))
+                if "isn't in the household" in error:
+                    result = {"ok": False, "error": "Not saved: nobody by that name here. Ask who it's for.",
+                              "say": "Who is the message for?"}
+                elif error == MESSAGE_FIRST:
+                    result = {**result, "say": str(self.cfg.get("ask_message_prompt") or "")}
+                elif "name" in error:
+                    result = {**result, "say": str(self.cfg.get("ask_name_prompt") or "")}
             if info.pending == "verify":
                 result = await self.voice_start(info, str(info.pending_args.get("person", "")))
             elif info.pending == "pin":
