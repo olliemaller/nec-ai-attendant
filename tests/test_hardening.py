@@ -917,3 +917,51 @@ def test_which_weekend_is_meant_on_each_day(date, this, coming, following):
     for day in ("next weekend", "the next weekend"):
         assert ask(day) == (following, 2)
     assert ask("the next few days") == ask("next few days") == (date, 3)
+
+
+# ---- house control: what is said when it isn't certain that the right thing changed --------------------------
+@pytest.mark.parametrize("request_, changed, said", [
+    ("turn off the Kitchen Lights", {"light.kitchen": "off"}, "Done."),
+    ("could you turn off the kitchen light please", {"light.kitchen": "off", "media_player.lounge": "idle"}, "Done."),
+    ("turn off the lights", {"light.bench": "off"}, "Done."),
+    ("dim the kitchen lights to 40 percent", {"light.kitchen": "on"}, "Done."),  # only its brightness changed
+    ("turn off the Kitchen Lights", {"media_player.lounge": "idle"}, "What changed: Lounge Speaker is now idle."),
+    ("turn off the Kitchen Lights", {"media_player.kitchen": "idle"}, "What changed: Kitchen is now idle."),
+    # The right one under another name: never "nothing changed". One that only reported in isn't named.
+    ("turn off the kitchen lamps", {"light.bench": "off", "climate.hall": "heat"}, "What changed: Bench is now off."),
+    ("turn everything off", {"light.bench": "off", "light.kitchen": "off", "media_player.kitchen": "idle",
+                             "media_player.lounge": "idle"},
+     "What changed: Bench is now off, Kitchen Lights is now off, Kitchen is now idle and 1 more."),
+    ("activate movie time", {"scene.film": "2026-12-23T10:00:00+00:00"}, "What changed: Film."),
+    ("turn off the Kitchen Lights", {}, None)])
+def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_path, monkeypatch, request_, changed,
+                                                                           said):
+    app = make_voice_app(tmp_path)
+    app.ha_token = "fake-token"
+    before = {"light.bench": ("Bench", "on"), "light.kitchen": ("Kitchen Lights", "on"),
+              "climate.hall": ("Hall Heater", "heat"), "media_player.kitchen": ("Kitchen", "playing"),
+              "media_player.lounge": ("Lounge Speaker", "playing"), "scene.film": ("Film", "unknown")}
+    acted = []
+
+    async def post(path, payload, home=""):
+        builtin = payload["agent_id"] == "conversation.home_assistant"
+        acted.append(not builtin)
+        return {"response": {"response_type": "error" if builtin else "action_done",
+                             "speech": {"plain": {"speech": answer}}}}
+
+    async def get(path):
+        now = changed if any(acted) else {}
+        return [{"entity_id": e, "state": now.get(e, state), "last_updated": "2" if e in now else "1",
+                 "attributes": {"friendly_name": name}} for e, (name, state) in before.items()]
+
+    async def no_wait(_):
+        return None
+
+    app._ha_post, app._ha_get = post, get
+    monkeypatch.setattr(at.asyncio, "sleep", no_wait)
+    info = at.CallInfo("u1", caller="103", mode="internal")
+    for answer in ("Done.", "Which one do you mean?"):  # a question of its own is always passed on
+        acted.clear()
+        got = asyncio.run(app.ha_converse(info, request_))
+        assert got["ok"] is (said is not None)
+        assert got.get("result") == (said if answer == "Done." or said is None else answer)

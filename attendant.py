@@ -1329,6 +1329,32 @@ def house_info(states: list[dict[str, Any]], wanted: list[Any]) -> str:
     return " ".join(said) or "There's no house information set up."
 
 
+# What a house request says besides the device's own words.
+REQUEST_WORDS = frozenset("turn switch set open close lock unlock start stop dim brighten activate run on off up down to "
+                          "at in the my a and please now percent degrees can could would will you i want it".split())
+
+
+def what_changed(request: str, before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -> str | None:
+    """None when nothing changed. "" when one of the devices that changed has every word the request names ("the kitchen lights"), so it is what
+    was asked for; else what did change, to be said instead of "done". Never proof that a request failed: the right
+    device may go by another name, and others report in all the time."""
+    def names(text: str) -> set[str]:
+        return {w.removesuffix("s") for w in re.findall(r"[a-z]+", text.lower())}
+
+    asked = names(" ".join(w for w in re.findall(r"[a-z]+", request.lower()) if w not in REQUEST_WORDS))
+    changed = [e for e in after.values() if e.get("last_updated") != before.get(e["entity_id"], {}).get("last_updated")]
+    if not changed:
+        return None
+    title = {e["entity_id"]: str((e.get("attributes") or {}).get("friendly_name") or e["entity_id"]) for e in changed}
+    if any(asked <= names(f"{key.replace('_', ' ')} {name}") for key, name in title.items()):
+        return ""
+    # Those with another state, unless none has (a dimmed light stays on).
+    told = [e for e in changed if e.get("state") != before.get(e["entity_id"], {}).get("state")] or changed
+    said = [title[e["entity_id"]] + ("" if e["entity_id"].startswith(("scene.", "script.")) or not e.get("state")
+                                     else f" is now {str(e['state']).replace('_', ' ')}") for e in told]
+    return f"What changed: {and_list(said if len(said) < 4 else [*said[:3], f'{len(said) - 3} more'])}."
+
+
 def and_list(items: list[str]) -> str:
     return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
@@ -4889,9 +4915,12 @@ class App:
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("HA conversation (%s) failed: %s", where, exc)
                 return {"ok": False, "error": f"the house system at {where} did not answer"}
+        changed: str | None = ""
         if before is not None:
             await asyncio.sleep(2)  # let the devices report back
-            if await self._acted_states() == before:
+            after = await self._acted_states()
+            changed = what_changed(request, before, after) if after is not None else ""
+            if changed is None:
                 LOG.warning("[%s] house_control (%s) %s: the agent answered but nothing changed", info.uuid[:8],
                             where, private(request))
                 return {"ok": False, "home": where, "error": "the house system didn't actually change anything, "
@@ -4904,6 +4933,8 @@ class App:
             info.ha_conversation_id = result.get("conversation_id") or info.ha_conversation_id
         response = result.get("response", {})
         speech = response.get("speech", {}).get("plain", {}).get("speech", "")
+        if changed and "?" not in speech and response.get("response_type") != "error":
+            speech = changed
         LOG.info("[%s] house_control (%s) %s -> %s", info.uuid[:8], where, private(request), private(speech))
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
@@ -4979,13 +5010,13 @@ class App:
                         exc or type(exc).__name__)
             return "error"
 
-    async def _acted_states(self) -> dict[str, str] | None:
-        """last_updated of every device an action can change, to see whether one did (None if HA can't be read)."""
+    async def _acted_states(self) -> dict[str, dict[str, Any]] | None:
+        """The state of every device an action can change, to see which one did (None if HA can't be read)."""
         try:
             states = await self._ha_get("/api/states") or []
         except Exception:  # noqa: BLE001
             return None
-        return {e["entity_id"]: e.get("last_updated", "") for e in states if e["entity_id"].split(".")[0] in ACTED}
+        return {e["entity_id"]: e for e in states if e["entity_id"].split(".")[0] in ACTED}
 
     async def _ha_get(self, path: str) -> Any:
         """GET from this home's Home Assistant (None without a token)."""

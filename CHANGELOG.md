@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
   the place of those words: one message and one alert, also after a restart.
 - AVA calls: the greeting can now say that calls may be recorded only while they are. `/ava/briefing` returns the
   sentence as `recording_notice`, for `{recording_notice}` in the Agent's greeting in place of a fixed sentence there.
+- House control by phone no longer says "done" when only something else may have changed. If none of the devices that
+  changed has the name that was asked for, it says what did change ("What changed: Bench is now off").
 
 ## [0.16.0] - 2026-12-23
 
