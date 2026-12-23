@@ -172,7 +172,17 @@ def test_a_started_voice_check_is_remembered(tmp_path):
     (["it's not urgent"], False), (["it isn't really urgent"], False), (["nothing urgent"], False),
     (["it's not an emergency"], False), (["I don't think it's urgent"], False), (["non-urgent"], False),
     (["if it's urgent he can text me"], False), (["I work at urgent care"], False), (["soon please"], False),
-    (["it's urgent", "actually, it's not that urgent"], False), (["it's not an emergency but it is urgent"], True)])
+    (["it's urgent", "actually, it's not that urgent"], False), (["it's not an emergency but it is urgent"], True),
+    (["not that it's urgent"], False), (["it's not like it's urgent"], False), (["I wouldn't say it's urgent"], False),
+    (["I don't think that it's urgent"], False), (["it isn't anything urgent"], False),
+    (["it doesn't need to be urgent"], False), (["it's no longer urgent"], False), (["less urgent now"], False),
+    (["is it urgent? no"], False), (["he told me it was urgent last week"], False),
+    (["this is an emergency services levy survey"], False), (["I'm not sure if it's urgent"], False),
+    (["if there's an emergency call me"], False), (["it's not so urgent"], False),
+    (["see if he can call me urgently"], True), (["can you check if Sam is there it's urgent"], True),
+    (["we've had an emergency"], True), (["there's been an emergency"], True),
+    (["it's not a sales call it's urgent"], True), (["I was wondering if he could call me urgently"], True),
+    (["I can't wait because it's urgent"], True), (["I can't reach him and I need him urgently"], True)])
 def test_urgent_is_what_the_caller_said(said, urgent):
     assert at.says_urgent(said) is urgent
 

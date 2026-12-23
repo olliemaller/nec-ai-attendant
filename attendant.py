@@ -2094,22 +2094,29 @@ def phone_number(raw: Any) -> str:
     return (("+" if lead.startswith("+") else "") + digits[:15]) if digits else ""
 
 
-# The caller's own words saying it is urgent, and the same words turned down ("it's not urgent", "if it's urgent").
-URGENT = re.compile(r"\burgent(ly)?\b(?! care\b)|\b(it'?s|it is|this is|that'?s|there'?s|is|have|got) an? (\w+ )?emergency\b", re.I)
+# The caller's own words saying it is urgent. An "emergency" followed by a noun ("emergency services levy") isn't one.
+URGENT = re.compile(
+    r"\burgent(ly)?\b(?! care\b)|\b(it'?s|is|'s|have|had|got|been) an? (\w+ )?emergency\b"
+    r"(?=\s*($|(and|so|at|in|with|here|now|right|please|because|i|he|she|we|they|my|can|could)\b))", re.I)
+# ... and turned down: a negative anywhere before the word, "if it's", "is it", or "was".
 NOT_URGENT = re.compile(
-    r"\b(not|isn'?t|wasn'?t|nothing|no|non|never|hardly|don'?t (think|reckon|believe) (it'?s|it is|this is|that'?s))"
-    r"[\s-]+((an?|at|all|really|that|super|very|so|too|overly|particularly|terribly|any|real|actually|exactly)\s+){0,3}"
-    r"(urgent|emergency)|\bif\b.{0,20}\b(urgent|emergency)", re.I)
+    r"(\b(not|no|non|nothing|never|hardly|less|doubt)\b|n't\b).*\b(urgent|emergency)"
+    r"|\b(if|whether|unless|when)\s+((it|this|that|anything|something)\b.{0,20})?\burgent|\b(if|when|unless)\b.*\bemergency"
+    r"|\b(is (it|this|that)|was|were)\s+((an?|so|very|really|that)\s+)?(urgent|emergency)", re.I)
+# Speech has few full stops: "it's" starts a new statement, unless the word before carries on into it.
+STATEMENT = re.compile(r"(\b(?:that|like|if|whether|unless|when|say|said|think|believe|reckon|sure|doubt|not because)\s+)?"
+                       r"\b(?:(?:it|that|there)'s|(?:it|this) is|and (?=i\b|we\b|please\b))", re.I)
 
 
 def says_urgent(heard: list[str]) -> bool:
     """Whether the caller said it is urgent. Their words, not a field for the model: a small one skips an optional
-    field and guesses a required one. The last thing they said about it counts."""
+    field and guesses a required one. The last thing they said about it counts; when in doubt it's an ordinary alert."""
     urgent = False
-    for clause in re.split(r"[.,;:!?\n]|\bbut\b", "\n".join(heard).replace("\u2019", "'")):
-        if NOT_URGENT.search(clause):
+    text = STATEMENT.sub(lambda m: m[0] if m[1] else f"\n{m[0]}", "\n".join(heard).replace("\u2019", "'"))
+    for statement in re.split(r"[.,;:!?\n]|\bbut\b", text):
+        if NOT_URGENT.search(statement):
             urgent = False
-        elif URGENT.search(clause):
+        elif URGENT.search(statement):
             urgent = True
     return urgent
 
