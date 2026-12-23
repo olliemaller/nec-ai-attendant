@@ -17,6 +17,17 @@ RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=full
 ReadWritePaths=/var/lib/nec-ai-attendant /var/lib/nec-ai-attendant-updater
+# Not here on purpose: PrivateDevices, ProtectClock and MemoryDenyWriteExecute break the GPU and the voice models.
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0027
 
 [Install]
 WantedBy=multi-user.target

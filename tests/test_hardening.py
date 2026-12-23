@@ -965,3 +965,15 @@ def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_p
         got = asyncio.run(app.ha_converse(info, request_))
         assert got["ok"] is (said is not None)
         assert got.get("result") == (said if answer == "Done." or said is None else answer)
+
+
+# ---- the systemd service --------------------------------------------------------------------------------------------------
+def test_the_service_is_sandboxed_without_losing_the_gpu():
+    lines = (at.Path(at.__file__).parent / "nec-ai-attendant.service").read_text().splitlines()
+    for want in ("NoNewPrivileges=yes", "ProtectSystem=full", "CapabilityBoundingSet=", "PrivateTmp=yes",
+                 "ProtectHome=yes", "RestrictNamespaces=yes", "UMask=0027",
+                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"):
+        assert want in lines, want
+    # Each of these hides /dev/nvidia* or stops CUDA and ONNX compiling code as they run.
+    for never in ("PrivateDevices", "DevicePolicy", "DeviceAllow", "ProtectClock", "MemoryDenyWriteExecute"):
+        assert not any(line.startswith(never) for line in lines), never

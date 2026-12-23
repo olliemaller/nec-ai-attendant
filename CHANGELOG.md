@@ -26,6 +26,12 @@ All notable changes to this project are documented here. The format follows
 - House control by phone no longer says "done" when only something else may have changed. If none of the devices that
   changed has the name that was asked for, it says what did change ("What changed: Bench is now off").
 
+### Changed
+
+- The systemd service has more sandboxing: no capabilities, its own `/tmp`, no access to home folders, and only the
+  network families it uses. New files are no longer readable by every user. If your config names a file under `/home` or
+  `/root`, move it, or set `ProtectHome=no` in a drop-in.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added
