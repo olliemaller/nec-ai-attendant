@@ -228,7 +228,8 @@ same way and with the same administrator token:
   room, or for someone without a phone there goes only to the person named in `message_alerts`. If that person's phone
   is later taken out of `approval_notify`, or they leave the `directory`, those messages alert nobody until you choose
   someone else; people with their own phone there still get theirs. Someone who isn't in the `directory` never gets an
-  alert. Set both settings in the same place, the config file or the dashboard. Adding someone to that list also turns on phone approval for them.
+  alert. Set both settings in the same place, the config file or the dashboard. Adding someone to `approval_notify`
+  also turns on phone approval for them.
 - **What it shows:** the name the caller gave, the last 3 digits of their number and the first 100 characters of the
   message. The words are a stranger's and pass through Apple's or Google's notification service, so runs of four or
   more digits, said or written, become "[number]". That is a best effort: there are always more ways to say a code. On
