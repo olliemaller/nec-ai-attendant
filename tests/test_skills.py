@@ -1123,6 +1123,16 @@ def test_the_answering_and_recording_switches_reach_the_dialplan(tmp_path, monke
     assert skills.route("0491570158", "70.91", mode="outside") == "receptionist_screen"  # an older dialplan
 
 
+def test_a_waiting_voice_setup_ignores_the_switches(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    monkeypatch.setattr(skills.app.voice, "waiting", lambda: True)
+    skills.cfg["record_calls"], skills.cfg["answering_outside"] = True, True
+    assert skills.route("0491570100", "72.1", mode="outside", switches=True) == "voice_setup"
+    skills.cfg["answering_outside"] = False
+    assert skills.route("0491570100", "72.2", mode="outside", switches=True) == "voice_setup"
+
+
 def test_route_takes_the_switches_parameter(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     skills.cfg["answering_outside"] = False
