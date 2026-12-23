@@ -1165,10 +1165,19 @@ def test_a_message_that_could_not_be_saved_is_not_called_saved(tmp_path, monkeyp
     monkeypatch.setattr(skills.app, "_store", lambda *a, **k: None)
     lost = ask()
     assert lost["ok"] is False and lost["say"] == at.MESSAGE_LOST
+    assert not skills.calls["74.1"].message_for  # so the end of the call still keeps the caller's words
     monkeypatch.setattr(skills.app, "_append", real[0])  # the disk has room again: the second try is kept
     monkeypatch.setattr(skills.app, "_store", real[1])
     again = ask()
     assert again["ok"] is True and "note" not in again
+
+
+def test_no_storage_set_up_is_not_a_lost_message(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch, messages_file="", db_file="")
+    skills.route("0491570156", "75.1", mode="outside")
+    got = run(skills.call_tool("take_message", {"caller_name": "Alex Taylor", "message": "I'm running late"},
+                               meta("75.1", "It's Alex Taylor.", "I'm running late")))
+    assert got["ok"] is True and [e[0] for e in events].count("message") == 1
 
 
 def test_route_takes_the_switches_parameter(tmp_path, monkeypatch):

@@ -271,8 +271,8 @@ DEFAULTS: dict[str, Any] = {
 
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
 NAME_FIRST = "Ask the caller's name first, then call transfer_call again with caller_name as they said it."
-# The message refusal that only needs the message itself: answered with ask_message_prompt, no extra LLM round.
 MESSAGE_LOST = "Sorry, I couldn't save that message."
+# The message refusal that only needs the message itself: answered with ask_message_prompt, no extra LLM round.
 MESSAGE_FIRST = ("Not saved: the message must be what the caller actually said. Ask them what their message is, "
                  "then use their own words.")
 PROMISE = re.compile(r"\b((put|get)(ting)? you through|transfer(ring)? you|connect(ing)? you)\b[^?]*$", re.I | re.M)
@@ -4815,15 +4815,18 @@ class App:
         record = {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(timespec="seconds")}
         record.update({k: clean_arg(args.get(k)) for k in MESSAGE_FIELDS if clean_arg(args.get(k))})
         record["caller_id"] = info.caller
-        info.message_for = record.get("for_person", "") or "anyone"
+        for_person = record.get("for_person", "") or "anyone"
         if info.test:
+            info.message_for = for_person
             info.flags.append("test_message_not_saved")
             LOG.info("[%s] test call: message not saved", info.uuid[:8])
             return None
         kept = self._append(self.cfg.messages_file, record)  # saved before anything else can fail
         msg_id = self._store("message", "message", info.call_id or None, record)
-        kept = kept or msg_id is not None
-        if kept:
+        # Neither set up at all is a choice: the event and the notification are the message then.
+        kept = kept or msg_id is not None or not (self.cfg.messages_file or self.store)
+        if kept:  # message_for also tells the end of the call that no fallback message is needed
+            info.message_for = for_person
             LOG.info("[%s] message saved", info.uuid[:8])
         self.spawn(self.ha_event(info, "message", for_person=record.get("for_person", ""),
                                  callback_number=record.get("callback_number", ""),
