@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 import pytest
@@ -597,3 +598,87 @@ def test_removing_someone_with_a_phone_from_the_directory(tmp_path):
     again.apply_settings(check_settings({"approval_notify": {**PHONES, "Kim": "mobile_app_kims_phone"}}))
     with pytest.raises(ValueError, match="Robin isn't a person in the directory"):
         again.apply_settings(check_settings({"approval_notify": {**PHONES, "Robin": "mobile_app_robins_phone"}}))
+
+
+# ---- the service stopping while a message from the transcript is still waiting -----------------------------------
+LEFT = [{"role": "user", "content": "It's Kim. Can I leave a message for Alex?"},
+        {"role": "user", "content": "Please tell him the footy training moved to six."}]
+
+
+@pytest.mark.parametrize("model_works", [True, False])
+@pytest.mark.parametrize("stop", ["", "waiting", "with the model"])
+def test_a_message_survives_the_service_stopping_after_the_call(tmp_path, monkeypatch, stop, model_works):
+    skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts="Sam",
+                           messages_file=str(tmp_path / "messages.jsonl"))
+    app, alerts, events = skills.app, [], []
+    app.ha_token, stuck = "tok", asyncio.Event()
+
+    async def notify(phones, payload):
+        alerts.append((phones, payload["message"]))
+        return True
+
+    async def ha_event(info, stage, **extra):
+        events.append(stage)
+
+    async def chat(*args, **kw):
+        if stop == "with the model" and not stuck.is_set():
+            await stuck.wait()
+        if not model_works:
+            raise RuntimeError("no model")
+        return {"tool_calls": [{"function": {"name": "take_message", "arguments": json.dumps(
+            {"for_person": "Alex", "caller_name": "Kim", "message": "The footy training moved to six."})}}]}
+
+    async def no_wait(_):
+        await nap(0)
+
+    nap = asyncio.sleep
+    app._notify_phones, app.ha_event = notify, ha_event
+    monkeypatch.setattr(app.brain, "_chat", chat)
+    monkeypatch.setattr(app, "busy", lambda: int(stop == "waiting" and not stuck.is_set()))
+    monkeypatch.setattr(at.asyncio, "sleep", no_wait)
+
+    async def finish():
+        while app.bg:  # a task may start another
+            await asyncio.gather(*app.bg)
+
+    async def call():
+        skills.route(CALLER, "70.1")
+        await skills.call_ended({"call_id": "70.1", "caller_number": CALLER, "outcome": "caller_hangup",
+                                 "transcript": LEFT})
+        assert ["moved to six" in m["message"] for m in app.store.list_messages()] == [True]  # before anything else
+        if stop == "with the model":
+            for _ in range(20):
+                await nap(0)
+        if stop:  # run() cancels what is left, as a stop does
+            return
+        await finish()
+
+    run(call())
+    if stop:
+        assert alerts == [] and "message" not in events
+        stuck.set()
+
+    async def start_again():
+        again = at.Skills(app, "tok")
+        again.finish_messages()
+        await finish()
+        again.finish_messages()  # and once more: there is nothing left to do
+        await finish()
+
+    run(start_again())
+    [kept] = app.store.list_messages()
+    assert (kept["caller_name"], kept["for_person"]) == (("Kim", "Alex") if model_works else ("", ""))
+    assert kept["message"].startswith("(Not confirmed") is not model_works and kept["call_id"] == "70.1"
+    assert len(alerts) == 1 and events.count("message") == 1 and "***000" in alerts[0][1]
+    call_ = app.store.get_call("70.1")
+    assert call_["outcome"] == "message" and call_["status"] == "done"
+    lines = [json.loads(line) for line in (tmp_path / "messages.jsonl").read_text().splitlines()]
+    assert [bool(line.get("updates_earlier")) for line in lines] == ([False, True] if model_works else [False])
+
+
+def test_a_message_waiting_for_the_model_is_kept_even_without_the_database(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch, messages_file=str(tmp_path / "messages.jsonl"))
+    skills.app.store = None
+    info = at.CallInfo("70.2", caller=CALLER, call_id="70.2")
+    skills.keep_words(info, [{"role": "caller", "text": t["content"]} for t in LEFT], 0.0)
+    assert "moved to six" in (tmp_path / "messages.jsonl").read_text()

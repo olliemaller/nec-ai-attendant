@@ -732,6 +732,7 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     checked: bool = False  # a voice check was started: what was said may hold check words, so no alert quotes it
+    kept: dict[str, Any] | None = None  # {"id", "message"}: their own words, kept as the call ended (keep_words)
     after_call: bool = False  # its message was put together from the transcript afterwards: no alert quotes it either
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
     pin_asked: bool = False  # on an AVA call: from here on their words may hold a PIN
@@ -5185,8 +5186,16 @@ class App:
             info.flags.append("test_message_not_saved")
             LOG.info("[%s] test call: message not saved", info.uuid[:8])
             return None
-        kept = self._append(self.cfg.messages_file, record)  # saved before anything else can fail
-        msg_id = self._store("message", "message", info.call_id or None, record)
+        early = info.kept or {}
+        kept, msg_id = bool(early), early.get("id")
+        if record.get("message") != early.get("message"):
+            # Saved before anything else can fail.
+            kept |= self._append(self.cfg.messages_file, {**record, "updates_earlier": True} if early else record)
+            if msg_id is None:
+                msg_id = self._store("message", "message", info.call_id or None, record)
+            else:
+                self._store("message update", "update_message", msg_id, record)
+        self.unfinished(info)  # before the alert: after a restart it must not go out again
         # Neither set up at all is a choice: the event and the notification are the message then.
         kept = kept or msg_id is not None or not (self.cfg.messages_file or self.store)
         if kept:  # message_for also tells the end of the call that no fallback message is needed
@@ -5201,6 +5210,25 @@ class App:
         if not kept:  # after the event and the notification: they may be the only trace of it
             raise OSError("message not saved: neither the messages file nor the database took it")
         return msg_id
+
+    def keep_words(self, info: CallInfo, text: str, **later: Any) -> None:
+        """A message in the caller's own words, saved as their call ends and before the model sees it. Nothing is
+        announced yet: save_message does that, and puts what the model made of it in its place. later is what
+        Skills.finish_messages needs to go on after a restart."""
+        record = {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(timespec="seconds"),
+                  "message": clean_arg(text), "caller_id": info.caller}
+        kept = self._append(self.cfg.messages_file, record)
+        msg_id = self._store("message", "message", info.call_id or None, record)
+        if kept or msg_id is not None:
+            info.kept = {"id": msg_id, "message": record["message"]}
+            self.unfinished(info, {"kept": info.kept, **later})
+
+    def unfinished(self, info: CallInfo, entry: dict[str, Any] | None = None) -> None:
+        """Remembers in the database that a kept message is still to be finished (entry), or that it now is."""
+        if info.kept and info.kept["id"] is not None:
+            rest = [u for u in self._store("unfinished", "get_state", "unfinished_messages") or []
+                    if u["kept"]["id"] != info.kept["id"]]
+            self._store("unfinished", "set_state", "unfinished_messages", rest + ([entry] if entry else []))
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
         """The message saved earlier on this call, updated in place: no second message, nothing announced again.
@@ -5481,6 +5509,9 @@ class App:
 
 MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 AVA_CALL_META = "ava/call"
+# What finishing a message after a restart needs to know about its call.
+KEPT_WITH_MESSAGE = ("uuid", "caller", "allowlisted", "mode", "caller_name", "call_id", "blocked", "flags", "agent",
+                     "voice_person", "checked", "pin_asked", "verified_by")
 SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "announce", "shopping_list",
                "verify_caller", "voice_result", "pin_result", "approval_result")
 HANDOFF_AGENTS = ("concierge", "house_control")  # Agents a call can be handed to mid-call (ava_agents keys)
@@ -5698,11 +5729,10 @@ class Skills:
                 await asyncio.sleep(5)
         LOG.info("[ava %s] no caller note: the line was never quiet", info.call_id)
 
-    async def _after_call(self, info: CallInfo, history: list[dict[str, str]], save: bool) -> None:
+    async def _after_call(self, info: CallInfo, history: list[dict[str, str]], save: bool, ended: float) -> None:
         """What needs the model once a call has ended, one after the other: the message nobody saved, then the note."""
         said = [t["text"] for t in history if t["role"] == "caller"]
         if save:
-            ended = time.time()
             self.saving += 1  # no new note starts from here on
             try:
                 async with self.writing:  # let the one being written finish
@@ -6173,28 +6203,54 @@ class Skills:
         self.app.log_call(info, history)
         # Said after the last tool call, or on a call without one: one event for them all.
         info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
-        for words in self._emergencies(info, raw)[:1]:
+        emergency = self._emergencies(info, raw)[:1]
+        save, ended = outcome != "transferred" and not info.message_for, time.time()
+        if save:
+            self.keep_words(info, history, ended)
+        for words in emergency:
             # Waited for, so that it reaches Home Assistant before "ended".
             await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
         # LLM calls: don't hold up AVA's webhook.
-        self.app.spawn(self._after_call(info, history, outcome != "transferred" and not info.message_for))
+        self.app.spawn(self._after_call(info, history, save, ended))
         info.heard = [t["text"] for t in history if t["role"] == "caller"] or info.heard  # up to the very end
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
-    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
-        """The caller asked to leave a message, or told the message Agent something, but none was saved: keep their
-        own words, marked as such."""
+    def _unconfirmed(self, info: CallInfo, history: list[dict[str, str]]) -> str:
+        """The message in the caller's own words, marked as such, when they asked to leave one, or told the message
+        Agent something, but none was saved; else ""."""
         said = [t["text"] for t in history if t["role"] == "caller"]
         text = " ".join(said)
         if len(text.split()) < 4:
-            return
+            return ""
         if not any(CALLER_LEAVES_MESSAGE.search(t) for t in said):
             # The AI offering a message, or the caller asking to hear theirs, isn't a message to keep.
             if NOT_A_MESSAGE.search(text) or any(DECLINED.search(t["text"]) for t in history if t["role"] != "caller"):
-                return
+                return ""
             told = info.agent == self._message_agent() and len(text.split()) >= 8  # more than a greeting and a name
             if not told and not CALLER_PASSES_ON.search(text):
-                return
+                return ""
+        return ("(Not confirmed: the AI didn't save a message, so this is everything the caller said) "
+                + " / ".join(said)[:1500])
+
+    def keep_words(self, info: CallInfo, history: list[dict[str, str]], ended: float) -> None:
+        """Before anything is waited for: the service may stop before the model has read the transcript."""
+        if text := self._unconfirmed(info, history):
+            self.app.keep_words(info, text, history=history, ended=ended,
+                                call={k: getattr(info, k) for k in KEPT_WITH_MESSAGE})
+
+    def finish_messages(self) -> None:
+        """At start: goes on with the messages that were still waiting for the model when the service stopped."""
+        for u in self.app._store("unfinished", "get_state", "unfinished_messages") or []:
+            info = CallInfo(**u["call"], kept=u["kept"])
+            self.app.spawn(self._after_call(info, u["history"], True, u["ended"]))
+
+    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
+        """Saves the message nobody saved during the call: as the model puts it together from the transcript, or else
+        in the caller's own words."""
+        text = self._unconfirmed(info, history)
+        if not text:
+            return
+        said = [t["text"] for t in history if t["role"] == "caller"]
         info.heard = said  # the attendant's own guards check the model's fields against these words
         info.after_call = True
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
@@ -6230,11 +6286,9 @@ class Skills:
                 LOG.info("[%s] after-call message refused: %s", info.uuid[:8], (result or {}).get("error"))
         except Exception as exc:  # noqa: BLE001 - the caller's own words are still kept below
             LOG.warning("[%s] after-call message failed: %s", info.uuid[:8], exc)
-        text = " / ".join(said)[:1500]
         LOG.warning("[%s] message talked about but never saved: keeping the caller's words", info.uuid[:8])
         try:
-            await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
-                                                          f"everything the caller said) {text}"})
+            await self.app.save_message(info, {"message": text})
         except OSError as exc:
             LOG.error("[%s] %s", info.uuid[:8], exc)
             return
@@ -6598,6 +6652,7 @@ async def start_skills(app: App) -> Any:
     from aiohttp import web
 
     skills = app.skills = Skills(app, token)
+    skills.finish_messages()
     secret_file = Path(str(app.cfg.get("ari_secret_file") or ""))
     if app.cfg.get("ari_url") and app.cfg.get("skills_rtp_host") and secret_file.is_file():
         skills.tap = AriTap(app.cfg, secret_file.read_text().strip())

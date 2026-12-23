@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A message the AI didn't save during the call is now kept, in the caller's own words, as soon as the call ends. It
+  waited for the model, for up to 10 minutes, and a restart in that time lost it. What the model makes of it then takes
+  the place of those words: one message and one alert, also after a restart.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added
