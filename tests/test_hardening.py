@@ -795,36 +795,3 @@ def test_the_weekend_on_a_sunday_is_today():
     sunday = at.dt.datetime(2026, 12, 27, 10)
     assert at.lookup_day("this weekend", sunday) == (sunday.date(), 1)
     assert at.lookup_day("the weekend", at.dt.datetime(2026, 12, 26, 10)) == (at.dt.date(2026, 12, 26), 2)
-
-
-# ---- house control ------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("request_, changed, ok", [
-    ("turn off the Kitchen Lights", "media_player.lounge", False),  # something else changed meanwhile
-    ("turn off the Kitchen Lights please", "light.kitchen", True),
-    ("turn off the kitchen lamps", "light.bench", True),  # "Kitchen" is a speaker, but it isn't what was asked for
-    ("turn off everything", "light.bench", True)])
-def test_a_named_device_must_be_the_one_that_changed(tmp_path, monkeypatch, request_, changed, ok):
-    app = make_voice_app(tmp_path)
-    app.ha_token = "fake-token"
-    names = {"light.kitchen": "Kitchen Lights", "light.bench": "Bench", "media_player.kitchen": "Kitchen",
-             "media_player.lounge": "Lounge Speaker"}
-    acted = []
-
-    async def post(path, payload, home=""):
-        builtin = payload["agent_id"] == "conversation.home_assistant"
-        if not builtin:
-            acted.append(changed)
-        return {"response": {"response_type": "error" if builtin else "action_done",
-                             "speech": {"plain": {"speech": "Done."}}}}
-
-    async def get(path):
-        return [{"entity_id": e, "last_updated": "2" if e in acted else "1", "attributes": {"friendly_name": n}}
-                for e, n in names.items()]
-
-    async def no_wait(_):
-        return None
-
-    app._ha_post, app._ha_get = post, get
-    monkeypatch.setattr(at.asyncio, "sleep", no_wait)
-    info = at.CallInfo("u1", caller="103", mode="internal")
-    assert asyncio.run(app.ha_converse(info, request_))["ok"] is ok

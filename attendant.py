@@ -354,9 +354,6 @@ def tone_peaks(x: np.ndarray, rate: int = RATE) -> tuple[float, ...]:
 
 ACTED = {"light", "switch", "cover", "lock", "fan", "climate", "media_player", "input_boolean", "scene",
          "script", "vacuum", "valve", "alarm_control_panel", "humidifier", "water_heater"}
-# What a house request may say besides a device's name (only_names).
-COMMAND_WORDS = frozenset("turn switch set open close lock unlock start stop dim brighten activate run on off up down "
-                          "to at the my please now percent degrees".split())
 
 class ToneDetector:
     """Frame by frame: True once the line carries a steady tone (ring, busy, dial or a test tone).
@@ -1298,13 +1295,6 @@ def house_info(states: list[dict[str, Any]], wanted: list[Any]) -> str:
         unit = f" {attrs['unit_of_measurement']}" if attrs.get("unit_of_measurement") else ""
         said.append(f"{attrs.get('friendly_name') or entity}: {e['state']}{unit}.")
     return " ".join(said) or "There's no house information set up."
-
-
-def only_names(request: str, name: str) -> bool:
-    """Whether a house request is about the device with this name and nothing else ("turn off the Kitchen Lights").
-    With any other word left over it may mean something else: a speaker called Kitchen isn't "the kitchen lights"."""
-    rest, found = re.subn(rf"(?<!\w){re.escape(name.lower())}(?!\w)", " ", request.lower()) if name else ("", 0)
-    return found > 0 and COMMAND_WORDS.issuperset(re.findall(r"[a-z']+", rest))
 
 
 def and_list(items: list[str]) -> str:
@@ -4554,13 +4544,10 @@ class App:
                 return {"ok": False, "error": f"the house system at {where} did not answer"}
         if before is not None:
             await asyncio.sleep(2)  # let the devices report back
-            after = await self._acted_states()
-            changed = {e for e, state in (after or {}).items() if state != before.get(e)}
-            named = {e for e, (_, name) in before.items() if only_names(request, name)}
-            if after is not None and not (changed & named if named else changed):
-                LOG.warning("[%s] house_control (%s) %s: the agent answered but %s", info.uuid[:8], where,
-                            private(request), "something else changed" if changed else "nothing changed")
-                return {"ok": False, "home": where, "error": "the house system didn't actually change that, "
+            if await self._acted_states() == before:
+                LOG.warning("[%s] house_control (%s) %s: the agent answered but nothing changed", info.uuid[:8],
+                            where, private(request))
+                return {"ok": False, "home": where, "error": "the house system didn't actually change anything, "
                         "so ask the caller which room or device, then call house_control again with its name "
                         "(for example: turn off the Kitchen Lights)"}
         if home:
@@ -4635,14 +4622,13 @@ class App:
                         exc or type(exc).__name__)
             return "error"
 
-    async def _acted_states(self) -> dict[str, tuple[str, str]] | None:
-        """(last_updated, name) of every device an action can change, to see which did (None if HA can't be read)."""
+    async def _acted_states(self) -> dict[str, str] | None:
+        """last_updated of every device an action can change, to see whether one did (None if HA can't be read)."""
         try:
             states = await self._ha_get("/api/states") or []
         except Exception:  # noqa: BLE001
             return None
-        return {e["entity_id"]: (e.get("last_updated", ""), str((e.get("attributes") or {}).get("friendly_name") or ""))
-                for e in states if e["entity_id"].split(".")[0] in ACTED}
+        return {e["entity_id"]: e.get("last_updated", "") for e in states if e["entity_id"].split(".")[0] in ACTED}
 
     async def _ha_get(self, path: str) -> Any:
         """GET from this home's Home Assistant (None without a token)."""
