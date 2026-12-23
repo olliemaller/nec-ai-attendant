@@ -92,7 +92,8 @@ def test_take_message_runs_the_attendant_guards(tmp_path, monkeypatch):
     ok = run(skills.call_tool("take_message", {
         "caller_name": "Alex Taylor", "for_person": "Sam", "callback_number": "0491 570 999",
         "message": "Could Sam call me back about Saturday?"}, meta("2.1", *said)))
-    assert ok["ok"] is True and ok["saved"] is True and "call back" in ok["say"]
+    assert ok["ok"] is True and ok["saved"] is True
+    assert ok["say"].startswith("Your message has been saved.")  # small models say it word for word
     saved = json.loads((tmp_path / "m.jsonl").read_text().splitlines()[0])
     assert saved["caller_id"] == "0491570156"  # the real caller ID, not anything the model wrote
     assert saved["callback_number"] == "0491570156"  # a number the caller never said isn't trusted
