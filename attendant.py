@@ -4812,11 +4812,11 @@ class App:
         info.message_for = record.get("for_person", "") or "anyone"
         if info.test:
             info.flags.append("test_message_not_saved")
-            LOG.info("[%s] test call: message for %s not saved", info.uuid[:8], info.message_for)
+            LOG.info("[%s] test call: message not saved", info.uuid[:8])
             return None
         self._append(self.cfg.messages_file, record)  # saved before anything else can fail
         msg_id = self._store("message", "message", info.call_id or None, record)
-        LOG.info("[%s] message saved for %s", info.uuid[:8], record.get("for_person") or "anyone")
+        LOG.info("[%s] message saved", info.uuid[:8])
         self.spawn(self.ha_event(info, "message", for_person=record.get("for_person", ""),
                                  callback_number=record.get("callback_number", ""),
                                  message=record.get("message", "")))
@@ -4834,7 +4834,7 @@ class App:
             timespec="seconds"), **record, "caller_id": info.caller, "updates_earlier": True})
         if msg_id is not None:
             self._store("message update", "update_message", msg_id, record)
-        LOG.info("[%s] message for %s updated", info.uuid[:8], info.message_for)
+        LOG.info("[%s] message updated", info.uuid[:8])
 
     async def _notify(self, record: dict[str, Any]) -> None:
         import httpx

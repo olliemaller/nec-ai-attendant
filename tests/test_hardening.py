@@ -1,4 +1,4 @@
-"""The December security review: each test here failed before its fix."""
+"""The December security review. Most tests here failed before their fix; the others guard what had to stay the same."""
 from __future__ import annotations
 
 import asyncio
@@ -609,7 +609,7 @@ def test_the_log_never_holds_what_was_said(tmp_path, monkeypatch, caplog):
     app = make_voice_app(tmp_path, llm_stream=False)
     app.ha_token = "tok"
     replies = [{"content": "", "tool_calls": [{"id": "1", "function": {
-        "name": "take_message", "arguments": '{"caller_name": "Kim", "message": "the secretword is 4321"}'}}]},
+        "name": "take_message", "arguments": '{"caller_name": "Kim", "message": "the secretword is 4321", "for_person": "Alex"}'}}]},
         {"content": "I've saved the secretword."}]
 
     async def chat(messages, tools, **kw):
@@ -629,6 +629,7 @@ def test_the_log_never_holds_what_was_said(tmp_path, monkeypatch, caplog):
 
     run(alert())
     assert "tool take_message" in caplog.text and "house_control" in caplog.text  # still says what happened
+    assert "saved for" not in caplog.text
     assert "secretword" not in caplog.text and "4321" not in caplog.text and "0400000000" not in caplog.text
 
 
