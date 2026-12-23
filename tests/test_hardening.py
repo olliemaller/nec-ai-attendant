@@ -752,7 +752,7 @@ def test_an_addition_that_could_not_be_saved_is_not_called_saved(tmp_path, monke
     monkeypatch.setattr(skills.app, "_append", lambda *a: False)
     monkeypatch.setattr(skills.app, "_store", lambda *a, **k: None)
     lost = ask(more)
-    assert lost["ok"] is False and lost["say"] == at.MESSAGE_LOST
+    assert lost["ok"] is False and lost["say"] == "Sorry, I couldn't add that to your message."
     monkeypatch.setattr(skills.app, "_append", real[0])  # the disk has room again: the second try is kept
     monkeypatch.setattr(skills.app, "_store", real[1])
     assert ask(more)["ok"] is True

@@ -272,6 +272,7 @@ DEFAULTS: dict[str, Any] = {
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
 NAME_FIRST = "Ask the caller's name first, then call transfer_call again with caller_name as they said it."
 MESSAGE_LOST = "Sorry, I couldn't save that message."
+ADDITION_LOST = "Sorry, I couldn't add that to your message."  # the message itself is safe
 # The message refusal that only needs the message itself: answered with ask_message_prompt, no extra LLM round.
 MESSAGE_FIRST = ("Not saved: the message must be what the caller actually said. Ask them what their message is, "
                  "then use their own words.")
@@ -1754,7 +1755,7 @@ class Brain:
                     self.app.update_message(info, prior["id"], merged)
                 except OSError as exc:
                     LOG.error("[%s] %s", info.uuid[:8], exc)
-                    return {"ok": False, "error": MESSAGE_LOST}, None
+                    return {"ok": False, "error": ADDITION_LOST}, None
                 for k, v in list(info.messages.items()):
                     if v is prior:
                         del info.messages[k]
@@ -5245,7 +5246,7 @@ class Skills:
                 if "isn't in the household" in error:
                     result = {"ok": False, "error": "Not saved: nobody by that name here. Ask who it's for.",
                               "say": "Who is the message for?"}
-                elif say := (error if error == MESSAGE_LOST
+                elif say := (error if error in (MESSAGE_LOST, ADDITION_LOST)
                              else self.cfg.get("ask_message_prompt") if error == MESSAGE_FIRST
                              else self.cfg.get("ask_name_prompt") if "name" in error else ""):
                     result = {**result, "say": str(say)}
