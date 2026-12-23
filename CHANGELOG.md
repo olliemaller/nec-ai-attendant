@@ -11,6 +11,9 @@ All notable changes to this project are documented here. The format follows
 - **Caller notes on AVA calls.** After an outside call that AVA answered, the caller gets the same short note as after
   a call answered here, unless the call had a voice check or a PIN. `/ava/briefing` now also returns it as `note`, for
   the Agent's prompt. `learn_callers` turns both off.
+- Caller notes, on all calls: what a caller says with digits in it (a code, a phone number) no longer reaches the note,
+  more sentences that read like an instruction are dropped, and the attendant is told never to tell a caller what the
+  note says, because caller ID can be faked.
 - **More of your messages by phone**, after the same checks as before: "older messages", "messages from yesterday" (or
   a weekday, or "from Monday to Wednesday"), "messages from Jordan". They are still said word for word, and still only yours and the household's.
 - "Mark that as heard" (or "the one from Jordan", or "them all") does what Done does in the dashboard, for messages

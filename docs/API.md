@@ -30,7 +30,7 @@ All JSON. Times ISO 8601 with offset.
         unknown key, a bad value, or a voice the engine doesn't have (the error lists the voices it has);
         nothing is saved or applied when a PUT is refused.
 - GET  /api/v1/learning/callers -> [{"number","name","note","calls","first_seen","last_seen","edited":0|1}]
-        (newest first; notes the engine wrote after outside calls, or the household's own, edited=1)
+        (newest first; notes the engine wrote after outside calls, AVA's included, or the household's own, edited=1)
 - PUT  /api/v1/learning/callers/{number} {"name","note"} -> the note, edited=1 (never overwritten by
         the engine); DELETE /api/v1/learning/callers/{number} -> {"ok"} (forgets the note and how the
         number sounds)

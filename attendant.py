@@ -42,6 +42,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from attendant_store import has_digits
+
 # Everything runs locally: no model library may download or phone home while calls are answered. These must be
 # set before faster-whisper, huggingface_hub, kokoro, misaki or spaCy are imported (they all import lazily below).
 # The only network use outside the LAN is the dashboard's "Check for updates" button (attendant_store.Updates).
@@ -5477,18 +5479,6 @@ APPROVAL_RESULT_TOOL = {"type": "function", "function": {
     "description": "After telling the caller a request went to their phone, wait for them to approve it there and "
                    "get the result (and, if approved, the result of what they asked for).",
     "parameters": {"type": "object", "properties": {}}}}
-# Digits a caller typed or said: "2468", "two four", "twenty-four". Not one "oh", or "Oh no, he collapsed" would count.
-HAS_DIGITS = re.compile(r"\d|\b(zero|nought|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
-                        r"|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty"
-                        r"|(oh|o|double|triple)[\s,.-]+(oh|o|double|triple))\b", re.I)
-
-
-def has_digits(text: str) -> bool:
-    """Whether a PIN could be in these words. "Call triple zero" and "no one" alone don't count."""
-    text = re.sub(r"\b(triple zero|000)\b", "oh", text, flags=re.I)  # one "oh" is fine, two are digits
-    return bool(HAS_DIGITS.search(re.sub(r"\bno one\b", " ", text, flags=re.I)))
-
-
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
@@ -5519,6 +5509,8 @@ class Skills:
         self.ended: dict[str, tuple[float, int, bool, set[str]]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
+        self.saving = 0  # messages being put together after a call: a caller note waits for them
+        self.note_lock = asyncio.Lock()
 
     # ---- who is calling ------------------------------------------------------------------------------------
     def classify(self, caller_raw: Any, uid: str, mode: str = "") -> CallInfo:
@@ -5681,14 +5673,23 @@ class Skills:
         if (self.app.learning is None or not self.cfg.get("learn_callers", True) or info.mode == "internal"
                 or info.blocked or info.checked or info.pin_asked or info.voice_person):
             return
-        await self._quiet()
-        await self.app.learning.learn_caller(info.caller, said, [], info.action)
+        async with self.note_lock:
+            for _ in range(120):  # up to 10 minutes
+                if not self.app.busy() and not self.saving:
+                    return await self.app.learning.learn_caller(info.caller, said, [], info.action)
+                await asyncio.sleep(5)
+        LOG.info("[ava %s] no caller note: the line was never quiet", info.call_id)
 
-    async def _quiet(self) -> None:
-        for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
-            if not self.app.busy():
-                break
-            await asyncio.sleep(5)
+    async def _after_call(self, info: CallInfo, history: list[dict[str, str]], save: bool) -> None:
+        """What needs the model once a call has ended, one after the other: the message nobody saved, then the note."""
+        said = [t["text"] for t in history if t["role"] == "caller"]
+        if save:
+            self.saving += 1
+            try:
+                await self.save_unconfirmed(info, history, time.time())
+            finally:
+                self.saving -= 1
+        await self._learn(info, said)
 
     async def briefing(self, uid: Any) -> str:
         """The concierge's opening lines (AVA pre-call lookup): today's weather and calendar and new messages,
@@ -6154,11 +6155,10 @@ class Skills:
         for words in self._emergencies(info, raw)[:1]:
             # Waited for, so that it reaches Home Assistant before "ended".
             await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
-        if outcome != "transferred" and not info.message_for:
-            self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook
+        # LLM calls: don't hold up AVA's webhook.
+        self.app.spawn(self._after_call(info, history, outcome != "transferred" and not info.message_for))
         info.heard = [t["text"] for t in history if t["role"] == "caller"] or info.heard  # up to the very end
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
-        self.app.spawn(self._learn(info, [t["text"] for t in history if t["role"] == "caller"]))
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
         """The caller asked to leave a message, or told the message Agent something, but none was saved: keep their
@@ -6176,7 +6176,10 @@ class Skills:
                 return
         info.heard = said  # the attendant's own guards check the model's fields against these words
         info.after_call = True
-        await self._quiet()
+        for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
+            if not self.app.busy():
+                break
+            await asyncio.sleep(5)
         try:
             # No caller is waiting now: the model fills in the message from the transcript, then the usual guards run.
             lines = "\n".join(f"{t['role'].title()}: {t['text']}" for t in history)
