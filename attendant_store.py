@@ -195,6 +195,7 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "approval_notify": ("approval_notify", "approval"),
     "approval_required": ("approval_required", bool),
     "approval_timeout": ("approval_timeout", int),
+    "message_alerts": ("message_alerts", bool),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),
@@ -512,6 +513,11 @@ class Store:
             self.db.executemany("INSERT INTO numbers (list, number, added_at) VALUES (?, ?, ?)",
                                 [(kind, n, self.now()) for n in clean])
         return clean
+
+    def verified_from(self, digits: str) -> bool:
+        """Whether a household member was verified on a call from the number that ends in these digits."""
+        return self.db.execute("SELECT 1 FROM calls WHERE verified_by != '' AND caller LIKE ? LIMIT 1",
+                               (f"%{digits}",)).fetchone() is not None
 
     def overrides(self) -> dict[str, Any]:
         return {r[0]: json.loads(r[1]) for r in self.db.execute("SELECT key, value FROM settings")}

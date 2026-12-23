@@ -130,7 +130,8 @@ All JSON. Times ISO 8601 with offset.
         voice_margin, voice_answer_within, pin_spoken,
         0.12.1+: voice_two_factor (a list from "house", "messages", "who_is_home"), voice_challenge_rounds (1 to 3),
         voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
-        a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s). A PUT that changes
+        a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s);
+        message_alerts (bool, default false; see "Message alerts"). A PUT that changes
         any of these or another voice ID setting (voice_threshold, voice_margin, voice_max_fails, voice_answer_within,
         pin_spoken), other_homes, llm_url or directory logs security event "settings_changed" with the setting names as its action (never the values).
         llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
@@ -222,6 +223,19 @@ the call, and carries over an AVA handover. House phones and dashboard test call
 AVA: the tool that needs approval returns {"speak": "I've sent a request to your phone...", "next"}; then
 `approval_result` (or the same tool again) waits up to 15 s and returns the result, or {"status": "still
 waiting for their phone"} to be called again.
+
+## Message alerts (next release)
+With message_alerts on, a saved message (never one from a test call) also calls `notify.<service>` for the
+approval_notify phone of the person it's for, or for all of them when nobody it names has one:
+`{"title": "Phone message for Alex" | "Phone message" | "Urgent phone message for Alex", "message": "Sam (***000):
+<up to 100 characters>\nPress and hold to block the number.", "data": {"push": {"interruption-level": "time-sensitive"} (urgent only), "actions":
+[{"action": "ATT_BLOCK_<nonce>", "title": "Block number", "destructive": true}] (when it may be blocked)}}`.
+Urgent comes from the caller's own words, not from the model: take_message has no field for it. An update of the
+message sends nothing more unless it has become urgent; that is looked at once more when the call ends.
+While any button is out (12 hours each) the engine keeps one WebSocket subscription to
+`mobile_app_notification_action`, as above, and connects again when it drops. An event whose data.action is exactly
+that name adds the number to the "block" list of /api/lists/block, once, and the same phones get "Number blocked" or
+"Number not blocked". The buttons are kept in memory only: after an engine restart they are ignored.
 
 ## Recording
 Asterisk MixMonitor writes /var/spool/asterisk/monitor/attendant/<call_id>.wav; the engine

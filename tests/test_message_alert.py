@@ -1,0 +1,407 @@
+"""Phone alerts for messages: who gets them, what they show, urgent ones, and the "Block number" button."""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+import pytest
+from aiohttp import web
+
+import attendant as at
+from test_approval import serve
+from test_skills import meta, run, skills_for
+from test_voice import make_voice_app
+
+PHONES = {"Alex": "mobile_app_alexs_phone", "Sam": "notify.mobile_app_sams_phone"}
+CALLER = "0400000000"
+WORDS = "please tell Alex the footy training moved to six"
+
+
+class FakeHA:
+    """Home Assistant's WebSocket API and notify service, as test_approval's, but it can drop its connections."""
+
+    def __init__(self, admin=True):
+        self.admin, self.sent, self.open, self.connects = admin, [], [], 0
+
+    async def websocket(self, request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self.connects += 1
+        await ws.send_json({"type": "auth_required"})
+        await ws.receive_json()
+        await ws.send_json({"type": "auth_ok"})
+        sub = await ws.receive_json()
+        await ws.send_json({"id": sub["id"], "type": "result", "success": self.admin})
+        self.open.append(ws)
+        async for _ in ws:
+            pass
+        self.open.remove(ws)
+        return ws
+
+    async def notify(self, request):
+        self.sent.append((request.match_info["service"], await request.json()))
+        return web.json_response([])
+
+    async def tap(self, action):
+        for ws in self.open:
+            await ws.send_json({"id": 1, "type": "event", "event": {
+                "event_type": "mobile_app_notification_action", "data": {"action": action}}})
+
+
+async def until(check):
+    for _ in range(500):
+        if check():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("it never happened")
+
+
+def alert_app(tmp_path, **cfg):
+    app = make_voice_app(tmp_path, **{"approval_notify": PHONES, "message_alerts": True, "ha_timeout": 1, **cfg})
+    app.ha_token = "tok"
+
+    async def ha_event(info, stage, **extra):
+        pass
+
+    app.ha_event = ha_event
+    return app
+
+
+def with_ha(app, scenario, ha=None):
+    """Runs scenario(ha) with the app pointed at a fake Home Assistant, then stops what is still running."""
+    ha = ha or FakeHA()
+
+    async def go():
+        runner, port = await serve(ha)
+        app.cfg["ha_url"] = f"http://127.0.0.1:{port}"
+        try:
+            await scenario(ha)
+        finally:
+            for task in list(app.bg):
+                task.cancel()
+            await asyncio.gather(*app.bg, return_exceptions=True)
+            await runner.cleanup()
+
+    run(go())
+    return ha
+
+
+def caller(*heard, **over):
+    return at.CallInfo("u1", **{"caller": CALLER, "call_id": "c1", "heard": ["it's Jordan", *(heard or [WORDS])], **over})
+
+
+async def leave(app, info, message="the footy training moved to six", for_person="Alex", **args):
+    result, _ = await app.brain.tool(info, "take_message", {
+        "for_person": for_person, "caller_name": "Jordan", "message": message, **args})
+    assert result["ok"], result
+
+
+def one_alert(app, info, **args):
+    """The (phones, payload) of the alert for one message left on this call."""
+    async def scenario(ha):
+        await leave(app, info, **args)
+        await until(lambda: ha.sent)
+        await asyncio.sleep(0.05)
+
+    sent = with_ha(app, scenario).sent
+    assert all(body == sent[0][1] for _, body in sent)
+    return [service for service, _ in sent], sent[0][1]
+
+
+# ---- who gets it, and what it shows --------------------------------------------------------------------------
+def test_the_alert_goes_to_the_person_it_is_for(tmp_path):
+    phones, body = one_alert(alert_app(tmp_path), caller())
+    assert phones == ["mobile_app_alexs_phone"]
+    assert body["title"] == "Phone message for Alex"
+    assert body["message"] == ("Jordan (***000): the footy training moved to six\n"
+                               "Press and hold to block the number.")
+    (button,) = body["data"]["actions"]
+    assert button["title"] == "Block number" and len(button["action"]) == len("ATT_BLOCK_") + 32
+    assert "push" not in body["data"] and CALLER not in str(body)
+
+
+@pytest.mark.parametrize("for_person, title", [("anyone", "Phone message"), ("the study", "Phone message for the study")])
+def test_a_message_for_nobody_with_a_phone_goes_to_every_phone(tmp_path, for_person, title):
+    phones, body = one_alert(alert_app(tmp_path), caller(), for_person=for_person)
+    assert phones == ["mobile_app_alexs_phone", "mobile_app_sams_phone"] and body["title"] == title
+
+
+@pytest.mark.parametrize("over, info", [({"message_alerts": False}, {}), ({"approval_notify": {}}, {}),
+                                        ({}, {"test": True})])
+def test_off_without_phones_or_on_a_test_call_nothing_is_sent(tmp_path, over, info):
+    assert at.DEFAULTS["message_alerts"] is False
+    app = alert_app(tmp_path, **over)
+
+    async def scenario(ha):
+        call = caller("it's urgent", WORDS, **info)
+        await leave(app, call)
+        await app.call_ended(call, hung_up=True)
+        await asyncio.sleep(0.1)
+
+    ha = with_ha(app, scenario)
+    assert not ha.sent and not ha.connects
+
+
+def test_a_strangers_words_are_kept_short_and_plain(tmp_path):
+    assert at.alert_words("hi\x1b[2J\u202e{{ states('x') }}\nthere") == "hi [2J states('x') there"
+    assert at.alert_words("my pin is 4 7, 2 9 thanks") == "my pin is [number] thanks"
+    assert at.alert_words("it's four seven two nine") == "it's [number]"
+    assert at.alert_words("call 0400 000 000 before 6:30") == "call [number] before 6:30"
+    assert len(at.alert_words("word " * 100)) <= at.ALERT_CHARS
+
+
+@pytest.mark.parametrize("over", [{"checked": True}, {"voice_person": "Alex"}])
+def test_a_call_with_a_voice_check_is_never_quoted(tmp_path, over):
+    _, body = one_alert(alert_app(tmp_path), caller(**over))
+    assert body["message"].startswith("Someone (***000) left a message. Read it on the dashboard.")
+    assert "footy" not in str(body) and "Jordan" not in str(body)
+
+
+def test_a_started_voice_check_is_remembered(tmp_path):
+    app = alert_app(tmp_path)
+    app.voice.enrolled_people = lambda: ["Alex"]
+    info = caller()
+    run(app.brain.tool(info, "verify_caller", {"person": "Alex"}))
+    assert info.checked
+
+
+# ---- one alert per message, and urgent ones ------------------------------------------------------------------
+@pytest.mark.parametrize("said, urgent", [
+    (["It\u2019s urgent."], True), (["can he call me urgently"], True), (["this is an emergency"], True),
+    (["It's not a sales call, it's urgent"], True), (["no it's urgent"], True),
+    (["it's not urgent"], False), (["it isn't really urgent"], False), (["nothing urgent"], False),
+    (["it's not an emergency"], False), (["I don't think it's urgent"], False), (["non-urgent"], False),
+    (["if it's urgent he can text me"], False), (["I work at urgent care"], False), (["soon please"], False),
+    (["it's urgent", "actually, it's not that urgent"], False), (["it's not an emergency but it is urgent"], True)])
+def test_urgent_is_what_the_caller_said(said, urgent):
+    assert at.says_urgent(said) is urgent
+
+
+def test_an_urgent_alert_is_time_sensitive(tmp_path):
+    _, body = one_alert(alert_app(tmp_path), caller(WORDS, "it's urgent"))
+    assert body["title"] == "Urgent phone message for Alex"
+    assert body["data"]["push"] == {"interruption-level": "time-sensitive"}
+
+
+def test_an_update_alerts_again_only_when_it_becomes_urgent(tmp_path):
+    app, info = alert_app(tmp_path), caller(WORDS, "and bring the green jumper")
+    app.call_started(info)
+
+    async def scenario(ha):
+        await leave(app, info)
+        await until(lambda: len(ha.sent) == 1)
+        await leave(app, info, "bring the green jumper")
+        await app.call_ended(info, hung_up=False)
+        await asyncio.sleep(0.1)
+        assert len(ha.sent) == 1
+        info.heard.append("oh and it's urgent")  # after the message was saved: the model needn't notice
+        await app.call_ended(info, hung_up=True)
+        await app.call_ended(info, hung_up=True)
+        await until(lambda: len(ha.sent) == 2)
+        await asyncio.sleep(0.1)
+
+    ha = with_ha(app, scenario)
+    assert [b["title"] for _, b in ha.sent] == ["Phone message for Alex", "Urgent phone message for Alex"]
+    assert "green jumper" in ha.sent[1][1]["message"]
+    assert len(app.store.list_messages()) == 1
+
+
+def test_one_number_can_only_cause_so_many_urgent_alerts(tmp_path):
+    guard = alert_app(tmp_path).guard
+    assert [guard.admit_urgent(caller()) for _ in range(5)] == [True] * at.URGENT_PER_DAY + [False] * 2
+    assert guard.admit_urgent(caller(caller="0400000001"))
+    guard.urgent[CALLER] = [t - 86401 for t in guard.urgent[CALLER]]
+    assert guard.admit_urgent(caller())
+
+
+def test_past_the_limit_the_alert_is_an_ordinary_one(tmp_path):
+    app = alert_app(tmp_path)
+    app.guard.admit_urgent = lambda info: False
+    _, body = one_alert(app, caller(WORDS, "it's urgent"))
+    assert body["title"] == "Phone message for Alex" and "push" not in body["data"]
+
+
+# ---- AVA calls -----------------------------------------------------------------------------------------------
+def ava(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts=True, ha_timeout=1)
+    skills.app.ha_token = "tok"
+    return skills
+
+
+def test_ava_calls_alert_and_urgent_said_at_the_end_counts(tmp_path, monkeypatch):
+    skills = ava(tmp_path, monkeypatch)
+
+    async def scenario(ha):
+        skills.route(CALLER, "7.1")
+        result = await skills.call_tool("take_message", {
+            "for_person": "Alex", "caller_name": "Jordan", "message": "the footy training moved to six"},
+            meta("7.1", "it's Jordan", WORDS, caller=CALLER))
+        assert result["ok"]
+        await until(lambda: len(ha.sent) == 1)
+        await skills.call_ended({"call_id": "7.1", "outcome": "caller_hangup", "transcript": [
+            {"role": "user", "content": f"it's Jordan, {WORDS}"}, {"role": "user", "content": "it's urgent"}]})
+        await until(lambda: len(ha.sent) == 2)
+
+    ha = with_ha(skills.app, scenario)
+    assert [b["title"] for _, b in ha.sent] == ["Phone message for Alex", "Urgent phone message for Alex"]
+
+
+def test_the_after_call_fallback_alerts_without_the_words(tmp_path, monkeypatch):
+    skills = ava(tmp_path, monkeypatch)
+
+    async def no_model(*args, **kw):
+        raise RuntimeError("no model")
+
+    skills.app.brain._chat = no_model
+
+    async def scenario(ha):
+        skills.route(CALLER, "7.2")
+        await skills.call_ended({"call_id": "7.2", "outcome": "caller_hangup", "transcript": [
+            {"role": "user", "content": "can I leave a message, the purple hammer thing, it's urgent"}]})
+        await until(lambda: ha.sent)
+
+    ha = with_ha(skills.app, scenario)
+    assert len(skills.app.store.list_messages()) == 1
+    title, text = ha.sent[0][1]["title"], ha.sent[0][1]["message"]
+    assert title == "Urgent phone message" and text.startswith("Someone (***000) left a message.")
+    assert "hammer" not in text
+
+
+def test_a_voice_check_before_a_handover_or_a_missed_transfer_still_counts(tmp_path, monkeypatch):
+    skills = ava(tmp_path, monkeypatch)
+    skills.route(CALLER, "7.3")
+    skills.calls["7.3"].checked = True
+    skills.route(CALLER, "7.3")  # the same call, back from a transfer nobody answered
+    assert skills.calls["7.3"].checked
+    skills.calls["7.3"].voice_person = "Alex"
+    skills.route(CALLER, "7.4", agent="concierge", from_uid="7.3")
+    assert skills.calls["7.4"].checked
+
+
+# ---- Block number --------------------------------------------------------------------------------------------
+def button_of(ha):
+    return ha.sent[0][1]["data"]["actions"][0]["action"]
+
+
+def test_block_number_uses_the_dashboards_list_and_only_its_own_name_counts(tmp_path, caplog):
+    app = alert_app(tmp_path)
+    app.store.set_numbers("block", ["0400000009"])
+    caplog.set_level(logging.INFO)
+
+    async def scenario(ha):
+        await leave(app, caller())
+        await until(lambda: ha.sent)
+        action = button_of(ha)
+        for wrong in ("ATT_BLOCK_" + "0" * 32, action.lower(), action + "0", None, ["x"]):
+            await ha.tap(wrong)
+        await asyncio.sleep(0.1)
+        assert app.store.numbers("block") == ["0400000009"]
+        await ha.tap(action)
+        await until(lambda: len(ha.sent) == 2)
+        await until(app.block_listener.done)  # nothing left to listen for
+        await until(lambda: not ha.open)
+
+    ha = with_ha(app, scenario)
+    assert app.store.numbers("block") == [CALLER, "0400000009"]
+    assert app.guard.admit(caller(), app.numbers("block")) == "blocklist"
+    service, body = ha.sent[1]
+    assert service == "mobile_app_alexs_phone" and body["title"] == "Number blocked" and "***000" in body["message"]
+    assert CALLER not in caplog.text and "footy" not in caplog.text
+
+
+@pytest.mark.parametrize("over", [{"caller": ""}, {"caller": "103", "mode": "internal"}, {"caller": "103"},
+                                  {"caller": "250"}, {"allowlisted": True}, {"voice_person": "Alex"}])
+def test_no_button_for_numbers_that_must_not_be_blocked(tmp_path, over):
+    _, body = one_alert(alert_app(tmp_path), caller(**over))
+    assert "actions" not in body.get("data", {}) and "Press and hold" not in body["message"]
+
+
+def test_allowlisted_and_household_numbers_cant_be_blocked(tmp_path):
+    app = alert_app(tmp_path)
+    assert app.can_block(CALLER)
+    app.store.set_numbers("allow", ["+61400000000"])  # the same number written the other way
+    assert not app.can_block(CALLER)
+    app.store.set_numbers("allow", [])
+    app.store.call_started("c9", CALLER, "outside", False)
+    assert app.can_block(CALLER)
+    app.store.call_ended("c9", "hangup", verified_by="voice+pin")  # a household member's own mobile
+    assert not app.can_block(CALLER)
+    app.store.db.close()  # can't tell: no
+    assert not app.can_block("0400000001")
+
+
+def test_a_number_allowlisted_since_is_refused_at_the_tap(tmp_path):
+    app = alert_app(tmp_path)
+
+    async def scenario(ha):
+        await leave(app, caller())
+        await until(lambda: ha.sent)
+        app.store.set_numbers("allow", [CALLER])
+        await ha.tap(button_of(ha))
+        await until(lambda: len(ha.sent) == 2)
+
+    ha = with_ha(app, scenario)
+    assert app.store.numbers("block") == [] and ha.sent[1][1]["title"] == "Number not blocked"
+
+
+def test_alerts_share_one_listener_which_connects_again(tmp_path):
+    app = alert_app(tmp_path)
+
+    async def scenario(ha):
+        await leave(app, caller())
+        await leave(app, caller(caller="0400000001", call_id="c2"))
+        await until(lambda: len(ha.sent) == 2)
+        assert ha.connects == 1
+        await ha.open[0].close()  # Home Assistant restarts
+        await until(lambda: ha.connects == 2 and app.block_listening.is_set())
+        await ha.tap(button_of(ha))
+        await until(lambda: len(ha.sent) == 3)
+        assert not app.block_listener.done()  # the other button is still out
+        app.block_listener.cancel()  # shutdown
+        await asyncio.gather(app.block_listener, return_exceptions=True)
+        await until(lambda: not ha.open)
+
+    with_ha(app, scenario)
+    assert len(app.store.numbers("block")) == 1
+
+
+def test_a_button_stops_working_after_its_time(tmp_path):
+    app = alert_app(tmp_path)
+    app.block_buttons = {"ATT_BLOCK_x": (CALLER, [], 0.0)}
+    assert not app._buttons_out() and not app.block_buttons
+
+
+def test_no_button_when_taps_cant_be_heard(tmp_path):
+    app = alert_app(tmp_path, ha_timeout=0.3)
+
+    async def scenario(ha):
+        await leave(app, caller())
+        await until(lambda: ha.sent)
+
+    ha = with_ha(app, scenario, FakeHA(admin=False))
+    assert "data" not in ha.sent[0][1] and not app.block_buttons
+
+
+def test_home_assistant_down_loses_no_message_and_holds_nothing_up(tmp_path):
+    app = alert_app(tmp_path, ha_url="http://127.0.0.1:9", ha_timeout=0.3)
+
+    async def go():
+        info = caller(WORDS, "it's urgent")
+        app.call_started(info)
+        await asyncio.wait_for(leave(app, info), 0.25)  # before any of Home Assistant's timeouts
+        await asyncio.wait_for(app.call_ended(info, hung_up=True), 0.25)
+        await until(lambda: not app.bg)  # and nothing is left trying
+
+    run(go())
+    assert [m["message"] for m in app.store.list_messages()] == ["the footy training moved to six"]
+    assert not app.block_buttons
+
+
+def test_the_setting_is_a_dashboard_setting(tmp_path):
+    from attendant_store import check_settings
+
+    app = alert_app(tmp_path, message_alerts=False)
+    app.apply_settings(check_settings({"message_alerts": True}))
+    assert app.settings()["message_alerts"] is True
+    with pytest.raises(ValueError):
+        check_settings({"message_alerts": "yes"})
