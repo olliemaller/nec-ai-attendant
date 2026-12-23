@@ -745,7 +745,9 @@ def test_a_pin_never_reaches_the_emergency_event(tmp_path, monkeypatch):
     report(skills, "80.8", "> Please type your PIN on the keypad.", "two four", "> Sorry?", "six eight, she collapsed")
     report(skills, "80.9", "> Please type your PIN on the keypad.", "2 4 6 8, it's an emergency")
     report(skills, "80.10", "Oh no, someone collapsed")
-    assert [e["said"] for e in raised(events)] == ["", "", "Oh no, someone collapsed"]
+    report(skills, "80.11", "double oh double oh ambulance")
+    report(skills, "80.12", "oh, oh, oh, oh, ambulance")
+    assert [e["said"] for e in raised(events)] == ["", "", "Oh no, someone collapsed", "", ""]
 
 
 @pytest.mark.parametrize("said, fires", [

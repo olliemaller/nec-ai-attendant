@@ -3093,7 +3093,7 @@ class CallSession:
                 self.app.log_turn(info, "system", f"safeguard: {verdict}")
                 self.app.log_turn(info, "attendant", canned)
                 if verdict == "emergency":
-                    self.app.spawn(self.app.ha_event(info, "emergency", said=text))
+                    self.app.spawn(self.app.ha_event(info, "emergency", said="" if HAS_DIGITS.search(text) else text))
                     self.history += [{"role": "user", "content": text}, {"role": "assistant", "content": canned}]
                     info.heard.append(text)
                 else:
@@ -5279,9 +5279,10 @@ APPROVAL_RESULT_TOOL = {"type": "function", "function": {
     "description": "After telling the caller a request went to their phone, wait for them to approve it there and "
                    "get the result (and, if approved, the result of what they asked for).",
     "parameters": {"type": "object", "properties": {}}}}
-# Digits a caller typed or said: "2468", "two four", "twenty-four". Not "oh" alone, or "Oh no, he collapsed" would count.
+# Digits a caller typed or said: "2468", "two four", "twenty-four". Not one "oh", or "Oh no, he collapsed" would count.
 HAS_DIGITS = re.compile(r"\d|\b(zero|nought|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
-                        r"|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty)\b", re.I)
+                        r"|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty"
+                        r"|(oh|o|double|triple)[\s,.-]+(oh|o|double|triple))\b", re.I)
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
