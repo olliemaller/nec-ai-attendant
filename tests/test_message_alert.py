@@ -578,3 +578,15 @@ def test_when_their_phone_is_removed_nobody_else_gets_those_messages(tmp_path):
     assert [(p, b["title"]) for p, b in ha.sent] == [("mobile_app_alexs_phone", "Phone message for Alex")]
     settings = make_voice_app(tmp_path).settings()  # a restart with it saved like that still starts, and shows it
     assert settings["message_alerts"] == "Sam" and "Sam" not in settings["approval_notify"]
+
+
+def test_removing_someone_with_a_phone_from_the_directory(tmp_path):
+    from attendant_store import check_settings
+
+    app = alert_app(tmp_path)
+    app.store.save_settings({"approval_notify": PHONES, "directory": {"103": "Kim"}})
+    again = make_voice_app(tmp_path)  # a restart on the same database
+    assert again.settings()["approval_notify"] == PHONES  # it starts, and keeps what was saved
+    again.apply_settings(check_settings({"approval_notify": {**PHONES, "Kim": "mobile_app_kims_phone"}}))
+    with pytest.raises(ValueError, match="Robin isn't a person in the directory"):
+        again.apply_settings(check_settings({"approval_notify": {**PHONES, "Robin": "mobile_app_robins_phone"}}))

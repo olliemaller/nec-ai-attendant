@@ -4109,10 +4109,12 @@ class App:
         """Applies validated settings (raises ValueError, changing nothing, for a voice this box doesn't have)."""
         from attendant_store import SETTINGS
 
-        if changes.get("approval_notify"):
+        # Only names being added: one saved before that person left the directory mustn't keep the attendant from
+        # starting, or block every other change to the list.
+        if hasattr(self, "homes") and changes.get("approval_notify"):
             directory = changes.get("directory", self.cfg.get("directory")) or {}
             people = {str(n).lower() for n in directory.values()}
-            unknown = [p for p in changes["approval_notify"] if p.lower() not in people]
+            unknown = [p for p in changes["approval_notify"] if p.lower() not in people and p not in self.cfg.approval_notify]
             if unknown:
                 raise ValueError(f"approval_notify: {', '.join(unknown)} isn't a person in the directory")
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None

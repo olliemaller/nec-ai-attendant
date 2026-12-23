@@ -23,6 +23,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The attendant starts when someone whose phone is in `approval_notify` has been removed from the directory. It stopped
+  with "isn't a person in the directory".
 - AVA calls: an emergency ("someone's collapsed") now raises the `emergency` event for Home Assistant and flags the call,
   as on calls answered here. The attendant hears an AVA caller only when a tool is used, so the event comes with the next
   tool call, or else as the call ends.
