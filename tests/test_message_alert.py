@@ -267,6 +267,28 @@ def test_the_after_call_fallback_alerts_without_the_words(tmp_path, monkeypatch)
     assert "hammer" not in text
 
 
+def test_a_message_pieced_together_after_the_call_is_not_quoted(tmp_path, monkeypatch):
+    skills = ava(tmp_path, monkeypatch)
+
+    async def model(*args, **kw):
+        return {"tool_calls": [{"function": {"name": "take_message", "arguments": (
+            '{"for_person": "Alex", "caller_name": "Jordan", "message": "the footy training moved to six"}')}}]}
+
+    skills.app.brain._chat = model
+
+    async def scenario(ha):
+        skills.route(CALLER, "7.5")
+        await skills.call_ended({"call_id": "7.5", "outcome": "caller_hangup", "transcript": [
+            {"role": "user", "content": f"it's Jordan, can I leave a message, {WORDS}"}]})
+        await until(lambda: ha.sent)
+
+    ha = with_ha(skills.app, scenario)
+    assert skills.app.store.list_messages()[0]["caller_name"] == "Jordan"  # the model's version was the one saved
+    body = ha.sent[0][1]
+    assert body["title"] == "Phone message for Alex" and body["message"].startswith("Someone (***000) left a message.")
+    assert "footy" not in str(body) and "Jordan" not in str(body)
+
+
 def test_a_voice_check_before_a_handover_or_a_missed_transfer_still_counts(tmp_path, monkeypatch):
     skills = ava(tmp_path, monkeypatch)
     skills.route(CALLER, "7.3")

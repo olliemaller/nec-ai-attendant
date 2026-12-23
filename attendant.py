@@ -716,6 +716,7 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     checked: bool = False  # a voice check was started: what was said may hold check words, so no alert quotes it
+    after_call: bool = False  # its message was put together from the transcript afterwards: no alert quotes it either
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
     pin_person: str = ""  # whose PIN that was: a check of anyone else clears pin_ok
     voice_emb: Any = None  # (person, embedding) of the last round passed, for learn_voice
@@ -4948,9 +4949,8 @@ class App:
                                    if self.addressed_to(for_person, n)]
         title = f"{'Urgent phone' if urgent else 'Phone'} message{' for ' if names else ''}{' and '.join(names)}"
         number = "house phone" if info.mode == "internal" else mask_number(info.caller) or "withheld number"
-        # No name: the fallback that keeps everything the caller said. Neither that nor a call with a voice check
-        # is quoted: a PIN or the check words could be in it.
-        if info.checked or info.voice_person or not msg.get("caller_name"):
+        # Not quoted: a PIN or the check words could be in it.
+        if info.checked or info.voice_person or info.after_call:
             text = f"Someone ({number}) left a message. Read it on the dashboard."
         else:
             text = f"{alert_words(msg['caller_name'])} ({number}): {alert_words(clean_arg(msg.get('message')))}"
@@ -5792,6 +5792,7 @@ class Skills:
             if not told and not CALLER_PASSES_ON.search(text):
                 return
         info.heard = said  # the attendant's own guards check the model's fields against these words
+        info.after_call = True
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
             if not self.app.busy():
                 break
