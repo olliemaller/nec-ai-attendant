@@ -107,7 +107,9 @@ All JSON. Times ISO 8601 with offset.
         never kept. A check on an outside call needs random challenge words AND a voice score at or
         over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
         that person's checks for the hour, and voice_daily_max_fails (6, 0.13.0+) in a day lock them until
-        the dashboard unlocks them or the day passes. voice_two_factor (default ["house","messages","who_is_home"]) lists
+        the dashboard unlocks them or the day passes. Allowlisted numbers and all other callers are counted
+        apart, so a person can be locked for one and not the other ("locked" and "locks" are true for either).
+        voice_two_factor (default ["house","messages","who_is_home"]) lists
         what needs a real voice match AND the PIN on the same call: a PIN standing in for a near-miss voice
         isn't enough for those, and messages need the PIN even from an allowlisted number. who_is_home
         (0.11.1+) covers look_up's who_is_home topic only: a PIN-only caller is asked to try the voice
@@ -124,13 +126,13 @@ All JSON. Times ISO 8601 with offset.
         household, home_name, directory {"103": "Alex", ...}, operator_ext, internal_requires_directory,
         greeting, after_hours_greeting, recording_notice, pronunciations {"Word": "phonemes"},
         other_homes [{key, name, ha_url, agent_id?, announce_script?, announce_stages?}] (tokens are never
-        part of settings), voice_threshold, voice_max_fails, voice_enrol_minutes, voice_enrol_dial,
+        part of settings; an ha_token_file outside the engine's homes folder is refused), voice_threshold, voice_max_fails, voice_enrol_minutes, voice_enrol_dial,
         voice_margin, voice_answer_within, pin_spoken,
         0.12.1+: voice_two_factor (a list from "house", "messages", "who_is_home"), voice_challenge_rounds (1 to 3),
         voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
         a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s). A PUT that changes
         any of these or another voice ID setting (voice_threshold, voice_margin, voice_max_fails, voice_answer_within,
-        pin_spoken) logs security event "settings_changed" with the setting names as its action (never the values).
+        pin_spoken), other_homes, llm_url or directory logs security event "settings_changed" with the setting names as its action (never the values).
         llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
         retention_days. Saved settings live in the engine's database and override the config file.
 - GET  /api/status also has "restart_needed": [setting names that wait for a restart] and "updater": bool.
@@ -146,7 +148,8 @@ All JSON. Times ISO 8601 with offset.
         409 while another install is queued or running, or (engine) while a call is in progress. The root
         updater (updater.py, started by nec-ai-attendant-updater.path) downloads that GitHub release, checks
         it against the release's SHA256SUMS, backs up, installs, restarts and checks the new version
-        answers; on any failure it puts the previous version back.
+        answers; on any failure it puts the previous version back, service files included, and "message" says
+        whether that one answers. An install still "running" after 46 minutes was cut off and is given as "failed".
 
 - GET  /api/v1/test-call/scripts -> {name: {"title", "caller", "lines": [...]}}: ready-made test calls;
         "{person}" in a line is filled in with a person from the directory.

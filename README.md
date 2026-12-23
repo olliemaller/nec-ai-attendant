@@ -153,7 +153,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `llm_url`, `llm_model` | Your OpenAI-compatible server and model name. |
 | `tts_engine`, `kokoro_voice` | `kokoro` (voices such as `af_heart`) or `piper`. |
 | `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. |
-| `record_calls`, `retention_days` | Recording on or off, and how long recordings are kept. |
+| `record_calls`, `retention_days` | Recording on or off, and how long recordings, transcripts and the `.jsonl` copies are kept. The system log never holds what was said, unless the service runs with `--debug`. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
 | `lookup_weather_entity`, `lookup_calendars`, `lookup_entities`, `lookup_stocks` | What `look_up` reads: the weather entity (default: the first `weather.*`), calendars (default: all), other entities read out by name and state (such as a bin day sensor), and a share watchlist (empty by default; ASX unless a ticker has its own suffix, about 15 minutes delayed, cached 5 minutes). |
 | `shopping_list_entity` | The `todo.*` list `shopping_list` uses (default: the first one named "shopping", else `todo.shopping_list`). `announce` fires the Home Assistant event with stage `announce` (`message`, `where`); an automation speaks it. |
@@ -163,7 +163,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages", "who_is_home"]` by default (`who_is_home`: a PIN alone can't ask who's home), `[]` for the 0.10 rules. Also what needs phone approval. |
 | `approval_notify`, `approval_required`, `approval_timeout` | Phone approval: person to Home Assistant notify service, e.g. `{"Sam": "mobile_app_sams_phone"}` (default `{}`, off). With `approval_required` true, a person without an entry can't do those things from outside phones. Wait up to 45 s. |
 | `voice_answer_start_within`, `voice_challenge_rounds` | Start answering within 2 s of the prompt (0 = off); 2 rounds of words (1 = one round, as before 0.12). |
-| `voice_max_fails`, `voice_daily_max_fails` | Failed voice or PIN checks before that check locks: 3 in an hour (unlocks after the hour), 6 in a day (unlocks when the dashboard clears it or the day passes). |
+| `voice_max_fails`, `voice_daily_max_fails` | Failed voice or PIN checks before that check locks: 3 in an hour (unlocks after the hour), 6 in a day (unlocks when the dashboard clears it or the day passes). Allowlisted numbers and all other callers are counted apart. |
 | `allowed_peers` | Hosts allowed to start a call or stream audio (AudioSocket and FastAGI), normally `127.0.0.1` and the PBX. Must be set: an empty list refuses everything. |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 | `skills_port`, `skills_listen`, `skills_token_file`, `skills_peers` | Skills for an AVA voice agent (below). Off while `skills_port` is 0. |
@@ -192,10 +192,14 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   `shopping_list`, voice and PIN checks, `approval_result` when `approval_notify` is set), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
   name or message is refused, a number the caller never said is stored as unverified.
+  **Set `speak_field: speak`** on this server in AVA's `mcp.servers`: checks, PIN prompts and messages are written to
+  be said word for word, and without it AVA's model gets them to reword, messages from strangers included. With it,
+  the model still sees a message's text on later turns, as something AVA said.
 - `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.
   If the caller asked to leave a message that was never saved, the model fills one in from the transcript
   after the call (the same guards apply); failing that, the caller's own words are kept, marked
-  unconfirmed.
+  unconfirmed. Add `"agent": "{context_name}"` to its payload so that what a caller told the message Agent
+  is always kept too.
 
 With `ari_url` and `skills_rtp_host` set, voice ID and the keypad PIN listen to the AVA call through an
 ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). Those ports only take audio from the host in
@@ -209,8 +213,9 @@ notification through `notify.<approval_notify service>` and listens for the butt
 (`mobile_app_notification_action`) on Home Assistant's WebSocket API with its `ha_url` and token. Home
 Assistant only lets administrator users subscribe to that event, so the token in `ha_token_file` must
 belong to an administrator; otherwise every approval fails, and so is refused (the log says why). On AVA
-calls, `approval_result` waits up to 15 s per call (keep AVA's MCP tool timeout above that) and says "still waiting"
-until the phone answers or `approval_timeout` passes.
+calls, `approval_result` waits up to 15 s per call and says "still waiting" until the phone answers or
+`approval_timeout` passes. `pin_result` also waits for the prompt to end and for the caller to finish typing, often
+20 to 25 s in all. Keep AVA's MCP tool timeout (`timeout_ms`) at 45 s or more, or a correct PIN can go unanswered.
 
 **Voice set-up line.** To enrol from a mobile, give AVA a transfer destination with `dialplan_context`
 `ava-voice-setup` and target `900` (the context is in

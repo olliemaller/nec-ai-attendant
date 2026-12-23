@@ -4,6 +4,60 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- Voice check: a colour or object that wasn't asked for, or more than a few other words, now fails the answer. A
+  recording of the whole word list used to pass every pair. "Um" and saying the pair twice are still fine.
+- A voice is learnt from a call only once everything that person can be asked for has passed: every round, their PIN if
+  they have one, and their phone's approval if that is set up. One passed round used to be enough.
+- A PIN counts only for the person it belongs to. Checking someone else on the same call, or a handover, no longer
+  carries it over to them.
+- AVA calls: a wrong first PIN from an allowlisted number now ends the check for that call, as a failed voice check
+  does. The caller could simply start again. Typing nothing, twice, ends it too.
+- AVA calls: two PIN results asked for at once now act once. They could count a wrong PIN twice, or run a house
+  request or phone approval twice.
+- A PIN entry is never cut at six digits, so a longer wrong entry stays wrong. Without the hash key, six digits or more
+  are taken after a 2 second pause; four or five are taken when the 15 seconds are up. They used to be thrown away, and
+  a wrong one now counts as a wrong PIN.
+- Hanging up during PIN entry, or typing nothing, no longer counts towards the lockout. A near-miss voice that the
+  person's PIN then confirmed counts towards the daily limit only, not the hourly one.
+- Failed checks from allowlisted numbers and from all other callers are now counted apart, each with the same limits. A
+  stranger claiming to be you can no longer lock you out of your own phone. Caller ID can be spoofed, so someone who
+  knows an allowlisted number can still use up that count; at most twice as many guesses are possible as before (12 a
+  day for each person, for PIN and voice each). Unlocking in the dashboard clears both.
+- Messages are matched to a person by whole name: Sam no longer hears messages for Samantha. A message for the household
+  by its own name (the `household` setting) is now read to everyone in it; it used to be read to no one.
+- Messages are now said to the caller word for word instead of being given to the model to read out. Anyone can leave a
+  message, and its text could be taken for an instruction while the model held the house tools. On AVA calls this needs
+  `speak_field: speak` in AVA's MCP server settings, and it lowers the risk rather than removing it: AVA keeps what it
+  said as its own reply, so the model still sees the text on the caller's next turn. Each one is read with
+  who it is from, when, and their number; long or many messages come in parts ("Say next to hear more"). The
+  `read_messages` result keeps its `messages` list, now with only the times.
+- Another home's token file set through the API must now be in the engine's own `homes` folder (links are followed
+  first). It could name any file the engine can read, which was then sent to that home's address, overwritten or
+  deleted. A path in the config file still works, but its token can only be changed there.
+- Changing `other_homes`, `llm_url` or `directory` in the dashboard is now a `settings_changed` security event.
+- What callers say, what they ask for and the replies no longer go to the system log, only their length. They are in the
+  call's transcript on the dashboard. `--debug` still logs them.
+- AVA calls: a PIN said aloud after "Please type your PIN" is left out of the transcript.
+- Lines older than `retention_days` are now cleared from `calls.jsonl` and `messages.jsonl`. A message that isn't marked
+  done stays in the database, as before.
+- The example dialplan logs only the last three digits of a caller's number. Update your own copy to match.
+
+### Fixed
+
+- AVA calls: a message left after an unanswered transfer could be lost. The call comes back under the same call id, and
+  its end-of-call report was taken for a repeat of the first one, so nothing the caller said was kept.
+- AVA calls: more ways of leaving a message are recognised when the model saved none ("ask Sam to ring me", "give me a
+  call", "tell them the parcel is here"). What a caller tells the message Agent is now kept too, unless they only
+  wanted to hear messages, had a wrong number, or were turned down as a sales call. The report's `agent` field, if AVA
+  is set to send one, says which Agent had the call.
+- AVA calls: `/ava/route` failed for an allowlisted outside caller when voice ID was off, so the call wasn't routed.
+- An update cut off by a power cut no longer blocks later ones: after 46 minutes it counts as failed.
+- A roll-back also puts the systemd service files back, and says whether the previous version is answering again.
+
 ## [0.13.11] - 2026-12-22
 
 ### Changed

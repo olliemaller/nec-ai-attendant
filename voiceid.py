@@ -58,6 +58,10 @@ def similarity(expected: str, heard: str) -> float:
     return difflib.SequenceMatcher(None, words(expected), words(heard)).ratio()
 
 
+LIST_WORD = re.compile("|".join(COLOURS + THINGS))
+LIST_WORDS = re.compile(f"(?:{LIST_WORD.pattern})+")
+
+
 def challenge_phrase(rng: secrets.SystemRandom | None = None) -> str:
     """A random, never-recorded phrase of three colour-and-object pairs, such as "purple wombat silver rocket green
     teapot": about four seconds of speech, enough for a steady voiceprint. Words only: on an 8 kHz phone line speech
@@ -102,23 +106,28 @@ def _sounds_like(want: str, heard: str) -> bool:
     return score[want] >= 0.5 and score[want] == best and sum(s == best for s in score.values()) == 1
 
 
-def challenge_ok(expected: str, heard: str) -> bool:
-    """Every challenge word must be there, in order (other words such as "um" are allowed). A colour or object
-    word may be misheard as one or two words, see _sounds_like."""
+def challenge_ok(expected: str, heard: str, before: str = "") -> bool:
+    """Every challenge word must be there, in order. A colour or object word may be misheard as one or two words,
+    see _sounds_like. A few other words ("um") and a repeated answer are allowed, but not a list word that wasn't
+    asked for: a recording of the whole list would hold every pair. before: words asked for earlier in this go."""
     want, got = words(expected), words(heard)
-    i = j = 0
-    while j < len(got) and i < len(want):
-        if got[j] == want[i]:
+    asked = {*want, *words(before)}
+    listed = {w: LIST_WORD.findall(w) for w in got if LIST_WORDS.fullmatch(w)}  # also several run together
+    if any(w not in asked for run in listed.values() for w in run):
+        return False
+    i = j = extra = 0
+    while j < len(got):
+        if i < len(want) and got[j] == want[i]:
             i, j = i + 1, j + 1
         elif i + 1 < len(want) and got[j] == want[i] + want[i + 1]:  # two words run together: "browndolphin"
             i, j = i + 2, j + 1  # before _sounds_like, which would take "browndolphin" as a misheard "brown"
-        elif _sounds_like(want[i], got[j]):
+        elif i < len(want) and _sounds_like(want[i], got[j]):
             i, j = i + 1, j + 1
-        elif j + 1 < len(got) and _sounds_like(want[i], got[j] + got[j + 1]):
+        elif i < len(want) and j + 1 < len(got) and _sounds_like(want[i], got[j] + got[j + 1]):
             i, j = i + 1, j + 2
         else:
-            j += 1
-    return i == len(want)
+            extra, j = extra + (got[j] not in listed), j + 1
+    return i == len(want) and extra <= 2 * len(want)
 
 
 def spoken_digits(text: str) -> str:

@@ -255,8 +255,8 @@ def test_read_messages_only_theirs(tmp_path):
         app.store.message(None, {"for_person": for_person, "caller_name": "Alex", "message": msg})
     info = at.CallInfo("u1", caller="0491570157", mode="outside", voice_person="Alex", allowlisted=True)
     res, _ = tool(app, info, "read_messages", {})
-    texts = [m["message"] for m in res["messages"]]
-    assert "Call the plumber back" in texts and "For anyone" in texts and "Sam's dentist" not in texts
+    assert "Call the plumber back" in res["speak"] and "For anyone" in res["speak"]
+    assert "Sam's dentist" not in res["speak"] and len(res["messages"]) == 2
 
 
 class Script:

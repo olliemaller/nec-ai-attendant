@@ -245,7 +245,7 @@ class FakeTap:
 def voice_ready(skills, monkeypatch, verdicts, pin=True):
     """Alex enrolled (with a PIN unless pin=False); judge_voice returns the given (passed, words_ok) in turn."""
     monkeypatch.setattr(skills.app, "voice", type("V", (), {
-        "enrolled_people": lambda self: ["Alex"], "locked": lambda self, p, k: False,
+        "enrolled_people": lambda self: ["Alex"], "locked": lambda self, p, k, info=None: False,
         "has_pin": lambda self, p: pin})())
     monkeypatch.setattr(skills.app.store, "voiceprint", lambda person: [1.0])
     seen = []
@@ -328,7 +328,7 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
     run(skills.call_tool("read_messages", {}, m))
     right = run(skills.call_tool("pin_result", {}, m))
     assert right["ok"], right
-    assert right["ok"] and right["messages"] == [{"from": "Sam", "message": "ring me"}]
+    assert right["ok"] and "From Sam: ring me." in right["speak"] and len(right["messages"]) == 1
 
     run(skills.pin_start(skills.calls["10.1"], {"then": "messages"}))  # a check left running...
     stopped = skills.tap.stopped
@@ -425,7 +425,7 @@ def test_ava_asking_again_gets_the_running_check(tmp_path, monkeypatch):
     asked = run(skills.call_tool("read_messages", {}, m))
     assert asked["speak"].startswith("Please type your PIN")
     right = run(skills.call_tool("read_messages", {}, m))  # asked again once the PIN is typed
-    assert right["ok"] and right["messages"] == [{"from": "Sam", "message": "ring me"}]
+    assert right["ok"] and "From Sam: ring me." in right["speak"] and len(right["messages"]) == 1
     assert len(skills.tap.listened) == 2 and "17.1" not in skills.checks
 
 
@@ -1052,7 +1052,7 @@ def test_a_lockout_reached_during_the_pin_stops_the_check(tmp_path, monkeypatch)
     run(skills.call_tool("voice_result", {}, m))
     assert run(skills.call_tool("read_messages", {}, m))["ok"]  # the PIN is asked for
     # Meanwhile other calls used up Alex's PIN tries.
-    monkeypatch.setattr(type(skills.app.voice), "locked", lambda self, p, k: k == "pin")
+    monkeypatch.setattr(type(skills.app.voice), "locked", lambda self, p, k, info=None: k == "pin")
     result = run(skills.call_tool("pin_result", {}, m))
     assert result["ok"] is False and "too many" in result["error"] and compared == []
     assert "31.1" not in skills.checks and skills.tap.stopped == 2  # the voice check's listener, then the PIN's
@@ -1218,7 +1218,7 @@ def asks(tmp_path, monkeypatch, uid, number="0400000000", verdicts=((True, True)
     voice_ready(skills, monkeypatch, list(verdicts))
     monkeypatch.setattr(skills.app.store, "pin_hash", lambda person: "hash")
     monkeypatch.setattr("voiceid.check_pin", lambda pin, stored: pin == "2468")
-    monkeypatch.setattr(skills.app, "messages_for", lambda person: [f"for {person}"])
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": f"for {person}"}])
     skills.tap = FakeTap(*answers)
     return skills, lambda name, args=None: run(skills.call_tool(name, args or {}, meta(uid, caller=number)))
 
@@ -1228,7 +1228,7 @@ def test_asking_for_messages_starts_the_check_and_reads_them_after_it(tmp_path, 
     assert tool("read_messages")["speak"].startswith("Please type your PIN")
     words = tool("pin_result")
     assert words["speak"].startswith("Thanks. To check it's you") and "messages" not in words
-    assert tool("voice_result")["messages"] == ["for Alex"]
+    assert "From Sam: for Alex." in tool("voice_result")["speak"]
     assert not skills.calls["31.1"].read_after
 
 
@@ -1236,7 +1236,7 @@ def test_asking_for_messages_again_mid_check_takes_the_answer(tmp_path, monkeypa
     _, tool = asks(tmp_path, monkeypatch, "31.2", answers=["2468", (b"\1\0" * 800, 0.9)])
     tool("read_messages")
     tool("read_messages")  # AVA asks again instead of calling pin_result, then verify_caller for voice_result
-    assert tool("verify_caller", {"person": "Alex"})["messages"] == ["for Alex"]
+    assert "From Sam: for Alex." in tool("verify_caller", {"person": "Alex"})["speak"]
 
 
 def test_a_failed_check_never_runs_what_was_asked(tmp_path, monkeypatch):
@@ -1269,10 +1269,9 @@ def test_a_request_does_not_outlive_its_failed_check(tmp_path, monkeypatch):
     skills, tool = asks(tmp_path, monkeypatch, "31.7", answers=["1357", "2468", (b"\1\0" * 800, 0.9)])
     tool("read_messages")
     assert tool("pin_result")["speak"] == at.WRONG_PIN
-    tool("verify_caller", {"person": "Alex"})  # they want something else now
-    tool("pin_result")
-    passed = tool("voice_result")
-    assert passed["ok"] and "messages" not in passed and skills.calls["31.7"].voice_person == "Alex"
+    assert not skills.calls["31.7"].read_after
+    again = tool("verify_caller", {"person": "Alex"})  # a wrong first PIN is final for the call
+    assert again["speak"] == at.NOT_CONFIRMED and "messages" not in again and not skills.checks
 
 
 def test_a_house_request_is_checked_but_never_kept(tmp_path, monkeypatch):

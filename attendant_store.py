@@ -208,7 +208,7 @@ RESTART_SETTINGS = {"whisper_model"}
 # Changing one of these from the dashboard is itself a security event (kind "settings_changed").
 SECURITY_SETTINGS = ("voice_two_factor", "approval_notify", "approval_required", "approval_timeout",
                      "voice_challenge_rounds", "voice_answer_start_within", "voice_threshold", "voice_margin",
-                     "voice_max_fails", "voice_answer_within", "pin_spoken")
+                     "voice_max_fails", "voice_answer_within", "pin_spoken", "other_homes", "llm_url", "directory")
 TWO_FACTOR_ACTIONS = ("house", "messages", "who_is_home")
 NOTIFY_RE = re.compile(r"(notify\.)?([a-z0-9_]{1,80})")
 SECURITY_KINDS = ("voice_failed", "pin_failed", "lockout", "pin_fallback", "house_control", "approval_denied",
@@ -625,14 +625,26 @@ class Store:
         return [{"id": r[0], "time": r[1], "call_id": r[2], "person": r[3], "kind": r[4], "score": r[5],
                  "passed": bool(r[6]), "detail": r[7], "round": r[8], "verified_by": r[9]} for r in rows]
 
-    def failed_checks_since(self, person: str, kind: str, since_epoch: float) -> int:
+    def near_miss_confirmed(self, call_id: str, person: str) -> None:
+        """This call's last failed voice check was them after all: their PIN confirmed it."""
+        self.db.execute("UPDATE voice_checks SET detail = detail || ', PIN ok' WHERE id = (SELECT MAX(id) FROM "
+                        "voice_checks WHERE call_id = ? AND person = ? AND kind = 'voice' AND passed = 0)",
+                        (call_id, person))
+
+    def failed_checks_since(self, person: str, kind: str, since_epoch: float, listed: bool,
+                            confirmed: bool = True) -> int:
+        """listed: failures on calls from allowlisted numbers, or on every other call (also one with no record).
+        confirmed: also count near misses the PIN confirmed. The daily limit does, so that a stolen PIN can't buy
+        endless tries at the voice."""
         # An unlock from the dashboard starts the count again after the last check it saw (0.12.1).
         after = int((self.get_state("unlocked") or {}).get(f"{person}/{kind}", 0))
         # By epoch: local-time text sorts wrongly across a daylight-saving change. Older rows only have the text.
         return self.db.execute("SELECT COUNT(*) FROM voice_checks WHERE person = ? AND kind = ? AND passed = 0 "
-                               "AND COALESCE(detail, '') != 'nothing heard' "
-                               "AND (epoch >= ? OR (epoch IS NULL AND time >= ?)) AND id > ?",
-                               (person, kind, since_epoch, self.now(since_epoch), after)).fetchone()[0]
+                               "AND COALESCE(detail, '') NOT IN ('nothing heard', 'no PIN given') "
+                               + ("" if confirmed else "AND COALESCE(detail, '') NOT LIKE '%, PIN ok' ") +
+                               "AND (epoch >= ? OR (epoch IS NULL AND time >= ?)) AND id > ? AND EXISTS "
+                               "(SELECT 1 FROM calls c WHERE c.id = voice_checks.call_id AND c.allowlisted) = ?",
+                               (person, kind, since_epoch, self.now(since_epoch), after, int(listed))).fetchone()[0]
 
     def unlock(self, person: str, kinds: tuple[str, ...] = ("voice", "pin")) -> None:
         last = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM voice_checks").fetchone()[0]

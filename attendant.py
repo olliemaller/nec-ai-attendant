@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import struct
+import textwrap
 import time
 import uuid as uuidlib
 from dataclasses import dataclass, field
@@ -564,6 +565,12 @@ PET_NAMES = re.compile(r",?\s*\b(?:love|darl(?:ing)?|sweetie|sweetheart|hun|hone
 LAUGHS = re.compile(r"\b(?:ha(?:ha)+|he(?:he)+|hah|lol)\b[,.!]*\s*", re.I)
 
 
+def private(text: Any) -> str:
+    """What the log gets instead of what someone said or asked for: the words are in the call's transcript, which
+    retention_days clears; the system log has no such limit. --debug logs them."""
+    return repr(text) if LOG.isEnabledFor(logging.DEBUG) else f"({len(str(text).split())} words)"
+
+
 def clean_for_speech(text: str) -> str:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     text = re.sub(r"\s*[\u2014\u2013]\s*|\s+-\s+", ", ", text)
@@ -704,6 +711,8 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
+    pin_person: str = ""  # whose PIN that was: a check of anyone else clears pin_ok
+    voice_emb: Any = None  # (person, embedding) of the last round passed, for learn_voice
     # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"; "+app" once their
     # phone approved something
     verified_by: str = ""
@@ -711,8 +720,11 @@ class CallInfo:
     pending: str = ""  # a scripted step to run after this turn: "verify", "pin" or "approve"
     pending_args: dict[str, Any] = field(default_factory=dict)
     test: bool = False  # a test call from the dashboard: nothing is saved, announced, transferred or changed
+    parts: list[str] = field(default_factory=list)  # of their messages, still to be read out
+    part_said: tuple[float, str] = (0.0, "")  # the last one given out, and when
     read_after: bool = False  # they asked for their messages, which started the check under way: read them if it passes
     fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
+    agent: str = ""  # the AVA Agent that has this call
     timings: list[dict[str, Any]] = field(default_factory=list)  # one entry per reply: what the caller waited for
 
 
@@ -857,8 +869,8 @@ class Stt:
             if seg.no_speech_prob <= self.no_speech_max and seg.avg_logprob < self.logprob_min and seg.text.strip():
                 unclear = True  # someone spoke, Whisper just wasn't sure what they said
             if seg.no_speech_prob > self.no_speech_max or seg.avg_logprob < self.logprob_min:
-                LOG.info("dropped unclear speech %r (no_speech %.2f, logprob %.2f)",
-                         seg.text.strip(), seg.no_speech_prob, seg.avg_logprob)
+                LOG.info("dropped unclear speech %s (no_speech %.2f, logprob %.2f)",
+                         private(seg.text.strip()), seg.no_speech_prob, seg.avg_logprob)
                 continue
             kept.append(seg.text.strip())
         text = " ".join(kept).strip()
@@ -1091,11 +1103,13 @@ def verify_tool_for(people: list[str]) -> dict[str, Any]:
     }
 
 
+MORE_MESSAGES = " Say next to hear more."
 READ_MESSAGES_TOOL = {
     "type": "function",
     "function": {
         "name": "read_messages",
-        "description": "Get the new messages left for the verified caller, newest first, to read out to them.",
+        "description": "Read the new messages left for the verified caller out to them, newest first. The phone "
+                       "system says them itself. Call it again when they ask for the next one.",
         "parameters": {"type": "object", "properties": {}},
     },
 }
@@ -1608,7 +1622,7 @@ class Brain:
                 match = info.voice_person  # confirmed by PIN only: check that same person's voice again
             if not match:
                 return {"ok": False, "error": "that person has no voice ID: offer to take a message"}, None
-            if voice.locked(match, "voice"):
+            if voice.locked(match, "voice", info):
                 return {"ok": False, "error": "too many failed voice checks for them this hour: offer to take a "
                                               "message"}, None
             info.pending, info.pending_args = "verify", {"person": match}
@@ -1625,13 +1639,13 @@ class Brain:
                 if voice is None or not voice.has_pin(info.voice_person):
                     return {"ok": False, "error": f"{info.voice_person} has no PIN set, so messages can't be read "
                                                   "on this call"}, None
-                if voice.locked(info.voice_person, "pin"):
+                if voice.locked(info.voice_person, "pin", info):
                     return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
                 info.pending, info.pending_args = "pin", {"then": "messages"}
                 return {"ok": True, "status": "the phone system is asking for their PIN"}, None
             if step := self.approval(info, {"then": "messages"}):
                 return step, None
-            return {"ok": True, "messages": self.app.messages_for(info.voice_person)}, None
+            return self.app.read_messages(info), None
         if name == "house_control":
             if info.mode != "internal" and not info.voice_person:
                 return {"ok": False, "error": "not available on this call"}, None
@@ -1640,7 +1654,7 @@ class Brain:
             request = clean_arg(args.get("request"))[:300]
             refusal = self.app.guard.house_refusal(request)
             if refusal:
-                LOG.warning("[%s] house_control refused: %r", info.uuid[:8], request)
+                LOG.warning("[%s] house_control refused: %s", info.uuid[:8], private(request))
                 info.flags.append("house_refused")
                 return {"ok": False, "error": refusal}, None
             home_arg = clean_arg(args.get("home")).lower()
@@ -1651,7 +1665,7 @@ class Brain:
                 if voice is None or not voice.has_pin(info.voice_person):
                     return {"ok": False, "error": f"{info.voice_person} has no PIN set, so the house can't be "
                                                   "controlled from this phone"}, None
-                if voice.locked(info.voice_person, "pin"):
+                if voice.locked(info.voice_person, "pin", info):
                     return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
                 info.pending, info.pending_args = "pin", {"request": request, "home": home_arg}
                 return {"ok": True, "status": "the phone system is asking for their PIN"}, None
@@ -1831,12 +1845,12 @@ class Brain:
                     stop = True
                     if "output_blocked" not in info.flags:
                         info.flags.append("output_blocked")
-                    LOG.warning("[%s] blocked reply %r", info.uuid[:8], text)
+                    LOG.warning("[%s] blocked reply %s", info.uuid[:8], private(text))
                     text = safe
                 elif PROMISE.search(text) and self._needs_name_first(info):
                     # Don't tell an unknown caller they're being put through before the transfer is allowed:
                     # it's said once transfer_call succeeds, and dropped if it's refused.
-                    LOG.info("[%s] held back %r until the transfer goes ahead", info.uuid[:8], text)
+                    LOG.info("[%s] held back %s until the transfer goes ahead", info.uuid[:8], private(text))
                     held.append(text)
                     return
             said.append(text)
@@ -1895,6 +1909,7 @@ class Brain:
             commit({"tool_calls": calls})
             final: str | None = None
             any_ok = name_first = message_first = False
+            aloud = ""  # the caller's messages, said as they are and kept out of everything the model reads
             for call in calls:
                 fn = call.get("function") or {}
                 name = str(fn.get("name") or "")
@@ -1903,7 +1918,7 @@ class Brain:
                     args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args)
                 except (json.JSONDecodeError, TypeError):
                     args = None
-                LOG.info("[%s] tool %s %s", info.uuid[:8], name, args if args is not None else raw_args)
+                LOG.info("[%s] tool %s %s", info.uuid[:8], name, private(args if args is not None else raw_args))
                 if not isinstance(args, dict):
                     result: dict[str, Any] = {"ok": False, "error": (
                         "The arguments were cut off or not valid JSON. Call the tool again with complete, "
@@ -1915,6 +1930,8 @@ class Brain:
                 name_first = name_first or result.get("error") == NAME_FIRST
                 message_first = message_first or result.get("error") == MESSAGE_FIRST
                 self.app.log_turn(info, "tool", say or "", tool=name, args=args, result=result)
+                if name == "read_messages" and result.get("speak"):
+                    aloud, result = result["speak"], {"ok": True, "status": MESSAGES_READ}
                 tool_msg = {"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps(result)}
                 messages.append(tool_msg)
                 history.append(tool_msg)
@@ -1924,6 +1941,11 @@ class Brain:
                 # The phone system takes over for a scripted step (voice check or PIN), then the model carries on.
                 held.clear()
                 commit()
+                return " ".join(said), False
+            if aloud:
+                commit()
+                await speak(aloud, trusted=True)
+                mark = len(said)  # not in the history
                 return " ".join(said), False
             if info.action == "transfer":
                 for text in held:  # the promise is true now
@@ -2206,7 +2228,7 @@ class Guard:
             if safe != part:
                 if "output_blocked" not in info.flags:
                     info.flags.append("output_blocked")
-                LOG.warning("[%s] blocked reply %r", info.uuid[:8], part)
+                LOG.warning("[%s] blocked reply %s", info.uuid[:8], private(part))
                 break
         return " ".join(out)
 
@@ -2216,6 +2238,14 @@ class Guard:
 CALLER_LEAVES_MESSAGE = re.compile(
     r"\b(leave|take|give|pass on)\b[^.?!]{0,25}\bmessage\b|\bpass (it|that|this) on\b|\blet (?!me\b)\w+ know\b"
     r"|\btell (?!me\b)\w+ (that|i|i'm|to|we)\b|\b(call|ring) me back\b", re.I)
+# The same said another way: "ask Sam to ...", "give me a call", "tell them the parcel is here", "get back to me".
+CALLER_PASSES_ON = re.compile(
+    r"\bask (?!(me|you|if)\b)(\w+ ){1,3}?to\b|\btell (?!(me|us|you)\b)\w+ \w+"
+    r"|\b(get|have|want|need|like) (?!(me|you|i|to)\b)(\w+ ){1,3}?(to )?(call|ring|phone|text) (me|us|back)\b"
+    r"|\bgive me a (call|ring|bell|buzz)\b|\bget back to me\b|\breturn my call\b|\b(call|ring|phone) me back\b", re.I)
+# ... unless they rang to hear their messages, misdialled, or were selling something and were turned down.
+NOT_A_MESSAGE = re.compile(r"\bmessages\b|\bwrong number\b|\bmis-?dial", re.I)
+DECLINED = re.compile(r"\bnot interested\b|\bno,? thank(s| you)\b|\b(sales|marketing) calls?\b", re.I)
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
 
@@ -2512,7 +2542,7 @@ class CallSession:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - one bad sentence must not end the call
-            LOG.exception("speech synthesis failed for %r", text)
+            LOG.exception("speech synthesis failed for %s", private(text))
             return b""
 
     def _synth_task(self, part: str, speed: float | None = None) -> asyncio.Task[bytes]:
@@ -2616,7 +2646,7 @@ class CallSession:
         if extend and text and unfinished(text) and seg.silence < seg.end_frames + extend:
             if not self.extended:
                 self.extended = True
-                LOG.info("caller sounds unfinished (%r): waiting a little longer", text[-40:])
+                LOG.info("caller sounds unfinished %s: waiting a little longer", private(text[-40:]))
             seg.hold = True
         else:
             seg.hold = False
@@ -2632,7 +2662,7 @@ class CallSession:
             LOG.exception("speech recognition failed")
             return "", True
         if text and self.cfg.get("tone_filter", True) and tone_words_only(text):
-            LOG.info("dropped a tone heard as words: %r", text)
+            LOG.info("dropped a tone heard as words: %s", private(text))
             return "", False
         return text, unclear
 
@@ -2708,7 +2738,7 @@ class CallSession:
             info.fast_target = ext
             self.history.append({"role": "assistant", "content": reply})
             self.app.log_turn(info, "attendant", reply)
-            LOG.info("[%s] attendant: %s (fast path: asked for their name)", info.uuid[:8], reply)
+            LOG.info("[%s] attendant: %s (fast path: asked for their name)", info.uuid[:8], private(reply))
             self.first_audio = 0.0
             await self.say(reply)
             self._record_timing(info, timing, reply, "fast: asked name", 0.0)
@@ -2724,7 +2754,7 @@ class CallSession:
                          {"role": "tool", "tool_call_id": "fast0", "content": json.dumps(result)},
                          {"role": "assistant", "content": say}]
         self.app.log_turn(info, "tool", say, tool="transfer_call", args=args, result=result)
-        LOG.info("[%s] attendant: %s (fast path: put through, %.2f s after the words)", info.uuid[:8], say,
+        LOG.info("[%s] attendant: %s (fast path: put through, %.2f s after the words)", info.uuid[:8], private(say),
                  loop.time() - timing.get("t_end", loop.time()))
         self.first_audio = 0.0
         await self.say(say, barge=False)
@@ -2789,7 +2819,7 @@ class CallSession:
             await queue.put(reply)
         await queue.put(None)
         first = (first_at[0] - t1) if first_at else loop.time() - t1
-        LOG.info("[%s] attendant: %s (first words after %.2f s, llm %.2f s)", info.uuid[:8], reply, first,
+        LOG.info("[%s] attendant: %s (first words after %.2f s, llm %.2f s)", info.uuid[:8], private(reply), first,
                  loop.time() - t1)
         try:
             await speaking
@@ -2914,7 +2944,7 @@ class CallSession:
                 continue
             unclear = 0
             self.caller_level = max(self.caller_level, level)
-            LOG.info("[%s] caller: %r (stt %.2f s)", info.uuid[:8], text, t1 - t0)
+            LOG.info("[%s] caller: %s (stt %.2f s)", info.uuid[:8], private(text), t1 - t0)
             # Square brackets are how system notes look: a caller's words never contain them.
             text = text.replace("[", "(").replace("]", ")")
             turns += 1
@@ -2924,7 +2954,7 @@ class CallSession:
                 return
             verdict, canned = self.app.guard.check_input(info, text)
             if verdict != "ok":
-                LOG.warning("[%s] %s: %r", info.uuid[:8], verdict, text)
+                LOG.warning("[%s] %s: %s", info.uuid[:8], verdict, private(text))
                 info.flags.append(verdict)
                 self.app.log_turn(info, "caller", text, stt_ms=round((t1 - t0) * 1000))
                 self.app.log_turn(info, "system", f"safeguard: {verdict}")
@@ -3099,7 +3129,9 @@ class CallSession:
                 break  # the words were right but the voice or timing wasn't, or the one retry is used: no more goes
             retry, lead = False, "Let's try different words. "
         if passes == rounds:
-            return voice_passed(info, person)
+            note = voice_passed(info, person)
+            learn_voice(self.app, info)
+            return note
         return voice_failed(self.app, info, person)
 
     async def pin_check(self, info: CallInfo, request: str, home: str, then: str = "house") -> str:
@@ -3112,11 +3144,15 @@ class CallSession:
                        (" Or say it one digit at a time." if spoken else ""), barge=False)
         self._fresh_input()
         self.digits.clear()
-        pin, loop = "", asyncio.get_running_loop()
-        deadline = loop.time() + 15
-        while loop.time() < deadline:
+        pin, before, loop = "", "", asyncio.get_running_loop()
+        last = loop.time()
+        deadline = last + PIN_WAIT_S
+        while True:
             typed = "".join(self.digits)
-            if "#" in typed or (len(re.sub(r"\D", "", typed)) >= 6):
+            if typed != before:
+                before, last = typed, loop.time()
+            paused = not typed or loop.time() - last > PIN_PAUSE_S  # never cut one off mid-entry, even when time is up
+            if "#" in typed or (paused and (loop.time() >= deadline or len(re.sub(r"\D", "", typed)) >= 6)):
                 pin = re.sub(r"\D", "", typed.split("#")[0])
                 break
             utt = await self.listen(1.0)
@@ -3125,25 +3161,26 @@ class CallSession:
                 pin = spoken_digits(text)
                 break
         self.digits.clear()
-        if voice.locked(person, "pin"):  # tries used up (on another call) while this one was typing
+        if voice.locked(person, "pin", info):  # tries used up (on another call) while this one was typing
             return "there have been too many PIN tries: don't check it now. Don't control anything. They can try later."
         passed = bool(pin) and check_pin(pin, stored)
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
                               ("no PIN given" if not pin else "wrong PIN"))
         LOG.info("[%s] PIN check %s: %s", info.uuid[:8], person, "pass" if passed else "fail")
         if not passed:
-            check_failed(self.app, info, person, "pin", then)
-            locked = voice.locked(person, "pin")
+            pin_failed(self.app, info, person, pin, then)
+            locked = voice.locked(person, "pin", info)
             return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
                     ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
-        pin_given(info)
+        pin_given(info, person)
+        learn_voice(self.app, info)
         args = {"then": then, "request": request, "home": home}
         step = approval_step(self.cfg, info, then)
         if step == "ask":
             return "PIN correct. " + await self.approve(info, args)
         if step:
             return f"PIN correct, but {step}"
-        return "PIN correct. " + action_note(args, await run_approved(self.app, info, args))
+        return "PIN correct. " + await self._carry_out(info, args)
 
     async def approve(self, info: CallInfo, args: dict[str, Any]) -> str:
         """Phone approval on a call answered here: the request goes to their phone while the caller is told, then
@@ -3161,7 +3198,15 @@ class CallSession:
             task.cancel()
         if refusal := approval_done(self.app, info, action, task.result()):
             return refusal
-        return "Approved on their phone. " + action_note(args, await run_approved(self.app, info, args))
+        return "Approved on their phone. " + await self._carry_out(info, args)
+
+    async def _carry_out(self, info: CallInfo, args: dict[str, Any]) -> str:
+        """Does what was asked for once every check has passed; the note for the model."""
+        result = await run_approved(self.app, info, args)
+        if result.get("speak"):  # messages: strangers' words are said, never given to the model
+            self.app.log_turn(info, "attendant", result["speak"])
+            await self.say(result["speak"])
+        return action_note(args, result)
 
     async def _last_words(self, info: CallInfo) -> None:
         """The caller hung up: if they were still speaking (often the end of a message), hear it out."""
@@ -3179,7 +3224,7 @@ class CallSession:
         if not texts:
             return
         for text in texts:
-            LOG.info("[%s] caller (as they hung up): %s", info.uuid[:8], text)
+            LOG.info("[%s] caller (as they hung up): %s", info.uuid[:8], private(text))
             self.history.append({"role": "user", "content": text})
             info.heard.append(text)
         self.history.append({"role": "system", "content": (
@@ -3316,6 +3361,8 @@ class CallSession:
 # People pause while repeating a challenge ("pink koala ... eight nine two seven"): don't end their answer
 # at the first gap, as an ordinary turn would.
 CHALLENGE_PAUSE_S = 1.5
+PIN_PAUSE_S = 2.0  # six or more digits without the hash key: this long after the last one, that's the whole entry
+PIN_WAIT_S = 15.0  # and how long they have to type it
 CHALLENGE_SPEED = 0.75  # the challenge words, slower than normal speech (the dashboard's lowest speed is 0.7)
 VOICE_BROKEN = "the voice check isn't working right now. Offer to take a message instead."
 
@@ -3339,11 +3386,8 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
     # Closer to someone else in the house than to the person they say they are: not them.
     margin_ok = rival_score is None or score - rival_score >= float(cfg.get("voice_margin", 0.05))
     passed = words_ok and not late and score >= needed and margin_ok
-    if words_ok and not late:
-        info.__dict__["voice_emb"] = (person, emb)
     if passed:
-        learn_voice(app, info, person)
-    if passed:
+        info.voice_emb = (person, emb)  # learnt later, see learn_voice
         detail = "ok"
     elif not text.strip():
         detail = NOTHING_HEARD  # the system missed the answer (or none came): not a failed attempt by the person
@@ -3358,7 +3402,7 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
     LOG.info("[%s] voice check %s: words %s, started %.1f s, score %.3f (needs %.3f, nearest other %s) -> %s%s",
              info.uuid[:8], person, words_ok, started, score, needed,
              "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail,
-             "" if words_ok else f" (asked {phrase!r}, heard {text!r})")
+             "" if words_ok else f" (asked {phrase!r}, heard {private(text)})")
     store.log_voice_check(info.call_id, person, "voice", score, passed, detail, round_no)
     if not passed and detail != NOTHING_HEARD:
         check_failed(app, info, person, "voice")
@@ -3421,6 +3465,7 @@ def approval_done(app: Any, info: CallInfo, action: str, outcome: str) -> str:
     if outcome == "approved":
         if not info.verified_by.endswith("+app"):
             info.verified_by += "+app"
+        learn_voice(app, info)
         return ""
     if outcome == "denied":
         security_alert(app, info, "approval_denied", person, action)
@@ -3439,7 +3484,7 @@ async def run_approved(app: Any, info: CallInfo, args: dict[str, Any]) -> dict[s
     """The serious action itself ({"then": "house"|"messages"|"who_is_home", ...}), once every check has passed."""
     then = str(args.get("then") or "house")
     if then == "messages":
-        return {"ok": True, "messages": app.messages_for(info.voice_person)}
+        return app.read_messages(info)
     if then == "who_is_home":
         return await app.look_up(info, "who_is_home", "")
     home, request = str(args.get("home") or ""), str(args.get("request") or "")
@@ -3447,10 +3492,14 @@ async def run_approved(app: Any, info: CallInfo, args: dict[str, Any]) -> dict[s
                   else app.ha_converse(info, request))
 
 
+MESSAGES_READ = ("Their new messages were just read out to the caller word for word. Don't repeat them. If they ask "
+                 "for the next one, call read_messages again.")
+
+
 def action_note(args: dict[str, Any], result: dict[str, Any]) -> str:
     then = str(args.get("then") or "house")
     if then == "messages":
-        return f"read_messages result: {json.dumps(result.get('messages', []))}. Read them to the caller."
+        return MESSAGES_READ
     if then == "who_is_home":
         return f"look_up result: {json.dumps(result)}. Tell the caller."
     return f"house_control result for {args.get('request')!r}: {json.dumps(result)}. Tell the caller."
@@ -3458,6 +3507,7 @@ def action_note(args: dict[str, Any], result: dict[str, Any]) -> str:
 
 def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
     """by: "voice", or "pin" when their PIN stood in for a near-miss voice."""
+    keep_pin_for(info, person)
     info.voice_person = person
     info.verified_by = "voice+pin" if by == "voice" and info.pin_ok else by
     info.flags.append("voice_verified")
@@ -3466,8 +3516,14 @@ def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
             "They stay verified for the rest of this call, so don't start another voice check.")
 
 
-def pin_given(info: CallInfo) -> None:
-    info.pin_ok = True
+def keep_pin_for(info: CallInfo, person: str) -> None:
+    """A PIN proves only whose it is: when someone else is being checked, it hasn't been given."""
+    if info.pin_ok and info.pin_person != person:
+        info.pin_ok = False
+
+
+def pin_given(info: CallInfo, person: str) -> None:
+    info.pin_ok, info.pin_person = True, person
     if info.verified_by != "pin":
         info.verified_by = "voice+pin" + ("+app" if info.verified_by.endswith("+app") else "")
 
@@ -3489,16 +3545,25 @@ def voice_failed(app: Any, info: CallInfo, person: str) -> str:
             " Don't offer to try the voice check again on this call.")
 
 
-def learn_voice(app: Any, info: CallInfo, person: str) -> None:
+def learn_voice(app: Any, info: CallInfo) -> None:
     """Enrolment records the caller directly, checks on AVA calls hear them through the ARI
     tap, and the two sound different to the model. So each confirmed call's challenge answer (right words, then
     a voice pass) feeds a separate "calls" voiceprint, recorded the same
-    way the checks are. Numbers only (embeddings), the last 8 calls; enrolment is left as it is."""
+    way the checks are. Numbers only (embeddings), the last 8 calls; enrolment is left as it is.
+
+    Called after each step; it waits until everything this person can be asked for has passed (every round, their
+    PIN, their phone's approval), so a voice that scraped through one step can't train itself in."""
     from voiceid import combine
 
-    got = info.__dict__.pop("voice_emb", None)  # one use: set by judge_voice when the words were right
-    if not got or got[0] != person or app.store is None or app.voice is None:
+    person, got = info.voice_person, info.voice_emb
+    if not got or got[0] != person or not info.verified_by.startswith("voice") or app.store is None or app.voice is None:
         return
+    if app.voice.has_pin(person) and not info.pin_ok:
+        return
+    if (approval_target(app.cfg, person) and app.cfg.get("voice_two_factor")
+            and "approved" not in info.approvals.values()):
+        return
+    info.voice_emb = None  # one use
     key = f"voice_call_samples:{person}"
     samples = (app.store.get_state(key) or [])[-7:] + [[round(float(x), 6) for x in got[1]]]
     app.store.set_state(key, samples)
@@ -3533,7 +3598,8 @@ def security_alert(app: Any, info: CallInfo, kind: str, person: str, action: str
         return
     data = {"kind": kind, "person": person, "call_id": info.call_id, "caller": mask_number(info.caller),
             "action": action[:120], "time": app.store.now()}
-    LOG.warning("[%s] security: %s %s %s", (info.call_id or info.uuid)[:8], kind, person, data["action"])
+    LOG.warning("[%s] security: %s %s %s", (info.call_id or info.uuid)[:8], kind, person,
+                "" if kind == "house_control" else data["action"])  # there the action is the request itself
     app.store.security_event(data)
     app.spawn(app.ha_event(info, "security", **data))
 
@@ -3541,13 +3607,22 @@ def security_alert(app: Any, info: CallInfo, kind: str, person: str, action: str
 NOTHING_HEARD = "nothing heard"  # attendant_store.failed_checks_since leaves these out of the lockout count
 
 
+def pin_failed(app: Any, info: CallInfo, person: str, pin: str, action: str) -> None:
+    """A failed PIN entry. Nothing typed is still an alert, but it's no guess, so it can't start a lockout."""
+    if pin:
+        check_failed(app, info, person, "pin", action)
+    else:
+        security_alert(app, info, "pin_failed", person, action)
+
+
 def check_failed(app: Any, info: CallInfo, person: str, kind: str, action: str = "") -> None:
     """After a failed voice or PIN check is logged: alert a wrong PIN, and the failure that starts a lockout."""
     if kind == "pin":
         security_alert(app, info, "pin_failed", person, action)
     now, store = time.time(), app.store
-    if (store.failed_checks_since(person, kind, now - 3600) == int(app.cfg.voice_max_fails)
-            or store.failed_checks_since(person, kind, now - 86400) == int(app.cfg.voice_daily_max_fails)):
+    listed = info.allowlisted
+    if (store.failed_checks_since(person, kind, now - 3600, listed, confirmed=False) == int(app.cfg.voice_max_fails)
+            or store.failed_checks_since(person, kind, now - 86400, listed) == int(app.cfg.voice_daily_max_fails)):
         security_alert(app, info, "lockout", person, kind)
 
 
@@ -3584,10 +3659,19 @@ class VoiceControl:
     def has_pin(self, person: str) -> bool:
         return bool(self.store.pin_hash(person))
 
-    def locked(self, person: str, kind: str) -> bool:
-        now, store = time.time(), self.store
-        return (store.failed_checks_since(person, kind, now - 3600) >= int(self.cfg.voice_max_fails)
-                or store.failed_checks_since(person, kind, now - 86400) >= int(self.cfg.voice_daily_max_fails))
+    def locked(self, person: str, kind: str, info: CallInfo | None = None) -> bool:
+        """Whether this person's checks are used up for this call (for any call without info). Allowlisted numbers
+        have one count between them and everyone else another, so a stranger can't lock out the person calling from
+        their own phone. Caller ID can be spoofed: someone who knows a listed number can use up that count too, but
+        guessing stays limited to the two counts together."""
+        if info is None:
+            return any(self._used_up(person, kind, listed) for listed in (True, False))
+        return self._used_up(person, kind, info.allowlisted)
+
+    def _used_up(self, person: str, kind: str, listed: bool) -> bool:
+        now, store, cfg = time.time(), self.store, self.cfg
+        return (store.failed_checks_since(person, kind, now - 3600, listed, confirmed=False) >= int(cfg.voice_max_fails)
+                or store.failed_checks_since(person, kind, now - 86400, listed) >= int(cfg.voice_daily_max_fails))
 
     async def embed(self, pcm: bytes) -> Any:
         return await asyncio.get_running_loop().run_in_executor(None, self.model.embed, pcm)
@@ -3719,6 +3803,9 @@ class App:
         self.test_finished = asyncio.Event()
         self.store: Any = None
         self.learning: Any = None
+        # Token files named in the config file itself, which only root can write (before the dashboard's settings).
+        self.config_tokens = {str(h["key"]): str(h["ha_token_file"]) for h in cfg.get("other_homes") or []
+                              if isinstance(h, dict) and h.get("key") and h.get("ha_token_file")}
         self.stock_cache: dict[str, tuple[float, str]] = {}  # ticker -> (when, spoken price): kept five minutes
         if cfg.get("db_file"):
             from attendant_store import Learning, Store
@@ -3885,6 +3972,10 @@ class App:
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
         if voices is not None and changes["voice"] not in voices:
             raise ValueError(f"voice must be one of: {', '.join(sorted(voices))}")
+        if hasattr(self, "homes"):  # at start-up a home with a refused token file is only off (load_homes)
+            for home in changes.get("other_homes") or []:
+                if self.home_token_path(home) is None:
+                    raise ValueError(f"other_homes: {home['key']}'s token file must be in {self.home_token_dir()}")
         for key, value in changes.items():
             if key in SETTINGS:
                 cfg_key = SETTINGS[key][0]
@@ -3895,8 +3986,7 @@ class App:
                     self.cfg[cfg_key] = value
         if "other_homes" in changes and hasattr(self, "homes"):
             for home in self.cfg.get("other_homes") or []:
-                if str(home.get("ha_token_file", "")).startswith("/var/lib/nec-ai-attendant/homes/"):
-                    home["ha_token_file"] = str(self.home_token_dir() / f"{home['key']}.token")
+                home["ha_token_file"] = str(self.home_token_path(home))
             self.load_homes()
         if "directory" in changes and self.fixed and self.tts is not None and hasattr(self.tts, "warm"):
             self.fixed = fixed_phrases(self.cfg)  # new names: pre-speak "Putting you through to ..." again
@@ -4105,6 +4195,10 @@ class App:
             status = json.loads((d / "status.json").read_text())
         except (OSError, ValueError):
             status = {"state": "idle"}
+        # systemd stops the updater after 45 minutes: still "running" later means it was cut off (a power cut).
+        if status.get("state") == "running" and time.time() - float(status.get("started_at") or 0) > 46 * 60:
+            status = {**status, "state": "failed", "message": "the update stopped part-way (a power cut?): install it "
+                      "again"}
         if (d / "request.json").is_file() and status.get("state") not in ("running",):
             status = {**status, "state": "queued"}
         return status
@@ -4152,6 +4246,31 @@ class App:
         path = Path(self.cfg.get("api_token_file") or "")
         return path.read_text().strip() if path.is_file() else ""
 
+    def purge_files(self, days: int) -> None:
+        """Drops lines older than `days` from calls.jsonl and messages.jsonl, copies for other programs to read. A
+        message nobody has marked done stays in the database."""
+        cutoff = time.time() - days * 86400
+        for path in (Path(p) for p in (self.cfg.calls_file, self.cfg.messages_file) if p):
+            def keep(line: str) -> bool:
+                try:
+                    return dt.datetime.fromisoformat(json.loads(line)["time"]).timestamp() >= cutoff
+                except (ValueError, KeyError, TypeError):
+                    return True  # not one of ours: leave it
+
+            try:
+                if not path.is_file():
+                    continue
+                lines = path.read_text().splitlines(keepends=True)
+                kept = [line for line in lines if keep(line)]
+                if len(kept) < len(lines):
+                    tmp = path.with_name(path.name + ".tmp")
+                    tmp.touch(0o600)
+                    tmp.write_text("".join(kept))
+                    tmp.chmod(path.stat().st_mode & 0o777)
+                    tmp.replace(path)
+            except (OSError, UnicodeDecodeError) as exc:
+                LOG.warning("couldn't clear old lines from %s: %s", path, exc)
+
     def log_call(self, info: CallInfo, history: list[dict[str, Any]]) -> None:
         self._append(self.cfg.calls_file, {
             "time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(timespec="seconds"),
@@ -4163,13 +4282,14 @@ class App:
         """Other homes whose token file exists (a home without one stays off), and the house tool to match."""
         self.homes: dict[str, dict[str, Any]] = {}
         for home in self.cfg.get("other_homes") or []:
-            path = Path(str(home.get("ha_token_file") or self.home_token_dir() / f"{home['key']}.token"))
+            path = self.home_token_path(home)
             try:
-                token = path.read_text().strip() if path.is_file() else ""
+                token = path.read_text().strip() if path is not None and path.is_file() else ""
             except OSError:
                 token = ""
             if not token:
-                LOG.warning("no Home Assistant token for %s at %s: that home is off", home.get("name"), path)
+                LOG.warning("no Home Assistant token for %s at %s: that home is off", home.get("name"),
+                            path or f"an allowed place (it must be in {self.home_token_dir()})")
                 continue
             self.homes[str(home["key"])] = {**home, "token": token}
         if self.homes:
@@ -4179,12 +4299,28 @@ class App:
     def home_token_dir(self) -> Path:
         return Path(self.cfg.get("db_file") or "/var/lib/nec-ai-attendant/attendant.db").parent / "homes"
 
+    def in_token_dir(self, path: Path) -> bool:
+        return path.resolve().parent == self.home_token_dir().resolve()  # resolved: "..", and links inside it
+
+    def home_token_path(self, home: dict[str, Any]) -> Path | None:
+        """Where another home's token is, or None when it may not be read: a path from the dashboard must be in the
+        tokens folder, or the API could have any file the engine can read sent to an address it chose."""
+        given = str(home.get("ha_token_file") or "")
+        if given and given == self.config_tokens.get(str(home["key"])):
+            return Path(given)
+        if not given or given.startswith("/var/lib/nec-ai-attendant/homes/"):
+            given = str(self.home_token_dir() / f"{home['key']}.token")
+        path = Path(given)
+        return path if self.in_token_dir(path) else None
+
     def set_home_token(self, key: str, token: str | None) -> None:
         """Stores (or with None removes) another home's Home Assistant token, readable by the engine only."""
         homes = {str(h.get("key")): h for h in self.cfg.get("other_homes") or []}
         if key not in homes:
             raise KeyError(key)
-        path = Path(str(homes[key].get("ha_token_file") or self.home_token_dir() / f"{key}.token"))
+        path = self.home_token_path(homes[key])
+        if path is None or not self.in_token_dir(path):
+            raise ValueError("this home's token file is set in the config file: change it there")
         if token is None:
             path.unlink(missing_ok=True)
         else:
@@ -4247,12 +4383,23 @@ class App:
         finally:
             self._approval_test = False
 
+    def addressed_to(self, for_person: str, person: str) -> bool:
+        """Whether a message is for this person: their name as a whole word, the way Brain.known_person lets
+        take_message store it ("Sam", "for Sam please", "Alex and Sam"), or for the whole household. "Sam" isn't
+        "Samantha", nor the "Sam Taylor" who has an own entry in the directory."""
+        target, name = for_person.lower().strip(), re.escape(person.lower())
+        if not target or target in ANYONE or target == str(self.cfg.household).lower():
+            return True
+        for other in map(str.lower, self.cfg.directory.values()):
+            if other != person.lower() and re.search(rf"\b{name}\b", other):
+                target = re.sub(rf"\b{re.escape(other)}\b", " ", target)
+        return re.search(rf"\b{name}\b", target) is not None
+
     def messages_for(self, person: str) -> list[dict[str, str]]:
-        """New messages for a person (or for anyone), newest first, as the model reads them out."""
+        """New messages for a person (or for anyone), newest first, at most five."""
         out = []
         for m in self._store("messages", "list_messages", "new") or []:
-            target = (m.get("for_person") or "").lower().strip()
-            if target and target not in ANYONE and person.lower() not in target:
+            if not self.addressed_to(m.get("for_person") or "", person):
                 continue
             out.append({"time": m.get("created_at", ""), "from": m.get("caller_name") or "someone",
                         "callback": m.get("callback_number") or m.get("caller_number") or "",
@@ -4260,6 +4407,44 @@ class App:
             if len(out) == 5:
                 break
         return out
+
+    def read_messages(self, info: CallInfo) -> dict[str, Any]:
+        """The verified caller's new messages as words to be said to them as they are ("speak"). Anyone can leave a
+        message, so its text is kept out of the tool result a model with house tools acts on: "messages" has only
+        their times. (AVA still keeps what it said as its own reply, so its model sees the text on later turns.) One
+        part a call, because the engine cuts a spoken line at 300 characters."""
+        new = self.messages_for(info.voice_person)
+        given, line = info.part_said
+        if line and time.monotonic() - given < 2:  # asked twice in one reply: nobody has heard that part yet
+            return {"ok": True, "speak": line, "say": line, "messages": [{"time": m.get("time", "")} for m in new]}
+        if not info.parts:
+            intro = ("You have no new messages." if not new else "You have one new message." if len(new) == 1 else
+                     f"You have {len(new)} new messages." if len(new) < 5 else "Here are your 5 newest messages.")
+            pieces = [intro]
+            for m in new:
+                pieces += textwrap.wrap(self._message_line(m), 240)
+            parts = [pieces[0]]
+            for piece in pieces[1:]:
+                if len(parts[-1]) + len(piece) < 300 - len(MORE_MESSAGES):
+                    parts[-1] += " " + piece
+                else:
+                    parts.append(piece)
+            info.parts = [p + MORE_MESSAGES for p in parts[:-1]] + parts[-1:]
+        line = info.parts.pop(0)
+        info.part_said = (time.monotonic(), line)
+        return {"ok": True, "speak": line, "say": line, "messages": [{"time": m.get("time", "")} for m in new]}
+
+    def _message_line(self, m: dict[str, str]) -> str:
+        when = ""
+        if m.get("time"):
+            tz = ZoneInfo(self.cfg.timezone)
+            at_ = local_time(m["time"], tz)
+            day = {0: "today", 1: "yesterday"}.get((dt.datetime.now(tz).date() - at_.date()).days,
+                                                   at_.strftime("on %A %-d %B"))
+            when = f", {day} at {at_.strftime('%-I:%M %p').replace(':00', '').lower()}"
+        number = " ".join(re.sub(r"\D", "", m.get("callback") or ""))
+        text = f"From {m['from']}{when}: {m['message'].rstrip(' .')}." + (f" Their number is {number}." if number else "")
+        return re.sub(r"[<>{}\[\]|]", " ", text)  # nothing that could be taken for a tool call
 
     async def _ha_post(self, path: str, payload: dict[str, Any], home: str = "") -> Any:
         """POST to this home's Home Assistant, or to another home's when home names one."""
@@ -4310,7 +4495,7 @@ class App:
     async def ha_converse(self, info: CallInfo, request: str, home: str = "") -> dict[str, Any]:
         """Send an internal caller's request to HA Assist (this home's, or another home's) and return its answer."""
         if info.test:
-            LOG.info("[%s] test call: house_control %r not sent", info.uuid[:8], request)
+            LOG.info("[%s] test call: house_control %s not sent", info.uuid[:8], private(request))
             return {"ok": True, "result": "This is a test call, so nothing in the house was changed."}
         if home:
             agent = self.homes[home].get("agent_id") or "conversation.home_assistant"
@@ -4346,8 +4531,8 @@ class App:
         if before is not None:
             await asyncio.sleep(2)  # let the devices report back
             if await self._acted_states() == before:
-                LOG.warning("[%s] house_control (%s) %r: the agent answered but nothing changed", info.uuid[:8],
-                            where, request)
+                LOG.warning("[%s] house_control (%s) %s: the agent answered but nothing changed", info.uuid[:8],
+                            where, private(request))
                 return {"ok": False, "home": where, "error": "the house system didn't actually change anything, "
                         "so ask the caller which room or device, then call house_control again with its name "
                         "(for example: turn off the Kitchen Lights)"}
@@ -4358,7 +4543,7 @@ class App:
             info.ha_conversation_id = result.get("conversation_id") or info.ha_conversation_id
         response = result.get("response", {})
         speech = response.get("speech", {}).get("plain", {}).get("speech", "")
-        LOG.info("[%s] house_control (%s) %r -> %r", info.uuid[:8], where, request, speech)
+        LOG.info("[%s] house_control (%s) %s -> %s", info.uuid[:8], where, private(request), private(speech))
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
     async def ask_approval(self, info: CallInfo, action: str, request: str = "", test: bool = False) -> str:
@@ -4470,7 +4655,7 @@ class App:
 
     async def announce(self, info: CallInfo, message: str, where: str = "") -> dict[str, Any]:
         """An announcement on this home's speakers: the HA event (stage announce); an HA automation speaks it."""
-        LOG.info("[%s] announce (%s): %r", info.uuid[:8], where or "default", message)
+        LOG.info("[%s] announce (%s): %s", info.uuid[:8], where or "default", private(message))
         if info.test:
             return {"ok": True, "result": "This is a test call, so nothing was announced."}
         if not self.ha_token:
@@ -4627,11 +4812,11 @@ class App:
         info.message_for = record.get("for_person", "") or "anyone"
         if info.test:
             info.flags.append("test_message_not_saved")
-            LOG.info("[%s] test call: message for %s not saved", info.uuid[:8], info.message_for)
+            LOG.info("[%s] test call: message not saved", info.uuid[:8])
             return None
         self._append(self.cfg.messages_file, record)  # saved before anything else can fail
         msg_id = self._store("message", "message", info.call_id or None, record)
-        LOG.info("[%s] message saved for %s", info.uuid[:8], record.get("for_person") or "anyone")
+        LOG.info("[%s] message saved", info.uuid[:8])
         self.spawn(self.ha_event(info, "message", for_person=record.get("for_person", ""),
                                  callback_number=record.get("callback_number", ""),
                                  message=record.get("message", "")))
@@ -4649,7 +4834,7 @@ class App:
             timespec="seconds"), **record, "caller_id": info.caller, "updates_earlier": True})
         if msg_id is not None:
             self._store("message update", "update_message", msg_id, record)
-        LOG.info("[%s] message for %s updated", info.uuid[:8], info.message_for)
+        LOG.info("[%s] message updated", info.uuid[:8])
 
     async def _notify(self, record: dict[str, Any]) -> None:
         import httpx
@@ -4798,7 +4983,8 @@ class Skills:
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
         self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
-        self.ended: dict[str, float] = {}  # call ids already logged: AVA's webhook can come twice
+        # call id -> (when, a hash of its report, transferred): AVA's webhook can come twice
+        self.ended: dict[str, tuple[float, int, bool]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
 
@@ -4829,6 +5015,9 @@ class Skills:
             return agents["message_only"]
         return agents["screen"]
 
+    def _message_agent(self) -> str:
+        return str((self.cfg.get("ava_agents") or {}).get("message_only") or DEFAULTS["ava_agents"]["message_only"])
+
     def handoff_from(self, info: CallInfo, want: str, from_uid: str) -> CallInfo | None:
         """The earlier leg a handover to Agent want may continue, or None when it isn't allowed: house phones,
         or a caller verified on that leg, from the same number and recently. Never more than they had."""
@@ -4855,7 +5044,8 @@ class Skills:
         if prev is not None:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
-            info.verified_by, info.approvals = prev.verified_by, prev.approvals
+            info.pin_person, info.verified_by, info.approvals = prev.pin_person, prev.verified_by, prev.approvals
+            info.voice_emb, prev.voice_emb = prev.voice_emb, None
             if "voice_failed" in prev.flags:  # a failed check stays final across a handover
                 info.flags.append("voice_failed")
             info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
@@ -4872,12 +5062,14 @@ class Skills:
             agent = self.agent_for(info)
             # A voice set-up is waiting (dashboard, a few minutes) and a known number rings: straight to the set-up
             # line, which still asks for the code. No model in the way, so asking for "voice setup" can't go astray.
-            if not info.blocked and info.allowlisted and info.mode != "internal" and self.app.voice.waiting():
+            if (not info.blocked and info.allowlisted and info.mode != "internal" and self.app.voice is not None
+                    and self.app.voice.waiting()):
                 agent = "voice_setup"
                 info.flags.append("voice_setup")
         if len(self.calls) > 200:
             cutoff = time.time() - 3600
             self.calls = {k: v for k, v in self.calls.items() if v.created > cutoff}
+        info.agent = agent
         self.calls[uid] = info
         self.app.call_started(info)
         if info.blocked:
@@ -5001,7 +5193,7 @@ class Skills:
                 result = self.approval_start(info, dict(info.pending_args))
             info.pending = ""
         if ("voice_failed" in info.flags and not info.voice_person and name != "take_message"
-                and not result.get("ok")):
+                and not result.get("ok") and result.get("speak") != WRONG_PIN):
             # Said word for word: a small model keeps asking for the check again when the caller insists who they are.
             result = {**result, "speak": NOT_CONFIRMED, "say": NOT_CONFIRMED}
         self.app.log_turn(info, "tool", "", tool=name, args=args, result=result)
@@ -5018,8 +5210,9 @@ class Skills:
         if self.tap is None or not person:
             return {"ok": False, "error": "the voice check isn't available on this line: offer to take a message"}
         voice = self.app.voice
+        keep_pin_for(info, person)
         if (info.allowlisted and not info.pin_ok and voice is not None and voice.has_pin(person)
-                and not voice.locked(person, "pin")):
+                and not voice.locked(person, "pin", info)):
             # From an allowlisted number the PIN comes first; the voice check still follows (pin_result starts it).
             pin = await self.pin_start(info, {"then": "voice", "person": person})
             if pin.get("ok"):
@@ -5087,13 +5280,13 @@ class Skills:
         from voiceid import challenge_ok, other_pair
 
         said, at = check["phrase"].split(), 2 * len(check["answers"])
-        if text is None or challenge_ok(" ".join(said[at:at + 2]), text):
+        if text is None or challenge_ok(" ".join(said[at:at + 2]), text, " ".join(said[:at])):
             return ""
         if check["swaps"] >= 2:
             check["wrong"] = text  # judged alone: a later answer can't make up for this pair
             return ""
-        LOG.info("[ava %s] voice check %s: asked %r, heard %r: asking for two other words", info.call_id,
-                 check["person"], " ".join(said[at:at + 2]), text)
+        LOG.info("[ava %s] voice check %s: asked %r, heard %s: asking for two other words", info.call_id,
+                 check["person"], " ".join(said[at:at + 2]), private(text))
         said[at:at + 2] = other_pair(check["used"])
         check["used"] += said[at:at + 2]
         check["phrase"], check["swaps"] = " ".join(said), check["swaps"] + 1
@@ -5141,16 +5334,19 @@ class Skills:
                 return {**await self.voice_start(info, person), "status": "that round passed: one more"}
             self.tries.pop(key, None)
             self.passes.pop(key, None)
-            return {"ok": True, "status": voice_passed(info, person)}
+            status = voice_passed(info, person)
+            learn_voice(self.app, info)
+            return {"ok": True, "status": status}
         if not words_ok and retry and not text.strip():  # nothing was heard: not a wrong answer, so new words
             return await self.voice_start(info, person)
         voice = self.app.voice
         if words_ok and not late and info.pin_ok and info.verified_by != "pin":
             # The PIN came first (allowlisted number): it stands in for the near miss without being asked again.
+            self.app.store.near_miss_confirmed(info.call_id, person)
             security_alert(self.app, info, "pin_fallback", person, "verify")
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
         if (words_ok and not late and info.verified_by != "pin" and voice is not None and voice.has_pin(person)
-                and not voice.locked(person, "pin")):
+                and not voice.locked(person, "pin", info)):
             # The right words but the voice was a near miss (a bad line, a cold): their PIN can confirm it's them.
             LOG.info("[ava %s] voice didn't match %s: asking for the PIN instead", info.call_id, person)
             pin = await self.pin_start(info, {"then": "verify", "person": person})
@@ -5167,26 +5363,40 @@ class Skills:
         except Exception as exc:  # noqa: BLE001
             LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
             return {"ok": False, "error": "PIN entry isn't working right now: try again later"}
-        self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening}
+        self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening,
+                                     "lock": asyncio.Lock()}
         return {"ok": True, "speak": "Please type your PIN on the keypad, then the hash key.",
                 "say": "Please type your PIN on the keypad, then the hash key.",
                 "next": "Say exactly that to the caller, then call pin_result."}
 
     async def pin_result(self, info: CallInfo) -> dict[str, Any]:
-        from voiceid import check_pin
-
         check = self.checks.get(info.call_id)
         if not check or check["kind"] != "pin":
             return {"ok": False, "error": "no PIN is being asked for: call read_messages or house_control first"}
+        async with check["lock"]:  # as in voice_result: AVA can ask twice, and one PIN must act (and count) once
+            if self.checks.get(info.call_id) is check:
+                check.pop("result", None)
+                try:
+                    check["result"] = await self._pin_answer(info, check)
+                finally:
+                    if check.get("done") and self.checks.get(info.call_id) is check:
+                        del self.checks[info.call_id]
+        return check.get("result") or {"ok": False, "error": "PIN entry isn't working right now: try again later"}
+
+    async def _pin_answer(self, info: CallInfo, check: dict[str, Any]) -> dict[str, Any]:
+        from voiceid import check_pin
+
         pin = await check["listening"].pin(check["since"])
+        if self.checks.get(info.call_id) is not check:  # they hung up while typing: not a wrong PIN
+            return {"ok": False, "error": "the call ended"}
         if pin == "not_said":
             return {"ok": False, "error": "ask the caller to type their PIN first, then call pin_result"}
         then = check["then"]
         verify = then.get("then") == "verify"  # a PIN instead of a near-miss voice: the person being checked
         first = then.get("then") == "voice"  # an allowlisted number: the PIN first, then the voice check
         person = str(then.get("person") or "") if verify or first else info.voice_person
-        if person and self.app.voice.locked(person, "pin"):  # tries used up (on another call) since pin_start
-            self.checks.pop(info.call_id, None)
+        if person and self.app.voice.locked(person, "pin", info):  # tries used up (on another call) since pin_start
+            check["done"] = True
             await self.tap.stop(check["listening"])
             return {"ok": False, "error": "there have been too many PIN tries: don't check it now. "
                                           "Don't read messages or control anything."}
@@ -5201,38 +5411,41 @@ class Skills:
             LOG.info("[ava %s] PIN check %s: too few digits, asking again", info.call_id, person)
             line = "I didn't get all of that. Please type your PIN again, then the hash key."
             return {"ok": True, "speak": line, "say": line, "next": "Say exactly that to the caller, then call pin_result."}
-        self.checks.pop(info.call_id, None)
-        await self.tap.stop(check["listening"])
+        check["done"] = True
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
-                              ("no PIN given" if not pin else "wrong PIN"))
+                              ("no PIN given" if not pin else "wrong PIN"))  # before any wait: another call counts it
+        await self.tap.stop(check["listening"])
         LOG.info("[ava %s] PIN check %s: %s (digits %s, hash %s)", info.call_id, person, "pass" if passed else "fail",
                  "none" if not n else "4 to 6" if 4 <= n <= 6 else "too few" if n < 4 else "too many", "#" in typed)
         if not passed:
-            check_failed(self.app, info, person, "pin", "verify" if verify or first else str(then.get("then") or "house"))
+            pin_failed(self.app, info, person, pin, "verify" if verify or first else str(then.get("then") or "house"))
             if first:
+                info.flags.append("voice_failed")  # that was this call's check: no second go at the PIN
                 return {"ok": False, "speak": WRONG_PIN, "say": WRONG_PIN,
                         "error": "the PIN was wrong, so you can't confirm the caller is " + person +
                         ". Don't read messages or control anything; offer to take a message or put them through."}
             if verify:
                 return {"ok": False, "status": voice_failed(self.app, info, person)}
-            locked = self.app.voice.locked(person, "pin")
+            locked = self.app.voice.locked(person, "pin", info)
             return {"ok": False, "error": "the PIN was wrong" + (
                 ", and there have been too many tries this hour" if locked else "") +
                 ". Don't read messages or control anything."}
         if first:  # not verified yet: only the voice check confirms who they are
-            info.pin_ok = True
+            info.pin_ok, info.pin_person = True, person
             started = await self.voice_start(info, person)
             if started.get("ok"):
                 line = "Thanks. " + started["say"]
                 return {**started, "speak": line, "say": line}
             return started
-        pin_given(info)
+        pin_given(info, person)
         if verify:
             self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages
             self.passes.pop((info.call_id, person), None)
+            self.app.store.near_miss_confirmed(info.call_id, person)
             security_alert(self.app, info, "pin_fallback", person, "verify")
             # never learn here: this voice failed the check, and learning it would let a PIN holder retrain it
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
+        learn_voice(self.app, info)
         args = {**then, "then": str(then.get("then") or "house")}
         step = approval_step(self.cfg, info, args["then"])
         if step == "ask":
@@ -5244,7 +5457,7 @@ class Skills:
     async def _approved(self, info: CallInfo, args: dict[str, Any], status: str) -> dict[str, Any]:
         result = await run_approved(self.app, info, args)
         if args["then"] == "messages":
-            return {"ok": True, "status": status, "messages": result["messages"]}
+            return {**result, "status": status}
         return {"ok": True, "status": status, args["then"] if args["then"] != "house" else "house_control": result}
 
     def approval_start(self, info: CallInfo, args: dict[str, Any]) -> dict[str, Any]:
@@ -5277,6 +5490,8 @@ class Skills:
 
     # ---- end of call ---------------------------------------------------------------------------------------
     async def call_ended(self, body: dict[str, Any]) -> None:
+        from voiceid import spoken_digits
+
         uid = self._uid(body.get("call_id"))
         info = self.calls.pop(uid, None) if uid else None
         if info is not None:
@@ -5294,26 +5509,36 @@ class Skills:
             task.cancel()
         elif check and self.tap is not None:
             await self.tap.stop(check["listening"])
+        # AVA gives every leg of a call the same id, so only the transcript tells a repeat from a new conversation.
+        report = hash(json.dumps([body.get("call_id"), body.get("transcript")]))
+        before = self.ended.get(uid)
         if info is None:
-            if not uid or uid in self.ended or not body.get("transcript"):
+            if not uid or (before and before[1] == report) or not body.get("transcript"):
                 return
-            # A call that never came through /ava/route (the message Agent after an unanswered transfer runs as
-            # a new call): log it and keep its message like any other.
+            # A call that never came through /ava/route: log it and keep its message like any other. The message
+            # Agent after an unanswered transfer is one, on the same channel but as a new conversation.
             info = self.classify(body.get("caller_number"), uid)
             self.app.call_started(info)
-        self.ended[uid] = time.time()
+        if before and before[2] and not info.agent:
+            info.agent = self._message_agent()
+        info.agent = str(body.get("agent") or info.agent)
+        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred")
         if len(self.ended) > 500:
             cutoff = time.time() - 3600
-            self.ended = {k: v for k, v in self.ended.items() if v > cutoff}
+            self.ended = {k: v for k, v in self.ended.items() if v[0] > cutoff}
         outcome = str(body.get("outcome") or "")
         if outcome == "transferred":
             info.action = "transfer"
             info.name = str(body.get("transfer_target") or "")[:80]
-        history = []
+        history, asked = [], ""
         for msg in body.get("transcript") or []:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
-                role = "caller" if msg["role"] == "user" else "attendant"
-                history.append({"role": role, "text": str(msg["content"])[:2000]})
+                role, text = "caller" if msg["role"] == "user" else "attendant", str(msg["content"])[:2000]
+                if role == "attendant":
+                    asked = text
+                elif "type your PIN" in asked and len(spoken_digits(text)) >= 4:
+                    text = "(said their PIN aloud: not kept)"
+                history.append({"role": role, "text": text})
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
@@ -5322,10 +5547,19 @@ class Skills:
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
-        """The caller asked to leave a message but none was saved: keep their own words, marked as such."""
+        """The caller asked to leave a message, or told the message Agent something, but none was saved: keep their
+        own words, marked as such."""
         said = [t["text"] for t in history if t["role"] == "caller"]
-        if not any(CALLER_LEAVES_MESSAGE.search(t) for t in said) or len(" ".join(said).split()) < 4:
-            return  # the AI offering a message, or the caller asking to hear theirs, isn't a message to keep
+        text = " ".join(said)
+        if len(text.split()) < 4:
+            return
+        if not any(CALLER_LEAVES_MESSAGE.search(t) for t in said):
+            # The AI offering a message, or the caller asking to hear theirs, isn't a message to keep.
+            if NOT_A_MESSAGE.search(text) or any(DECLINED.search(t["text"]) for t in history if t["role"] != "caller"):
+                return
+            told = info.agent == self._message_agent() and len(text.split()) >= 8  # more than a greeting and a name
+            if not told and not CALLER_PASSES_ON.search(text):
+                return
         info.heard = said  # the attendant's own guards check the model's fields against these words
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
             if not self.app.busy():
@@ -5550,17 +5784,19 @@ class Listening:
             await asyncio.sleep(0.1)
 
     async def pin(self, since: float) -> str:
-        """Digits typed after the prompt up to #, '' for none within 15 s, 'not_said' when AVA hasn't asked."""
+        """Digits typed after the prompt up to #, or without it once they pause: from the longest PIN's six on, or
+        when the 15 s are up. '' for none, 'not_said' when AVA hasn't asked. Never cut: a longer entry stays wrong."""
         prompt_end = await self._after_prompt(since)
         if prompt_end is None:
             return "not_said"
-        deadline = prompt_end + 15
-        while time.monotonic() < deadline:
-            typed = "".join(d for t, d in self.digits if t >= since)
-            if "#" in typed or len(re.sub(r"\D", "", typed)) >= 6:
+        while True:
+            keys = [(t, d) for t, d in self.digits if t >= since]
+            typed = "".join(d for _, d in keys)
+            now = time.monotonic()
+            paused = not keys or now - keys[-1][0] > PIN_PAUSE_S
+            if "#" in typed or (paused and (now >= prompt_end + PIN_WAIT_S or len(re.sub(r"\D", "", typed)) >= 6)):
                 return re.sub(r"\D", "", typed.split("#")[0])
             await asyncio.sleep(0.1)
-        return ""
 
 
 class AriTap:
@@ -5770,6 +6006,7 @@ async def serve(cfg: Config) -> None:
         while app.store is not None:
             removed = app._store("purge", "purge", int(cfg.retention_days))
             LOG.info("call log: removed %s calls older than %s days", removed, cfg.retention_days)
+            app.purge_files(int(cfg.retention_days))
             if app.learning is not None:
                 try:
                     app.learning.purge()

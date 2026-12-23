@@ -215,6 +215,10 @@ def backup(run: Run, name: str, comp: dict[str, Any]) -> Path:
             shutil.copytree(src, dest / f, ignore=shutil.ignore_patterns("__pycache__"))
         elif src.is_file():
             shutil.copy2(src, dest / f)
+    for rel in comp.get("units", []):  # the service files too, under the same names as in a release
+        if (UNITS / Path(rel).name).is_file():
+            (dest / rel).parent.mkdir(exist_ok=True)
+            shutil.copy2(UNITS / Path(rel).name, dest / rel)
     if name == "engine" and ENGINE_CONF.is_file():
         shutil.copy2(ENGINE_CONF, dest / ENGINE_CONF.name)
         db = Path(json.loads(ENGINE_CONF.read_text()).get("db_file") or "")
@@ -263,6 +267,15 @@ def put_units(run: Run, src_root: Path, comp: dict[str, Any]) -> None:
             run.say(f"updated {dst}")
     if changed:
         subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+
+def restore_units(run: Run, saved: Path, comp: dict[str, Any]) -> None:
+    """The service files as they were before the update, without any it added."""
+    for rel in comp.get("units", []):
+        if not (saved / rel).is_file():
+            (UNITS / Path(rel).name).unlink(missing_ok=True)
+    put_units(run, saved, comp)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
 
 
 def pip_install(run: Run, comp: dict[str, Any], requirements: Path) -> None:
@@ -375,8 +388,12 @@ def install(run: Run, name: str, version: str) -> None:
                         pip_install(run, comp, saved / "requirements.txt")
                 except Failed as pip_exc:
                     run.say(f"pip during roll-back: {pip_exc}")
+            restore_units(run, saved, comp)
             subprocess.run(["systemctl", "restart", comp["service"]], check=False)
-            raise Failed(f"{exc} The previous version was put back.") from exc
+            if have and healthy(name, ".".join(map(str, have))):
+                raise Failed(f"{exc} The previous version was put back and is answering.") from exc
+            raise Failed(f"{exc} The previous version was put back, but it isn't answering as it should: "
+                         f"check the {comp['service']} service by hand.") from exc
 
 
 def main() -> int:
