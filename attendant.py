@@ -5087,7 +5087,7 @@ class Skills:
         from voiceid import challenge_ok, other_pair
 
         said, at = check["phrase"].split(), 2 * len(check["answers"])
-        if text is None or challenge_ok(" ".join(said[at:at + 2]), text):
+        if text is None or challenge_ok(" ".join(said[at:at + 2]), text, " ".join(said[:at])):
             return ""
         if check["swaps"] >= 2:
             check["wrong"] = text  # judged alone: a later answer can't make up for this pair

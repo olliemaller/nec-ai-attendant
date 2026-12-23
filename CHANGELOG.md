@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- Voice check: a colour or object that wasn't asked for, or more than a few other words, now fails the answer. A
+  recording of the whole word list used to pass every pair. "Um" and saying the pair twice are still fine.
+
 ## [0.13.11] - 2026-12-22
 
 ### Changed
