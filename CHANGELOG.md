@@ -17,8 +17,9 @@ All notable changes to this project are documented here. The format follows
 - **More of your messages by phone**, after the same checks as before: "older messages", "messages from yesterday" (or
   a weekday, or "from Monday to Wednesday"), "messages from Jordan". They are still said word for word, and still only yours and the household's.
 - "Mark that as heard" (or "the one from Jordan", or "them all") does what Done does in the dashboard, for messages
-  that were read out to the end. "Delete that" marks it as heard and says so: nothing is deleted by phone. If it isn't
-  clear that the caller means a message, or which one, nothing is marked and they are told how to say it.
+  that were read out to the end. "Delete that" marks it as heard and says so: nothing is deleted by phone. Only
+  a plain request counts: if the caller says anything more than please, thanks or "read my messages" around it, such
+  as "not Kim's" or "hang on", nothing is marked and they are told how to say it.
 
 ## [0.15.0] - 2026-12-23
 

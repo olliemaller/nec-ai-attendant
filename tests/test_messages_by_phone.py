@@ -88,7 +88,7 @@ def test_more_than_was_asked_is_never_marked(phone):
     for n in range(3):
         leave(skills, "Kim", f"number {n}")
     assert "number 0" in say("read my messages")
-    assert say("delete the last two messages") == at.HOW_TO_MARK and not done(skills)
+    assert say("delete the last two messages") == at.UNSURE_WHICH and not done(skills)
     assert say("mark all of them as heard") == "3 messages are marked as heard."
 
 
@@ -104,15 +104,18 @@ def read_two(phone):
     "mark that as heard, that's all thanks", "delete that one, that's all", "delete that one, thanks for everything",
     "delete that one and read my messages", "delete that message from my messages", "Okay, great, delete the message.",
     "mark that as heard and then read me the messages from yesterday", "mark as heard", "could you please delete it now",
-    "mark the last one as read", "mark that one as heard, not the other", "I heard that, delete it",
-    "delete the one from Jordan and the one from Kim"])
+    "mark the last one as read", "Hi, could you please mark that as heard? Thank you. Bye.", "No. Delete it, please.",
+    "mark that as heard, next one please", "delete that one and then the next one", "delete that as heard, that's it",
+    "Delete that. Thanks for that. Can you read the ones from Monday to Wednesday?", "delete that too, okay thanks"])
 def test_only_the_message_the_verb_is_about_is_marked(phone, words):
     skills, say = read_two(phone)
     assert "message from Jordan is marked as heard" in say(words) and done(skills) == {"one"}
 
 
 @pytest.mark.parametrize("words", ["mark them all as heard", "delete all my messages", "mark both as heard", "delete them",
-                                   "mark all of those as read please", "delete everything", "Yes, mark my messages as heard"])
+                                   "mark all of those as read please", "delete everything", "Yes, mark my messages as heard",
+                                   "mark today's as heard", "delete today's messages", "mark today's messages as heard please",
+                                   "delete all of today's messages", "mark the ones from today as heard, that's all"])
 def test_all_of_them_when_that_is_what_the_verb_is_about(phone, words):
     skills, say = read_two(phone)
     assert "2 messages are marked" in say(words) and len(done(skills)) == 2
@@ -122,8 +125,19 @@ def test_all_of_them_when_that_is_what_the_verb_is_about(phone, words):
     ("delete all but the last one", "UNSURE_WHICH"), ("mark that as heard except Kim's", "UNSURE_WHICH"),
     ("delete that but keep the one from Jordan", "UNSURE_WHICH"), ("delete that, no, keep it", "UNSURE_WHICH"),
     ("delete that, actually no", "UNSURE_WHICH"), ("delete that, no don't", "UNSURE_WHICH"), ("Delete.", "HOW_TO_MARK"),
+    ("mark them all as heard, not Kim's", "UNSURE_WHICH"), ("delete them, only Jordan's", "UNSURE_WHICH"),
+    ("mark all as heard bar the last one", "UNSURE_WHICH"), ("delete that, no", "UNSURE_WHICH"),
+    ("mark that as heard. Hang on, no.", "UNSURE_WHICH"), ("delete that, I mean the one from Kim", "UNSURE_WHICH"),
+    ("delete that, on second thoughts leave it", "UNSURE_WHICH"), ("delete that and", "UNSURE_WHICH"),
+    ("delete it please from the shopping list", "UNSURE_WHICH"), ("delete that and the alarm", "UNSURE_WHICH"),
+    ("mark that one as heard, not the other", "UNSURE_WHICH"), ("delete that thanks to Kim", "UNSURE_WHICH"),
+    ("delete that and read my messages, no, leave it", "UNSURE_WHICH"), ("delete that and read it", "UNSURE_WHICH"),
+    ("delete the one from Jordan, and the one from Kim", "UNSURE_WHICH"), ("delete today's alarm", "UNSURE_WHICH"),
+    ("Kim said, delete it", "HOW_TO_MARK"), ("tell Kim, delete it", "HOW_TO_MARK"),
+    ("Kim wants to know, can you delete that?", "HOW_TO_MARK"), ("I heard that, delete it", "HOW_TO_MARK"),
+    ("What does she want? Delete it?", "HOW_TO_MARK"), ("that was great, delete that", "HOW_TO_MARK"),
     ("delete the alarm", "HOW_TO_MARK"), ("remove milk from the shopping list", "HOW_TO_MARK"),
-    ("remove that from the shopping list", "HOW_TO_MARK"), ("delete that alarm", "HOW_TO_MARK"),
+    ("remove that from the shopping list", "UNSURE_WHICH"), ("delete that alarm", "UNSURE_WHICH"),
     ("Kim asked me to remove the bins", "HOW_TO_MARK"), ("Kim said to delete it", "HOW_TO_MARK"),
     ("how do I delete a message?", "HOW_TO_MARK"), ("How do I, um, delete that?", "HOW_TO_MARK"),
     ("can I delete messages?", "HOW_TO_MARK"), ("If Kim rings, delete it", "HOW_TO_MARK"),
@@ -144,6 +158,10 @@ def test_marking_by_name_needs_that_very_name(phone):
     for words in ("mark the one from Dan as heard", "delete Dan's", "mark the one from Dana Lee as heard"):
         assert "nothing is marked" in say(words)
     assert not done(skills) and "I found one" in say("messages from Danna")  # finding one is more forgiving
+    for words in ("mark the one from Dana last week as heard", "delete the ones from Kim older than Monday",
+                  "delete the ones from Kim or Dana", "delete the one from Dana not Kim"):  # more than a name and a day
+        assert "nothing is marked" in say(words), words
+    assert not done(skills)
     leave(skills, "Robin", "three")
     leave(skills, "Robin Lee", "four")
     leave(skills, "Alex", "five", days=-1)
@@ -254,6 +272,21 @@ def test_days_said_in_other_ways(phone, monkeypatch):
             "any messages on Monday from Kim?": {2}, "any messages on Monday while I was out": {2}}.items():
         line = say(words)
         assert {n for n in range(8) if f"ago{n}" in line} == days, words
+
+
+def test_days_that_run_into_this_week(phone, monkeypatch):
+    skills, _ = phone
+
+    class Clock(at.dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.dt.datetime(2026, 12, day, 9, tzinfo=at.ZoneInfo(skills.cfg.timezone))
+
+    monkeypatch.setattr(at.dt, "datetime", Clock)
+    for day, words, days in ((22, "Monday to Wednesday", {6, 7, 8}), (21, "Monday to Wednesday", {5, 6, 7}),
+                             (23, "Monday to Wednesday", {0, 1, 2}), (20, "Friday to Monday", {6, 7, 8, 9}),
+                             (21, "Friday to Monday", {0, 1, 2, 3}), (23, "today to yesterday", {0, 1})):
+        assert skills.app._days_ago(words) == days, (day, words)
 
 
 def test_an_old_request_is_never_replayed(tmp_path, monkeypatch):

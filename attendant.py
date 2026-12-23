@@ -2128,25 +2128,31 @@ _DELETE = r"(?:delete|erase|remove|get rid of)"
 # Anything that may be about marking a message. What it doesn't share with MARK_COMMAND marks nothing.
 MARK = re.compile(rf"(?<!from )\bmark\b(?:.*\bas| (?:it|that|this|them|those|these|all))(?: all| both)? (?:un)?{_HEARD}\b"
                   rf"|\b{_DELETE}\b", re.I)
-DELETE = re.compile(rf"\b{_DELETE}\b", re.I)
 DONT_MARK = re.compile(r"\b(?:not|never|\w+n't)\b(?:[\s,]+(?:um|uh|please|ever|just|actually|go|and|to))*[\s,]+"
                        rf"(?:mark|{_DELETE})\b", re.I)
-_POLITE = (r"(?:no|yes|yeah|yep|ok|okay|alright|sure|thanks|thank you|great|good|right|well|um|uh|oh|and|then|so|now|please"
-           r"|just|also|(?:can|could|would|will) you|you can|go ahead and|(?:i want|i'd like)(?: you)? to)")
+_THANKS = r"(?:thanks|thank you)(?: (?:very|so) much)?(?: for (?:that|everything|your help))?"
+# All that may come before the verb.
+_POLITE = (rf"(?:no|yes|yeah|yep|ok|okay|alright|sure|{_THANKS}|hi|hello|great|good|right|well|um|uh|oh|and|then|so|now"
+           r"|please|just|also|(?:can|could|would|will) you|you can|go ahead and|(?:i want|i'd like)(?: you)? to)")
 _WHICH = (r"(?P<which>(?P<many>(?:them|those|these)(?: (?:all|both|messages|ones))?|everything"
           r"|(?:all|both|every one)(?: of)?(?: (?:them|those|these))?(?: (?:(?:my|the) )?(?:messages|ones))?"
           r"|(?:my|the|those|these) messages)"
           r"|(?:that|this|the)(?: last)? (?:one|message)(?: from my messages)?|that|this|it|the last"
           r"|(?:(?:that|this|the) (?:one|message)|(?P<ones>(?:all )?(?:(?:the|those|my) )?(?:ones|messages)))"
           r" from (?P<who>[\w' -]+?)"
-          r"|(?P<whose>(?:\w+ )?\w+'s)(?: (?:one|message|(?P<theirs>ones|messages)))?)")
-# The caller telling us to: the verb at the start of what they say, and right after it what to mark.
-MARK_COMMAND = re.compile(
-    rf"(?:^|[.,;:!?])\s*(?:{_POLITE}[\s,]+)*(?:(?P<mark>mark)|{_DELETE})(?: {_WHICH})?"
-    rf"(?(mark)(?: all| both)?(?: as)? {_HEARD}\b"
-    r"|(?=\s*(?:$|[.,;:!?]|(?:please|thanks|thank|too|as well|now|and|then|for me|instead|also|but|except)\b)))", re.I)
-NOT_A_COMMAND = re.compile(r"\b(?:how|if|unless|whether|when|what|why|did|do i|can i|could i|should i)\b[^.;!?]*$", re.I)
-SOME_LEFT_OUT = re.compile(r"\b(?:but|except|apart from|other than|besides|keep|never mind|wait|actually|no,? don't)\b", re.I)
+          r"|(?:all (?:of )?)?(?P<whose>(?:\w+ )?\w+'s)(?: (?:(?P<single>one|message)|(?P<theirs>ones|messages)))?)")
+# The caller telling us to: only polite words, the verb, and right after it what to mark.
+_COMMAND = (rf"\W*(?:{_POLITE}[\s,.;:!?]+)*(?:(?P<mark>mark)|{_DELETE})(?: {_WHICH})?"
+            rf"(?(mark)(?: all| both)?(?: as)? {_HEARD})\b")
+# Another request about messages: "read me the ones from Jordan", "the next one".
+_READ_ON = (r"(?:(?:(?:can|could|will|would) you |(?:can|could) i )?(?:please )?(?:read|play|hear)(?: me)?(?: out)?"
+            r"(?: (?:the|my|any))?(?: (?:next|other|new|older|old|rest of the))?(?: (?:one|ones|message|messages))"
+            rf"(?: from (?:the day before |last )?\w+(?: to \w+)?)?|(?:(?:read|play)(?: me)? )?(?:the )?next(?: one| message)?)")
+# All that may come after it. Anything else may take some of it back ("not Kim's", "hang on"), so it marks nothing.
+_HARMLESS = (rf"(?:and[\s,]+)?(?:{_THANKS}|please|that's (?:all|it)(?: for now)?|bye|goodbye|ok|okay|great|good|yes|now|then"
+             rf"|too|as well|for me|instead|as {_HEARD}|{_READ_ON})")
+MARK_COMMAND = re.compile(rf"{_COMMAND}(?:[\s,.;:!?]+{_HARMLESS})*\W*", re.I)
+MARK_AND_MORE = re.compile(_COMMAND, re.I)
 HOW_TO_MARK = "I haven't marked anything. After you've heard a message, say mark that as heard."
 NOT_MARKED = "OK, I haven't marked anything."
 UNSURE_WHICH = ("I'm not sure which ones you mean, so nothing is marked. Say mark that as heard, right after the message "
@@ -2167,6 +2173,7 @@ ASKING_WORDS = frozenset(  # around a name or a day, so not a name themselves
     "evening every everything few for from hear heard i in is it last me message messages "
     "month morning my new next night of old older on one ones or play please read right so "
     "s that the them there these they this those through till to um uh until was week were what you".split())
+JOINING_WORDS = frozenset("and from on the to until till through".split())  # around a name to mark: nothing else
 SPEECH_CHARS_S = 16  # characters a second: a little faster than the voice speaks
 
 
@@ -4650,10 +4657,11 @@ class App:
         words to say. Nothing is ever deleted from the phone."""
         if DONT_MARK.search(words):
             return NOT_MARKED
-        which = MARK_COMMAND.search(words)
-        if not which or not (which["mark"] or which["which"]) or NOT_A_COMMAND.search(words[:which.start()]):
+        which = MARK_COMMAND.fullmatch(words)
+        said = which or MARK_AND_MORE.match(words)
+        if not said or not (said["mark"] or said["which"]):
             return HOW_TO_MARK
-        if SOME_LEFT_OUT.search(words, which.start()):
+        if not which:
             return UNSURE_WHICH
         if not info.parts_left:
             return "I haven't read you a message yet, so nothing is marked."
@@ -4664,7 +4672,8 @@ class App:
                 return HOW_TO_MARK
             if not chosen:
                 return "I haven't read you one like that right through, so nothing is marked."
-            if len(chosen) > 1 and not (which["ones"] or which["theirs"]):
+            days = which["whose"] and not which["single"] and A_DAY.search(named)  # "today's" is all of today's
+            if len(chosen) > 1 and not (which["ones"] or which["theirs"] or days):
                 chosen = [m for m in chosen if m["id"] == last]
         elif which["many"]:
             chosen = read
@@ -4680,7 +4689,7 @@ class App:
         LOG.info("[%s] %d message(s) marked as heard by phone", (info.call_id or info.uuid)[:8], len(chosen))
         name = re.sub(r"[<>{}\[\]|]", " ", chosen[0]["from"][:60])
         what = f"The message from {name} is" if len(chosen) == 1 else f"{len(chosen)} messages are"
-        return (f"I don't delete messages. {what} marked as heard instead." if DELETE.search(which[0])
+        return (f"I don't delete messages. {what} marked as heard instead." if not which["mark"]
                 else f"{what} marked as heard.")
 
     def _days_ago(self, said: str) -> set[int]:
@@ -4694,6 +4703,8 @@ class App:
             else:
                 ago.append(DAYS_AGO[day] if day else 1 if "night" in m[0].lower() else 2)
         if len(ago) == 2 and re.search(r"\b(to|until|till|through)\b", said, re.I):
+            if ago[0] < ago[1] and (A_DAY.search(said)["day"] or "").lower() in WEEKDAYS:
+                ago[0] += 7  # "Monday to Wednesday", said on a Tuesday
             return set(range(min(ago), max(ago) + 1))
         return set(ago)
 
@@ -4702,7 +4713,8 @@ class App:
         """The messages from the days and the person these words name, or None when they name neither. exact: the
         name as it was read out, not one that sounds like it."""
         ago = self._days_ago(when)
-        who = {w.removesuffix("'s") for w in words_of(A_DAY.sub(" ", whom))} - ASKING_WORDS
+        around = JOINING_WORDS if exact else ASKING_WORDS
+        who = {w.removesuffix("'s") for w in words_of(A_DAY.sub(" ", whom))} - around - {""}
         if not ago and not who:
             return None
         if ago:
@@ -4710,7 +4722,7 @@ class App:
             today = dt.datetime.now(tz).date()
             messages = [m for m in messages if (today - local_time(m["time"], tz).date()).days in ago]
         if who:
-            names = [set(words_of(m["from"])) - ASKING_WORDS for m in messages]
+            names = [set(words_of(m["from"])) - around for m in messages]
             if exact:
                 return [m for m, n in zip(messages, names) if who <= n]
             if not any(n & who for n in names):  # "Jordon" for Jordan
