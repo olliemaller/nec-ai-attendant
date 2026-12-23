@@ -162,6 +162,8 @@ DEFAULTS: dict[str, Any] = {
     # A notification on the approval_notify phones when a caller leaves a message: the phone of the person it's for,
     # or of the person named here when it's for anyone, a room or someone without a phone there. "" = off.
     "message_alerts": "",
+    # When to send that person a daily list of the calls that were refused or cut off, such as "18:00". "" = off.
+    "blocked_summary": "",
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -525,6 +527,8 @@ def config_problems(cfg: Config) -> list[str]:
             problems.append(f"{key} must be a number, 0 or more")
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.get("review_time", "03:30"))):
         problems.append("review_time must be a 24-hour time such as 03:30")
+    if not re.fullmatch(r"(([01]\d|2[0-3]):[0-5]\d)?", str(cfg.get("blocked_summary", ""))):
+        problems.append('blocked_summary must be a 24-hour time such as 18:00, or "" for off')
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
         problems.append("vad_aggressiveness must be 0, 1, 2 or 3")
     for key in ("blocklist", "allowed_peers", "blocked_words", "lookup_calendars", "lookup_entities",
@@ -1433,8 +1437,8 @@ class Brain:
             # Never that the household is away: the caller could hear about it.
             during = "" if (cfg.get("after_hours") or {}).get("away") else f" ({hours[0]} to {hours[1]})"
             policy = (
-                f"It's after hours{during}, so nobody can be put through: never call transfer_call. Offer to take a message, which the household gets first "
-                "thing in the morning."
+                f"It's after hours{during}, so nobody can be put through: never call transfer_call. Offer to take a "
+                "message, which the household gets first thing in the morning."
             )
         elif cfg.unknown_caller_policy == "message_only" and not info.allowlisted:
             policy = "This caller is unknown: do not transfer them; offer to take a message."
@@ -2500,6 +2504,9 @@ DECLINED = re.compile(r"\bnot interested\b|\bno,? thank(s| you)\b|\b(sales|marke
 ALERT_CHARS = 100  # of a message shown in its phone alert
 URGENT_PER_DAY = 3  # urgent alerts one number can cause in 24 hours; after that its alerts are ordinary ones
 URGENT_PER_DAY_ALL = 10  # ... and all strangers together, since caller ID can be faked
+# Why a call was refused or cut off: the end of its "blocked:" (AVA calls) or "refused_" flag, in the daily summary.
+REFUSED = {"blocklist": "on the block list", "rate": "too many calls", "busy": "every line was busy",
+           "strikes": "ended for abuse"}
 ALERTS_PER_DAY = 30  # ordinary alerts from strangers in 24 hours; then one last one points to the dashboard
 BLOCK_FOR = 12 * 3600  # seconds an alert's "Block number" button works
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
@@ -3224,6 +3231,7 @@ class CallSession:
                     # Neither the attempt nor the reply goes into the history or the words a message may use.
                     info.strikes += 1
                     if info.strikes >= int(cfg.max_strikes):
+                        info.flags.append("refused_strikes")
                         await self.say(cfg.strikes_goodbye, barge=False)
                         info.action = "hangup"
                         return
@@ -5379,6 +5387,41 @@ class App:
                 LOG.warning("phone alert to %s failed: %s", phone, type(result).__name__)
         return not all(isinstance(r, BaseException) for r in sent)
 
+    async def send_blocked_summary(self) -> None:
+        """The calls refused or cut off since the last summary (3 days at most), to the person in message_alerts.
+        Nothing when there were none; one that doesn't get through is part of the next."""
+        now, last = time.time(), self._store("summary", "get_state", "blocked_summary_epoch")
+        calls = self._store("summary", "refused_calls", max(float(last or now - 86400), now - 3 * 86400)) or []
+        if calls:
+            phones = self.alert_phones("")
+            if not phones or not self.ha_token:
+                LOG.warning("no summary of refused calls: message_alerts names nobody with a phone")
+                return
+            per: dict[str, list[str]] = {}
+            for number, reason in calls:
+                per.setdefault(number, []).append(REFUSED.get(reason, reason))
+            lines = [f"{mask_number(number) or 'withheld number'}: {f'{len(why)} calls, ' if len(why) > 1 else ''}"
+                     f"{and_list(list(dict.fromkeys(why)))}" for number, why in per.items()]
+            if len(lines) > 6:
+                lines[5:] = [f"and {len(lines) - 5} more on the dashboard"]
+            if not await self._notify_phones(phones, {
+                    "title": f"{len(calls)} call{'s' * (len(calls) > 1)} refused", "message": "\n".join(lines)}):
+                return
+        self._store("summary", "set_state", "blocked_summary_epoch", now)
+
+    async def blocked_summaries(self) -> None:
+        """Sends it at blocked_summary each day, looked at twice a minute so that a changed time counts at once."""
+        sent = None
+        while self.store is not None:
+            now = dt.datetime.now(ZoneInfo(self.cfg.timezone))
+            if now.strftime("%H:%M") == self.cfg.get("blocked_summary") and sent != now.date():
+                sent = now.date()
+                try:
+                    await self.send_blocked_summary()
+                except Exception:  # noqa: BLE001
+                    LOG.exception("summary of refused calls failed")
+            await asyncio.sleep(25)
+
     def can_block(self, number: str) -> bool:
         """Whether a phone alert may block this number. Caller ID can be faked, so never a withheld or short
         (internal) number, one in the directory or on the allowlist, one a household member was verified from, or one
@@ -5717,6 +5760,8 @@ class Skills:
         self.app.call_started(info)
         if info.blocked:
             info.flags.append(f"blocked:{info.blocked}")
+            # The dialplan hangs up, so no webhook comes to end it in the call log.
+            self.app._store("end", "call_ended", uid, "hangup", flags=info.flags)
         LOG.info("[ava %s] call from %s: %s", uid, mask_number(info.caller) or "withheld", agent)
         return f"{agent}:record" if info.recorded else agent
 
@@ -6765,6 +6810,7 @@ async def serve(cfg: Config) -> None:
 
     app.spawn(purge())
     app.spawn(app.nightly_review())
+    app.spawn(app.blocked_summaries())
     app.spawn(app.tts.warm(fixed))
     # The rules and tools are the same for every call: put them in llama's prompt cache before the first one.
     app.spawn(app.brain.warm(CallInfo("startup"), []))

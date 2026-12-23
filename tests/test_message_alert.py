@@ -682,3 +682,86 @@ def test_a_message_waiting_for_the_model_is_kept_even_without_the_database(tmp_p
     info = at.CallInfo("70.2", caller=CALLER, call_id="70.2")
     skills.keep_words(info, [{"role": "caller", "text": t["content"]} for t in LEFT], 0.0)
     assert "moved to six" in (tmp_path / "messages.jsonl").read_text()
+
+
+# ---- the daily summary of refused callers ----------------------------------------------------------------------
+def refused_calls(tmp_path, monkeypatch, **over):
+    """An app whose AVA skills have refused 0400000001 twice (blocked) and a withheld number once (too many)."""
+    skills, _ = skills_for(tmp_path, monkeypatch, **{
+        "approval_notify": PHONES, "message_alerts": "Sam", "blocked_summary": "18:00", "max_calls_per_hour": 1, **over})
+    app, sent = skills.app, []
+    app.ha_token = "tok"
+    app.store.set_numbers("block", ["0400000001"])
+    for uid, number in (("90.1", "0400000001"), ("90.2", "0400000001"), ("90.3", ""), ("90.4", ""),
+                        ("90.5", "0400000002")):
+        skills.route(number, uid)
+
+    async def notify(phones, payload):
+        sent.append((phones, payload))
+        return app.ha_token == "tok"
+
+    app._notify_phones = notify
+    return app, sent
+
+
+def test_the_summary_lists_refused_callers_once_with_three_digits(tmp_path, monkeypatch):
+    app, sent = refused_calls(tmp_path, monkeypatch)
+    call = app.store.get_call("90.1")
+    assert (call["status"], call["outcome"], call["flags"]) == ("done", "hangup", ["blocked:blocklist"])
+    app.ha_token = "refused"
+    run(app.send_blocked_summary())  # it didn't get through: the next one has them still
+    app.ha_token = "tok"
+    run(app.send_blocked_summary())
+    phones, payload = sent[-1]
+    assert phones == ["mobile_app_sams_phone"] and payload == {
+        "title": "3 calls refused", "message": "***001: 2 calls, on the block list\nwithheld number: too many calls"}
+    run(app.send_blocked_summary())  # nothing new
+    assert len(sent) == 2 and "0400" not in str(sent)
+
+
+def test_a_caller_cut_off_for_abuse_is_in_the_summary_and_a_long_list_is_cut_short(tmp_path, monkeypatch):
+    app, sent = refused_calls(tmp_path, monkeypatch)
+    for n in range(7):
+        app.store.call_started(f"91.{n}", f"040000010{n}", "outside", False)
+        app.store.call_ended(f"91.{n}", "hangup", flags=["abuse", "refused_strikes"])
+    app.store.call_started("92.1", "0400000200", "outside", False)
+    app.store.call_ended("92.1", "hangup", flags=["house_refused", "voice_failed"])  # refused something, not cut off
+    run(app.send_blocked_summary())
+    lines = sent[0][1]["message"].splitlines()
+    assert sent[0][1]["title"] == "10 calls refused" and lines[0] == "***001: 2 calls, on the block list"
+    assert "***102: ended for abuse" in lines and lines[-1] == "and 4 more on the dashboard" and len(lines) == 6
+
+
+@pytest.mark.parametrize("when, sends", [("18:00", True), ("18:01", False), ("", False)])
+def test_the_summary_goes_out_at_its_time_and_is_off_by_default(tmp_path, monkeypatch, when, sends):
+    assert at.DEFAULTS["blocked_summary"] == ""
+    app, sent = refused_calls(tmp_path, monkeypatch, blocked_summary=when)
+
+    class Clock(at.dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 23, 18, 0, 30, tzinfo=tz)
+
+    naps, nap = [], asyncio.sleep
+
+    async def sleep(seconds):
+        naps.append(seconds)
+        if len(naps) > 3:
+            app.store = None  # stops it
+        await nap(0)
+
+    monkeypatch.setattr(at.dt, "datetime", Clock)
+    monkeypatch.setattr(at.asyncio, "sleep", sleep)
+    run(app.blocked_summaries())
+    assert len(sent) == sends
+
+
+def test_the_summary_time_is_checked():
+    from attendant_store import check_settings
+
+    assert check_settings({"blocked_summary": ""}) and check_settings({"blocked_summary": "18:00"})
+    with pytest.raises(ValueError):
+        check_settings({"blocked_summary": "6pm"})
+    cfg = at.load_config(None)
+    cfg["blocked_summary"] = "6pm"
+    assert any("blocked_summary" in p for p in at.config_problems(cfg))

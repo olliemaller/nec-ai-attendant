@@ -11,6 +11,9 @@ All notable changes to this project are documented here. The format follows
 - Quiet hours can have other times at the weekend (`after_hours.weekend_start` and `weekend_end`; empty, as they are now,
   means the same as on weekdays). `after_hours.away` makes it quiet hours all day until you turn it off. Callers aren't
   told that you are away.
+- **A daily summary of refused callers** (`blocked_summary`, a time such as `"18:00"`, off by default): who was on the
+  block list, called too often, met a busy line or was cut off for abuse, with only the last 3 digits of each number. It
+  goes to the phone of the person in `message_alerts`, and not on a day without any.
 
 ### Fixed
 
@@ -19,6 +22,7 @@ All notable changes to this project are documented here. The format follows
   the place of those words: one message and one alert, also after a restart.
 - AVA calls: the greeting can now say that calls may be recorded only while they are. `/ava/briefing` returns the
   sentence as `recording_notice`, for `{recording_notice}` in the Agent's greeting in place of a fixed sentence there.
+- A blocked AVA call no longer stays "live" in the call log, and shows why it was refused.
 - House control by phone no longer says "done" when only something else may have changed. If none of the devices that
   changed has the name that was asked for, it says what did change ("What changed: Bench is now off").
 

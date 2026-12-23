@@ -199,6 +199,7 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "approval_required": ("approval_required", bool),
     "approval_timeout": ("approval_timeout", int),
     "message_alerts": ("message_alerts", "text0:40"),
+    "blocked_summary": ("blocked_summary", "time0"),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),
@@ -466,6 +467,16 @@ class Store:
             (self.now(epoch), outcome, target, target_name, caller_name, caller_name,
              json.dumps(sorted(set(flags or []))), verified_by, verified_by, call_id))
         self.publish("call_ended", self.call_summary(call_id) or {})
+
+    def refused_calls(self, since: float) -> list[tuple[str, str]]:
+        """(caller, why) of each call refused or cut off since then, oldest first."""
+        out = []
+        for r in self.db.execute("SELECT caller, flags FROM calls WHERE started_epoch >= ? AND flags != '[]' "
+                                 "ORDER BY started_epoch", (since,)):
+            why = [m[1] for f in json.loads(r["flags"]) if (m := re.match(r"(?:blocked:|refused_)(.+)", f))]
+            if why:
+                out.append((r["caller"], why[0]))
+        return out
 
     def message(self, call_id: str | None, rec: dict[str, Any], epoch: float | None = None) -> int:
         cur = self.db.execute(

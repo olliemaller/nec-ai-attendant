@@ -134,7 +134,9 @@ All JSON. Times ISO 8601 with offset.
         0.12.1+: voice_two_factor (a list from "house", "messages", "who_is_home"), voice_challenge_rounds (1 to 3),
         voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
         a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s);
-        message_alerts (text, a person in approval_notify or "" = off, the default; see "Message alerts").
+        message_alerts (text, a person in approval_notify or "" = off, the default; see "Message alerts");
+        blocked_summary ("HH:MM", or "" = off, the default): the time of the daily summary of refused calls, sent
+        to the person in message_alerts, so it needs one.
         A PUT that changes
         any of these or another voice ID setting (voice_threshold, voice_margin, voice_max_fails, voice_answer_within,
         pin_spoken), other_homes, llm_url or directory logs security event "settings_changed" with the setting names as its action (never the values).
