@@ -536,6 +536,22 @@ def test_the_note_comes_with_the_briefing_for_a_pre_call_lookup(tmp_path, monkey
     assert got["briefing"] == "" and "footy club" in got["note"]
 
 
+def test_a_repeating_transcript_never_stalls_the_service():
+    """Speech recognition can loop. Each repeat once doubled the work of matching "please read one"."""
+    began = at.time.perf_counter()
+    for n in (8, 12, 16, 20):
+        assert not at.MARK_COMMAND.fullmatch("delete that" + " please read one" * n + " x")
+        assert at.time.perf_counter() - began < 0.5
+    said = ["please", "thanks", "thank you", "that's all", "that's it for now", "bye", "ok", "yes", "now", "then",
+            "and then", "for me", "as heard", "read one", "please read the next one", "can you please play my messages",
+            "read the messages from monday to friday", "next", "the next one", "thanks for everything"]
+    for first in said:
+        for second in said:
+            assert not at.MARK_COMMAND.fullmatch("delete that" + f" {first} {second}" * 20 + " x")
+            assert not at.MARK_COMMAND.fullmatch(f"{first} {second} " * 20 + "x delete that")
+    assert at.time.perf_counter() - began < 5
+
+
 def at_client(skills):
     from aiohttp.test_utils import TestClient, TestServer
     return TestClient(TestServer(skills.web_app()), headers={"Authorization": f"Bearer {skills.token}"})

@@ -2142,7 +2142,7 @@ _WHICH = (r"(?P<which>(?P<many>(?:them|those|these)(?: (?:all|both|messages|ones
           r" from (?P<who>[\w' -]+?)"
           r"|(?:all (?:of )?)?(?P<whose>(?:\w+ )?\w+'s)(?: (?:(?P<single>one|message)|(?P<theirs>ones|messages)))?)")
 # The caller telling us to: only polite words, the verb, and right after it what to mark.
-_COMMAND = (rf"\W*(?:{_POLITE}[\s,.;:!?]+)*(?:(?P<mark>mark)|{_DELETE})(?: {_WHICH})?"
+_COMMAND = (rf"\W*(?:{_POLITE}[\s,.;:!?]+)*+(?:(?P<mark>mark)|{_DELETE})(?: {_WHICH})?"
             rf"(?(mark)(?: all| both)?(?: as)? {_HEARD})\b")
 # Another request about messages: "read me the ones from Jordan", "the next one".
 _READ_ON = (r"(?:(?:(?:can|could|will|would) you |(?:can|could) i )?(?:please )?(?:read|play|hear)(?: me)?(?: out)?"
@@ -2151,7 +2151,8 @@ _READ_ON = (r"(?:(?:(?:can|could|will|would) you |(?:can|could) i )?(?:please )?
 # All that may come after it. Anything else may take some of it back ("not Kim's", "hang on"), so it marks nothing.
 _HARMLESS = (rf"(?:and[\s,]+)?(?:{_THANKS}|please|that's (?:all|it)(?: for now)?|bye|goodbye|ok|okay|great|good|yes|now|then"
              rf"|too|as well|for me|instead|as {_HEARD}|{_READ_ON})")
-MARK_COMMAND = re.compile(rf"{_COMMAND}(?:[\s,.;:!?]+{_HARMLESS})*\W*", re.I)
+# *+ never goes back over accepted words: with a plain *, a transcript that repeats itself can stall every call.
+MARK_COMMAND = re.compile(rf"{_COMMAND}(?:[\s,.;:!?]+{_HARMLESS}\b)*+\W*", re.I)
 MARK_AND_MORE = re.compile(_COMMAND, re.I)
 HOW_TO_MARK = "I haven't marked anything. After you've heard a message, say mark that as heard."
 NOT_MARKED = "OK, I haven't marked anything."
