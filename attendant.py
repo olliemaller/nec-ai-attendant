@@ -2120,7 +2120,8 @@ def phone_number(raw: Any) -> str:
 URGENT = re.compile(
     r"\burgent(ly)?\b(?! care\b)|\b(it'?s|is|'s|have|had|got|been) an? (\w+ )?emergency\b"
     r"(?=\s*($|(and|so|at|in|with|here|now|right|please|because|i|he|she|we|they|my|can|could)\b))", re.I)
-# ... and turned down: a negative anywhere before the word, "if it's", "is it" or "was", or taken back ("... but it isn't", "urgent? nah").
+# ... and turned down: a negative anywhere before the word, "if it's", "is it" or "was", or taken back
+# ("... but it isn't", "urgent? nah").
 NOT_URGENT = re.compile(
     r"(\b(not|no|non|nothing|never|hardly|less|doubt)\b|n't\b).*\b(urgent|emergency)"
     r"|\b(if|whether|unless|when)\s+((it|this|that|anything|something)\b.{0,20})?\burgent"
@@ -3097,7 +3098,7 @@ class CallSession:
                 self.app.log_turn(info, "system", f"safeguard: {verdict}")
                 self.app.log_turn(info, "attendant", canned)
                 if verdict == "emergency":
-                    self.app.spawn(self.app.ha_event(info, "emergency", said="" if HAS_DIGITS.search(text) else text))
+                    self.app.spawn(self.app.ha_event(info, "emergency", said="" if has_digits(text) else text))
                     self.history += [{"role": "user", "content": text}, {"role": "assistant", "content": canned}]
                     info.heard.append(text)
                 else:
@@ -4114,7 +4115,8 @@ class App:
         if hasattr(self, "homes") and changes.get("approval_notify"):
             directory = changes.get("directory", self.cfg.get("directory")) or {}
             people = {str(n).lower() for n in directory.values()}
-            unknown = [p for p in changes["approval_notify"] if p.lower() not in people and p not in self.cfg.approval_notify]
+            unknown = [p for p in changes["approval_notify"]
+                       if p.lower() not in people and p not in self.cfg.approval_notify]
             if unknown:
                 raise ValueError(f"approval_notify: {', '.join(unknown)} isn't a person in the directory")
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
@@ -5029,8 +5031,8 @@ class App:
         if info.test or not self.cfg.get("message_alerts") or not self.ha_token:
             return
         phones = self.alert_phones(clean_arg(msg.get("for_person")))
-        if not phones:  # the chosen person's phone was removed: never someone else's instead
-            LOG.warning("no message alert: the person in message_alerts has no phone in approval_notify")
+        if not phones:  # the chosen person or their phone was removed: never someone else's instead
+            LOG.warning("no message alert: the person in message_alerts has no phone or isn't in the directory")
             return
         urgent = says_urgent(info.heard) and msg.get("alerted") != "urgent" and self.guard.admit_urgent(info)
         if msg.get("alerted") and not urgent:
@@ -5050,10 +5052,13 @@ class App:
         return for_person.lower() in ANYONE | {"", str(self.cfg.household).lower()}
 
     def alert_phones(self, for_person: str) -> list[str]:
-        """The phones of the people a message is for, else only the one of the person chosen in message_alerts."""
+        """The phones of the people a message is for, else only the one of the person chosen in message_alerts.
+        Never the phone of someone who has left the directory."""
+        people = {str(n).lower() for n in self.cfg.directory.values()}
         theirs = [] if self.for_anyone(for_person) else [
-            approval_target(self.cfg, p) for p in self.cfg.approval_notify if self.addressed_to(for_person, p)]
-        return [p for p in dict.fromkeys(theirs or [approval_target(self.cfg, self.cfg.message_alerts)]) if p]
+            p for p in self.cfg.approval_notify if p.lower() in people and self.addressed_to(for_person, p)]
+        chosen = [self.cfg.message_alerts] if self.cfg.message_alerts.lower() in people else []
+        return [t for t in dict.fromkeys(approval_target(self.cfg, p) for p in theirs or chosen) if t]
 
     async def _message_alert(self, info: CallInfo, msg: dict[str, Any], urgent: bool, phones: list[str]) -> None:
         for_person = clean_arg(msg.get("for_person"))
@@ -5289,6 +5294,13 @@ APPROVAL_RESULT_TOOL = {"type": "function", "function": {
 HAS_DIGITS = re.compile(r"\d|\b(zero|nought|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
                         r"|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty"
                         r"|(oh|o|double|triple)[\s,.-]+(oh|o|double|triple))\b", re.I)
+
+
+def has_digits(text: str) -> bool:
+    """Whether a PIN could be in these words. "Call triple zero" and "no one" alone don't count."""
+    return bool(HAS_DIGITS.search(re.sub(r"\b(triple zero|000|no one)\b", " ", text, flags=re.I)))
+
+
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
@@ -5465,7 +5477,7 @@ class Skills:
                 continue
             info.emergencies.add(key)
             info.flags.append("emergency")
-            out.append("" if info.pin_asked or HAS_DIGITS.search(text) else text)
+            out.append("" if info.pin_asked or has_digits(text) else text)
             LOG.warning("[ava %s] emergency: %s", info.call_id, private(out[-1]))
         return out
 

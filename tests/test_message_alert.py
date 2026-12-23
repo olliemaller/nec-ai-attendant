@@ -580,6 +580,13 @@ def test_when_their_phone_is_removed_nobody_else_gets_those_messages(tmp_path):
     assert settings["message_alerts"] == "Sam" and "Sam" not in settings["approval_notify"]
 
 
+def test_someone_who_left_the_directory_gets_no_alerts(tmp_path):
+    app = alert_app(tmp_path)
+    app.cfg["directory"] = {"103": "alex"}  # Sam, chosen in message_alerts, has left; a phone's name ignores case
+    assert app.alert_phones("anyone") == app.alert_phones("") == app.alert_phones("Sam") == []
+    assert app.alert_phones("Alex and Sam") == ["mobile_app_alexs_phone"]
+
+
 def test_removing_someone_with_a_phone_from_the_directory(tmp_path):
     from attendant_store import check_settings
 

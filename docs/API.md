@@ -237,6 +237,7 @@ message_alerts names the person whose phone gets the messages for nobody with on
 config check stops on the same. Taking that person out of approval_notify later is allowed: GET /api/settings still
 returns the name, those messages alert nobody, and people with their own phone still get theirs. So when
 message_alerts isn't "" and isn't in approval_notify (ignoring case), the dashboard should say that it needs a phone.
+Someone who isn't in the directory any more gets no alerts, even with a phone still in approval_notify.
 
 With message_alerts set, a saved message (never one from a test call) also calls `notify.<service>` for the
 approval_notify phone of the person it's for, or for the person in message_alerts when nobody it names has one:
