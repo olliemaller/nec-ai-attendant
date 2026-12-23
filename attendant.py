@@ -704,6 +704,8 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
+    pin_person: str = ""  # whose PIN that was: a check of anyone else clears pin_ok
+    voice_emb: Any = None  # (person, embedding) of the last round passed, for learn_voice
     # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"; "+app" once their
     # phone approved something
     verified_by: str = ""
@@ -3099,7 +3101,9 @@ class CallSession:
                 break  # the words were right but the voice or timing wasn't, or the one retry is used: no more goes
             retry, lead = False, "Let's try different words. "
         if passes == rounds:
-            return voice_passed(info, person)
+            note = voice_passed(info, person)
+            learn_voice(self.app, info)
+            return note
         return voice_failed(self.app, info, person)
 
     async def pin_check(self, info: CallInfo, request: str, home: str, then: str = "house") -> str:
@@ -3136,7 +3140,8 @@ class CallSession:
             locked = voice.locked(person, "pin")
             return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
                     ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
-        pin_given(info)
+        pin_given(info, person)
+        learn_voice(self.app, info)
         args = {"then": then, "request": request, "home": home}
         step = approval_step(self.cfg, info, then)
         if step == "ask":
@@ -3339,11 +3344,8 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
     # Closer to someone else in the house than to the person they say they are: not them.
     margin_ok = rival_score is None or score - rival_score >= float(cfg.get("voice_margin", 0.05))
     passed = words_ok and not late and score >= needed and margin_ok
-    if words_ok and not late:
-        info.__dict__["voice_emb"] = (person, emb)
     if passed:
-        learn_voice(app, info, person)
-    if passed:
+        info.voice_emb = (person, emb)  # learnt later, see learn_voice
         detail = "ok"
     elif not text.strip():
         detail = NOTHING_HEARD  # the system missed the answer (or none came): not a failed attempt by the person
@@ -3421,6 +3423,7 @@ def approval_done(app: Any, info: CallInfo, action: str, outcome: str) -> str:
     if outcome == "approved":
         if not info.verified_by.endswith("+app"):
             info.verified_by += "+app"
+        learn_voice(app, info)
         return ""
     if outcome == "denied":
         security_alert(app, info, "approval_denied", person, action)
@@ -3458,6 +3461,7 @@ def action_note(args: dict[str, Any], result: dict[str, Any]) -> str:
 
 def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
     """by: "voice", or "pin" when their PIN stood in for a near-miss voice."""
+    keep_pin_for(info, person)
     info.voice_person = person
     info.verified_by = "voice+pin" if by == "voice" and info.pin_ok else by
     info.flags.append("voice_verified")
@@ -3466,8 +3470,14 @@ def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
             "They stay verified for the rest of this call, so don't start another voice check.")
 
 
-def pin_given(info: CallInfo) -> None:
-    info.pin_ok = True
+def keep_pin_for(info: CallInfo, person: str) -> None:
+    """A PIN proves only whose it is: when someone else is being checked, it hasn't been given."""
+    if info.pin_ok and info.pin_person != person:
+        info.pin_ok = False
+
+
+def pin_given(info: CallInfo, person: str) -> None:
+    info.pin_ok, info.pin_person = True, person
     if info.verified_by != "pin":
         info.verified_by = "voice+pin" + ("+app" if info.verified_by.endswith("+app") else "")
 
@@ -3489,16 +3499,25 @@ def voice_failed(app: Any, info: CallInfo, person: str) -> str:
             " Don't offer to try the voice check again on this call.")
 
 
-def learn_voice(app: Any, info: CallInfo, person: str) -> None:
+def learn_voice(app: Any, info: CallInfo) -> None:
     """Enrolment records the caller directly, checks on AVA calls hear them through the ARI
     tap, and the two sound different to the model. So each confirmed call's challenge answer (right words, then
     a voice pass) feeds a separate "calls" voiceprint, recorded the same
-    way the checks are. Numbers only (embeddings), the last 8 calls; enrolment is left as it is."""
+    way the checks are. Numbers only (embeddings), the last 8 calls; enrolment is left as it is.
+
+    Called after each step; it waits until everything this person can be asked for has passed (every round, their
+    PIN, their phone's approval), so a voice that scraped through one step can't train itself in."""
     from voiceid import combine
 
-    got = info.__dict__.pop("voice_emb", None)  # one use: set by judge_voice when the words were right
-    if not got or got[0] != person or app.store is None or app.voice is None:
+    person, got = info.voice_person, info.voice_emb
+    if not got or got[0] != person or not info.verified_by.startswith("voice") or app.store is None or app.voice is None:
         return
+    if app.voice.has_pin(person) and not info.pin_ok:
+        return
+    if (approval_target(app.cfg, person) and app.cfg.get("voice_two_factor")
+            and "approved" not in info.approvals.values()):
+        return
+    info.voice_emb = None  # one use
     key = f"voice_call_samples:{person}"
     samples = (app.store.get_state(key) or [])[-7:] + [[round(float(x), 6) for x in got[1]]]
     app.store.set_state(key, samples)
@@ -4855,7 +4874,8 @@ class Skills:
         if prev is not None:
             # The same caller, already admitted: keep what they proved (voice, PIN) for the new Agent's tools.
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
-            info.verified_by, info.approvals = prev.verified_by, prev.approvals
+            info.pin_person, info.verified_by, info.approvals = prev.pin_person, prev.verified_by, prev.approvals
+            info.voice_emb, prev.voice_emb = prev.voice_emb, None
             if "voice_failed" in prev.flags:  # a failed check stays final across a handover
                 info.flags.append("voice_failed")
             info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
@@ -5018,6 +5038,7 @@ class Skills:
         if self.tap is None or not person:
             return {"ok": False, "error": "the voice check isn't available on this line: offer to take a message"}
         voice = self.app.voice
+        keep_pin_for(info, person)
         if (info.allowlisted and not info.pin_ok and voice is not None and voice.has_pin(person)
                 and not voice.locked(person, "pin")):
             # From an allowlisted number the PIN comes first; the voice check still follows (pin_result starts it).
@@ -5141,7 +5162,9 @@ class Skills:
                 return {**await self.voice_start(info, person), "status": "that round passed: one more"}
             self.tries.pop(key, None)
             self.passes.pop(key, None)
-            return {"ok": True, "status": voice_passed(info, person)}
+            status = voice_passed(info, person)
+            learn_voice(self.app, info)
+            return {"ok": True, "status": status}
         if not words_ok and retry and not text.strip():  # nothing was heard: not a wrong answer, so new words
             return await self.voice_start(info, person)
         voice = self.app.voice
@@ -5220,13 +5243,14 @@ class Skills:
                 ", and there have been too many tries this hour" if locked else "") +
                 ". Don't read messages or control anything."}
         if first:  # not verified yet: only the voice check confirms who they are
-            info.pin_ok = True
+            info.pin_ok, info.pin_person = True, person
             started = await self.voice_start(info, person)
             if started.get("ok"):
                 line = "Thanks. " + started["say"]
                 return {**started, "speak": line, "say": line}
             return started
-        pin_given(info)
+        pin_given(info, person)
+        learn_voice(self.app, info)
         if verify:
             self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages
             self.passes.pop((info.call_id, person), None)

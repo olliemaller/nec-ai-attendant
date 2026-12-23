@@ -10,6 +10,10 @@ All notable changes to this project are documented here. The format follows
 
 - Voice check: a colour or object that wasn't asked for, or more than a few other words, now fails the answer. A
   recording of the whole word list used to pass every pair. "Um" and saying the pair twice are still fine.
+- A voice is learnt from a call only once everything that person can be asked for has passed: every round, their PIN if
+  they have one, and their phone's approval if that is set up. One passed round used to be enough.
+- A PIN counts only for the person it belongs to. Checking someone else on the same call, or a handover, no longer
+  carries it over to them.
 
 ## [0.13.11] - 2026-12-22
 
