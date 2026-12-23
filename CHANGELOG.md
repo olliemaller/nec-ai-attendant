@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **More of your messages by phone**, after the same checks as before: "older messages", "messages from yesterday" (or
+  a weekday), "messages from Jordan". They are still said word for word, and still only yours and the household's.
+- "Mark that as heard" (or "mark them all as heard") does what Done does in the dashboard, for messages that were read
+  out to the end. "Delete that" marks it as heard and says so: nothing is deleted by phone.
+
 ## [0.15.0] - 2026-12-23
 
 ### Added

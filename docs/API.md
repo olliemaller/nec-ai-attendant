@@ -21,6 +21,7 @@ All JSON. Times ISO 8601 with offset.
 - GET  /api/messages?status=new|done|all -> [{"id","call_id","created_at","for_person",
         "caller_name","callback_number","message","status"}]
 - POST /api/messages/{id} {"status":"done"|"new"}
+        A household member can also set "done" by phone ("mark that as heard"); fetch the list again to see it.
 - GET/PUT /api/lists/{allow|block} -> ["0491570123", ...]  (PUT: strings or whole numbers only; anything
         else in the list is ignored; returns the cleaned, sorted list)
 - GET  /api/settings -> {"answering_outside","voice","barge_rms","barge_echo_factor",
