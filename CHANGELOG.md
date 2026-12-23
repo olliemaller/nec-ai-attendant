@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Quiet hours can have other times at the weekend (`after_hours.weekend_start` and `weekend_end`; empty, as they are now,
+  means the same as on weekdays). `after_hours.away` makes it quiet hours all day until you turn it off. Callers aren't
+  told that you are away.
+
 ### Fixed
 
 - A message the AI didn't save during the call is now kept, in the caller's own words, as soon as the call ends. It

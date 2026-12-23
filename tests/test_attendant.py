@@ -1366,7 +1366,49 @@ def test_after_hours_settings_round_trip():
         with pytest.raises(ValueError):
             check_settings(bad)
     cfg = at.load_config(None)
-    assert cfg["after_hours"] == {"enabled": True, "start": "22:00", "end": "07:00"}
+    assert cfg["after_hours"] == {"enabled": True, "start": "22:00", "end": "07:00", "weekend_start": "",
+                                  "weekend_end": "", "away": False}
+
+
+def test_quiet_hours_can_differ_at_the_weekend():
+    cfg = at.load_config(None)
+
+    def quiet(day, *times):  # 23 November 2026 is a Monday
+        return [at.after_hours_now(cfg, at.dt.datetime(2026, 11, 22 + day, *t)) for t in times]
+
+    times = ((6, 59), (7, 0), (8, 59), (9, 0), (21, 59), (22, 0), (23, 30))
+    weekday = [True, False, False, False, False, True, True]
+    assert all(quiet(day, *times) == weekday for day in range(1, 8))  # nothing set: every day the same
+    cfg["after_hours"].update(weekend_start="23:30", weekend_end="09:00")
+    assert all(quiet(day, *times) == weekday for day in range(1, 6))
+    assert quiet(6, *times) == quiet(7, *times) == [True, True, True, False, False, False, True]
+    cfg["after_hours"].update(weekend_start="", weekend_end="09:00")  # only a later morning
+    assert quiet(6, *times) == [True, True, True, False, False, True, True]
+    cfg["after_hours"].update(weekend_start="00:00", weekend_end="00:00")  # the same time twice: no quiet hours
+    assert not any(quiet(6, *times))
+    cfg["after_hours"].update(enabled=False)
+    assert not any(quiet(1, *times))
+
+
+def test_away_is_quiet_all_day_and_the_ai_isnt_told_why():
+    from attendant_store import check_settings
+
+    app, _ = make_app([], [])
+    app.apply_settings(check_settings({"away": True}))
+    assert app.settings()["away"] is True and at.after_hours_now(app.cfg, _at(12))  # with quiet hours off
+    app.apply_settings(check_settings({"after_hours_weekend_start": "23:30", "after_hours_weekend_end": ""}))
+    assert app.settings()["after_hours_weekend_start"] == "23:30"
+    policy, _ = app.brain._call_details(at.CallInfo("u", caller="0400000000", after_hours=True))
+    assert "never call transfer_call" in policy and "away" not in policy and "22:00" not in policy
+    app.apply_settings(check_settings({"away": False}))
+    assert not at.after_hours_now(app.cfg, _at(12))
+    for bad in ({"away": "yes"}, {"after_hours_weekend_start": "9am"}, {"after_hours_weekend_end": None}):
+        with pytest.raises(ValueError):
+            check_settings(bad)
+    cfg = at.load_config(None)
+    for bad in ({"away": "false"}, {"weekend_end": "9am"}, {"weekend_start": None}):
+        cfg["after_hours"] = {**at.DEFAULTS["after_hours"], **bad}
+        assert at.config_problems(cfg), bad
 
 
 # ---- sweep 29 Nov: held-back promises, fewer LLM rounds, prompt cache ---------------------------------------

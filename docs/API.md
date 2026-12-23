@@ -26,7 +26,8 @@ All JSON. Times ISO 8601 with offset.
         else in the list is ignored; returns the cleaned, sorted list)
 - GET  /api/settings -> {"answering_outside","voice","barge_rms","barge_echo_factor",
         "max_call_seconds","record_calls","after_hours_enabled":bool,"after_hours_start":"HH:MM",
-        "after_hours_end":"HH:MM"}; PUT /api/settings (same keys, partial). 400 {"error"} for an
+        "after_hours_end":"HH:MM","after_hours_weekend_start":"HH:MM"|"" (as on weekdays),
+        "after_hours_weekend_end":"HH:MM"|"","away":bool (after hours all day)}; PUT /api/settings (same keys, partial). 400 {"error"} for an
         unknown key, a bad value, or a voice the engine doesn't have (the error lists the voices it has);
         nothing is saved or applied when a PUT is refused.
 - GET  /api/v1/learning/callers -> [{"number","name","note","calls","first_seen","last_seen","edited":0|1}]

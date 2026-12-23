@@ -224,7 +224,10 @@ DEFAULTS: dict[str, Any] = {
     "record_calls": False,  # on: the dialplan records outside calls and the greeting says so
     "recording_notice": "Calls may be recorded.",  # spoken in the outside greeting while recording is on
     # ---- after hours: outside callers can only leave a message (allowlisted callers can still be put through) ----
-    "after_hours": {"enabled": True, "start": "22:00", "end": "07:00"},  # household time zone; may cross midnight
+    # Household time zone; may cross midnight. weekend_*: other times for Saturdays and Sundays ("" = the same).
+    # away: all day, every day, whatever the rest says.
+    "after_hours": {"enabled": True, "start": "22:00", "end": "07:00", "weekend_start": "", "weekend_end": "",
+                    "away": False},
     "after_hours_greeting": "Hi there, you've reached {household}. It's after hours, so I can take a message and "
                             "pass it on first thing. Who's the message for?",
     # ---- tones aren't speech: ring, busy and dial tones never count as the caller talking ----
@@ -410,18 +413,28 @@ class ToneDetector:
         return False
 
 
-def after_hours_now(cfg: Config, when: dt.datetime | None = None) -> bool:
-    """True inside the after-hours window (household time zone). The window may run past midnight."""
+def quiet_hours(cfg: Config, day: dt.datetime) -> tuple[str, str]:
+    """That day's (start, end): its own evening and its own morning, so a Friday night ends when a Saturday does."""
     ah = cfg.get("after_hours") or {}
+    weekend = day.weekday() >= 5
+    return (str(weekend and ah.get("weekend_start") or ah.get("start", "22:00")),
+            str(weekend and ah.get("weekend_end") or ah.get("end", "07:00")))
+
+
+def after_hours_now(cfg: Config, when: dt.datetime | None = None) -> bool:
+    """True while away, or inside the after-hours window (household time zone). The window may run past midnight."""
+    ah = cfg.get("after_hours") or {}
+    if ah.get("away"):
+        return True
     if not ah.get("enabled"):
         return False
+    when = when or dt.datetime.now(ZoneInfo(cfg.timezone))
     try:
-        start = dt.time.fromisoformat(str(ah.get("start", "22:00")))
-        end = dt.time.fromisoformat(str(ah.get("end", "07:00")))
+        start, end = (dt.time.fromisoformat(t) for t in quiet_hours(cfg, when))
     except ValueError:
         LOG.warning("after_hours start/end must be HH:MM: after-hours mode is off")
         return False
-    now = (when or dt.datetime.now(ZoneInfo(cfg.timezone))).time().replace(tzinfo=None)
+    now = when.time().replace(tzinfo=None)
     if start == end:
         return False
     return start <= now < end if start < end else (now >= start or now < end)
@@ -489,9 +502,13 @@ def config_problems(cfg: Config) -> list[str]:
     if not isinstance(ah, dict):
         problems.append("after_hours must be an object with enabled, start and end")
     else:
-        for key in ("start", "end"):
-            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(ah.get(key, ""))):
+        for key in ("start", "end", "weekend_start", "weekend_end"):
+            value = ah.get(key, "")
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(value)) and not (
+                    key.startswith("weekend") and value == ""):
                 problems.append(f"after_hours.{key} must be a 24-hour time such as 22:00")
+        if not isinstance(ah.get("away", False), bool):
+            problems.append("after_hours.away must be true or false")
     for key, allowed in (("unknown_caller_policy", ("screen", "message_only")),
                          ("withheld_policy", ("screen", "message_only"))):
         if cfg.get(key) not in allowed:
@@ -1335,9 +1352,9 @@ REQUEST_WORDS = frozenset("turn switch set open close lock unlock start stop dim
 
 
 def what_changed(request: str, before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -> str | None:
-    """None when nothing changed. "" when one of the devices that changed has every word the request names ("the kitchen lights"), so it is what
-    was asked for; else what did change, to be said instead of "done". Never proof that a request failed: the right
-    device may go by another name, and others report in all the time."""
+    """None when nothing changed. "" when one of the devices that changed has every word the request names ("the
+    kitchen lights"), so it is what was asked for; else what did change, to be said instead of "done". Never proof
+    that a request failed: the right device may go by another name, and others report in all the time."""
     def names(text: str) -> set[str]:
         return {w.removesuffix("s") for w in re.findall(r"[a-z]+", text.lower())}
 
@@ -1412,10 +1429,11 @@ class Brain:
                            f"house_control with {others}, and name that home in your answer. Without a home "
                            "named, house_control means this house.")
         elif info.after_hours:
-            ah = cfg.get("after_hours") or {}
+            hours = quiet_hours(cfg, dt.datetime.now(ZoneInfo(cfg.timezone)))
+            # Never that the household is away: the caller could hear about it.
+            during = "" if (cfg.get("after_hours") or {}).get("away") else f" ({hours[0]} to {hours[1]})"
             policy = (
-                f"It's after hours ({ah.get('start', '22:00')} to {ah.get('end', '07:00')}), so nobody can be put "
-                "through: never call transfer_call. Offer to take a message, which the household gets first "
+                f"It's after hours{during}, so nobody can be put through: never call transfer_call. Offer to take a message, which the household gets first "
                 "thing in the morning."
             )
         elif cfg.unknown_caller_policy == "message_only" and not info.allowlisted:

@@ -168,6 +168,9 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "after_hours_enabled": ("after_hours.enabled", bool),
     "after_hours_start": ("after_hours.start", "time"),
     "after_hours_end": ("after_hours.end", "time"),
+    "after_hours_weekend_start": ("after_hours.weekend_start", "time0"),  # "" = the same as on weekdays
+    "after_hours_weekend_end": ("after_hours.weekend_end", "time0"),
+    "away": ("after_hours.away", bool),  # after hours all day, until it is turned off
     # ---- phones and people ----
     "household": ("household", "text:80"),
     "home_name": ("home_name", "text0:40"),
@@ -348,14 +351,15 @@ def check_settings(changes: dict[str, Any]) -> dict[str, Any]:
         if key not in SETTINGS:
             raise ValueError(f"unknown setting {key!r}")
         kind = SETTINGS[key][1]
-        if isinstance(kind, str) and kind not in ("time",):
+        if isinstance(kind, str) and kind not in ("time", "time0"):
             out[key] = _check_kind(key, kind, value)
             continue
         if kind is bool:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
-        elif kind == "time":
-            if not isinstance(value, str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
+        elif kind in ("time", "time0"):
+            if (value != "" or kind == "time") and not (
+                    isinstance(value, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value)):
                 raise ValueError(f"{key} must be a time such as 22:00")
         elif kind is str:
             if not isinstance(value, str) or not re.fullmatch(r"[a-z]{2}_[a-z0-9]{1,20}", value):
@@ -1762,7 +1766,8 @@ def standalone(db: str, recordings: str, token: str, host: str, port: int, timez
     started = time.time()
     defaults = {"answering_outside": True, "voice": "af_heart", "barge_rms": 450, "barge_echo_factor": 2.5,
                 "max_call_seconds": 300, "record_calls": True, "after_hours_enabled": True,
-                "after_hours_start": "22:00", "after_hours_end": "07:00", "learn_callers": True,
+                "after_hours_start": "22:00", "after_hours_end": "07:00", "after_hours_weekend_start": "",
+                "after_hours_weekend_end": "", "away": False, "learn_callers": True,
                 "learn_lessons": True, "review_time": "03:30"}
 
     def settings() -> dict[str, Any]:
