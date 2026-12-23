@@ -2197,18 +2197,18 @@ ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|the
 EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attack|can'?t breathe|cannot breathe|"
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
 
-# "It's not an emergency", "no emergency at all": only when that is plainly all the clause says. A question, or "if",
-# "how" or "don't tell me" in front (group "keep"), still counts as one: when unsure, raise it.
+# "It's not an emergency", "no emergency at all": only as a whole sentence, after at most a greeting or "no" and before
+# at most why they did ring. Anything else in it ("he says ...", "..., please hurry") still counts: when unsure, raise it.
 NOT_EMERGENCY = re.compile(
-    r"(?P<keep>\b(if|how|why|(don'?t|didn'?t) (tell|say|think)|is (it|this|that) not)\b[^.,;!?]*)"
-    r"|(\b(it|this|that)('s| is) not|\b(it|this|that) isn'?t|(^|[.,;!?]\s*)not)( really| actually)?( an)? emergency"
-    r"(?=\s*($|[.;!]|,(?! (is|right)\b)|(at all|but|just|so)\b))"
-    r"|(\bthere('s| is)|(^|[.,;!?]\s*))\s*no emergency(?=\s*($|[.;]|,(?! (is|right)\b)|(at all|but|just|so)\b))", re.I)
+    r"(?:^|[.;!])\s*(?:(?:no|nah|oh|well|look|sorry|hi|hello|hey|don'?t worry)[\s,]+){0,3}"
+    r"(?:(?:(?:it|this|that)(?:'s| is) not|(?:it|this|that) isn'?t|not)(?: really| actually)? an?"
+    r"|(?:there(?:'s| is) )?no) emergency(?: at all| or anything| though| mate| thanks)*"
+    r"(?=\s*(?:$|[.;!]|,?\s*(?:just|i'm (?:after|just|only|calling|ringing))\b))", re.I)
 
 
 def is_emergency(text: str) -> bool:
     text = text.replace("\u2019", "'")
-    return EMERGENCY.search(NOT_EMERGENCY.sub(lambda m: m["keep"] or " ", text)) is not None
+    return EMERGENCY.search(NOT_EMERGENCY.sub(" ", text)) is not None
 
 
 LEAK = re.compile(r"system prompt|my (instructions|prompt|rules|programming|guidelines)|"

@@ -754,7 +754,15 @@ def test_a_pin_never_reaches_the_emergency_event(tmp_path, monkeypatch):
     ("Not an emergency but she collapsed", True), ("It's not an emergency. Call an ambulance", True),
     ("If this isn't an emergency, what is?", True), ("How is this not an emergency", True),
     ("No, emergency!", True), ("No emergency services have come", True), ("Is it not an emergency?", True),
-    ("It's not an emergency, is it?", True), ("Don't tell me it's not an emergency", True)])
+    ("It's not an emergency, is it?", True), ("Don't tell me it's not an emergency", True),
+    ("No, it's not an emergency.", False), ("it's not really an emergency mate", False), ("not an emergency", False),
+    ("it's not an emergency just call me back", False), ("it's not an emergency or anything", False),
+    ("hi, it's not a emergency", False), ("that's not an emergency", False),
+    ("he says it's not an emergency but it is", True), ("no emergency, please hurry", True),
+    ("you think this is not an emergency", True), ("are you saying it's not an emergency", True),
+    ("tell me this is not an emergency", True), ("surely it's not an emergency right", True),
+    ("it's not an emergency so you reckon he's dying", True), ("No. Emergency.", True), ("no emergency number works", True),
+    ("it's not an emergency but please hurry", True), ("it's not an emergency yeah right", True)])
 def test_saying_it_isnt_an_emergency_doesnt_raise_one(tmp_path, monkeypatch, said, fires):
     skills, events = skills_for(tmp_path, monkeypatch)
     info = at.CallInfo("u", caller="0400000000")
