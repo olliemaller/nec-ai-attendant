@@ -46,8 +46,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- AVA calls: a message left after an unanswered transfer could be lost. The call comes back on the same channel as a new
-  conversation, and its end-of-call report was taken for a repeat of the first one, so nothing the caller said was kept.
+- AVA calls: a message left after an unanswered transfer could be lost. The call comes back under the same call id, and
+  its end-of-call report was taken for a repeat of the first one, so nothing the caller said was kept.
 - AVA calls: more ways of leaving a message are recognised when the model saved none ("ask Sam to ring me", "give me a
   call", "tell them the parcel is here"). What a caller tells the message Agent is now kept too, unless they only
   wanted to hear messages, had a wrong number, or were turned down as a sales call. The report's `agent` field, if AVA

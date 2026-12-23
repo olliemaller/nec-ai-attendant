@@ -4977,7 +4977,7 @@ class Skills:
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
         self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
         # call id -> (when, AVA's own id of that conversation, transferred): AVA's webhook can come twice
-        self.ended: dict[str, tuple[float, str, bool]] = {}
+        self.ended: dict[str, tuple[float, int, bool]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
 
@@ -5502,18 +5502,20 @@ class Skills:
             task.cancel()
         elif check and self.tap is not None:
             await self.tap.stop(check["listening"])
-        conversation, before = str(body.get("call_id")), self.ended.get(uid)
+        # AVA gives every leg of a call the same id, so only the transcript tells a repeat from a new conversation.
+        report = hash(json.dumps([body.get("call_id"), body.get("transcript")]))
+        before = self.ended.get(uid)
         if info is None:
-            if not uid or (before and before[1] == conversation) or not body.get("transcript"):
+            if not uid or (before and before[1] == report) or not body.get("transcript"):
                 return
             # A call that never came through /ava/route: log it and keep its message like any other. The message
             # Agent after an unanswered transfer is one, on the same channel but as a new conversation.
             info = self.classify(body.get("caller_number"), uid)
-            if before and before[2]:
-                info.agent = self._message_agent()
             self.app.call_started(info)
+        if before and before[2] and not info.agent:
+            info.agent = self._message_agent()
         info.agent = str(body.get("agent") or info.agent)
-        self.ended[uid] = (time.time(), conversation, body.get("outcome") == "transferred")
+        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred")
         if len(self.ended) > 500:
             cutoff = time.time() - 3600
             self.ended = {k: v for k, v in self.ended.items() if v[0] > cutoff}

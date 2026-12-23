@@ -443,16 +443,20 @@ BACK = [{"role": "assistant", "content": "Sorry, they're not answering. Can I ta
         {"role": "user", "content": "Could you ask them to call me back about the fishing trip on Saturday?"}]
 
 
-def kept(tmp_path, monkeypatch, *said, uid="50.1", agent="", first=None, routed=False, reply=""):
+def kept(tmp_path, monkeypatch, *said, uid="50.1", agent="", first=None, routed=False, reply="", refused=False):
+    # AVA gives every leg of a call the same id: its channel's.
     """The messages kept after a call on which the model saved none. first: the outcome of an earlier leg."""
     skills, _ = skills_for(tmp_path, monkeypatch)
     fake_llm(skills, monkeypatch, fail=True)
     if first or routed:
         skills.route("0400000000", uid)
     if first:
-        ended(skills, {"call_id": f"{uid}:a", "caller_number": "0400000000", "outcome": first,
+        ended(skills, {"call_id": uid, "caller_number": "0400000000", "outcome": first,
                        "transcript": [{"role": "user", "content": "Can I speak to Sam please?"}]})
-    body = {"call_id": f"{uid}:b", "caller_number": "0400000000", "outcome": "caller_hangup", "transcript": [
+    if refused:  # a tool the attendant turned down: the call is known by the time it ends
+        res = run(skills.call_tool("take_message", {}, meta(uid, caller="0400000000")))
+        assert not res["ok"], res
+    body = {"call_id": uid, "caller_number": "0400000000", "outcome": "caller_hangup", "transcript": [
         *({"role": "user", "content": t} for t in said), *([{"role": "assistant", "content": reply}] if reply else [])]}
     if agent:
         body["agent"] = agent
@@ -500,6 +504,7 @@ SUBSTANCE = "It's Kim from next door, your sprinkler has been running all night 
 def test_what_someone_tells_the_message_agent_is_kept(tmp_path, monkeypatch):
     assert len(kept(tmp_path / "a", monkeypatch, SUBSTANCE, agent="messages_only")[0]) == 1  # the webhook says so
     assert len(kept(tmp_path / "b", monkeypatch, SUBSTANCE, first="transferred")[0]) == 1  # back from a transfer
+    assert len(kept(tmp_path / "e", monkeypatch, SUBSTANCE, first="transferred", refused=True)[0]) == 1
     assert kept(tmp_path / "c", monkeypatch, SUBSTANCE)[0] == []  # which Agent it was isn't known
     assert kept(tmp_path / "d", monkeypatch, SUBSTANCE, agent="receptionist")[0] == []
 
