@@ -5271,13 +5271,19 @@ class App:
             LOG.info("[%s] test call: message not saved", info.uuid[:8])
             return None
         early = info.kept or {}
+        still = self.still_kept(info) if early else True
+        if still is False:
+            self.unfinished(info)
+            info.message_for = for_person
+            LOG.info("[%s] the kept message was dealt with or removed meanwhile: left as it is", info.uuid[:8])
+            return None
         kept, msg_id = bool(early), early.get("id")
         if record.get("message") != early.get("message"):
             # Saved before anything else can fail.
             kept |= self._append(self.cfg.messages_file, {**record, "updates_earlier": True} if early else record)
             if msg_id is None:
                 msg_id = self._store("message", "message", info.call_id or None, record)
-            else:
+            elif still:
                 self._store("message update", "update_message", msg_id, record)
         self.unfinished(info)  # before the alert: after a restart it must not go out again
         # Neither set up at all is a choice: the event and the notification are the message then.
@@ -5310,9 +5316,23 @@ class App:
     def unfinished(self, info: CallInfo, entry: dict[str, Any] | None = None) -> None:
         """Remembers in the database that a kept message is still to be finished (entry), or that it now is."""
         if info.kept and info.kept["id"] is not None:
-            rest = [u for u in self._store("unfinished", "get_state", "unfinished_messages") or []
-                    if u["kept"]["id"] != info.kept["id"]]
+            now = self._store("unfinished", "get_state", "unfinished_messages")
+            rest = [u for u in (now if isinstance(now, list) else []) if isinstance(u, dict)
+                    and isinstance(u.get("kept"), dict) and u["kept"].get("id") != info.kept["id"]]
             self._store("unfinished", "set_state", "unfinished_messages", rest + ([entry] if entry else []))
+
+    def still_kept(self, info: CallInfo) -> bool | None:
+        """Whether the message kept from this call is still there, unread and as it was: its id may be another one's by
+        now. None when the database can't be read: it is then left as it is, but still announced."""
+        if self.store is None or info.kept["id"] is None:
+            return True
+        try:
+            row = self.store.get_message(info.kept["id"])
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("call log message failed: %s", type(exc).__name__)
+            return None
+        return row is not None and (row["call_id"] or "", row["message"], row["status"]) == (
+            info.call_id, info.kept["message"], "new")
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
         """The message saved earlier on this call, updated in place: no second message, nothing announced again.
@@ -6364,14 +6384,28 @@ class Skills:
 
     def finish_messages(self) -> None:
         """At start: goes on with the messages that were still waiting for the model when the service stopped."""
-        for u in self.app._store("unfinished", "get_state", "unfinished_messages") or []:
-            info = CallInfo(**u["call"], kept=u["kept"])
-            self.app.spawn(self._after_call(info, u["history"], True, u["ended"]))
+        entries, good, like = self.app._store("unfinished", "get_state", "unfinished_messages"), [], CallInfo("")
+        for u in entries if isinstance(entries, list) else [entries] if entries else []:
+            try:
+                info = CallInfo(**u["call"], kept={"id": int(u["kept"]["id"]), "message": str(u["kept"]["message"])})
+                history = [{"role": str(t["role"]), "text": str(t["text"])} for t in u["history"]]
+                ended = float(u["ended"])
+                if any(type(value) is not type(getattr(like, key)) for key, value in u["call"].items()):
+                    raise TypeError
+            except Exception as exc:  # noqa: BLE001 - one that can't be read must not keep the service from starting
+                LOG.warning("dropped an unfinished message that can't be read (%s)", type(exc).__name__)
+                continue
+            if self.app.still_kept(info) is not False:
+                good.append(u)
+                self.app.spawn(self._after_call(info, history, True, ended))
+        if entries:
+            self.app._store("unfinished", "set_state", "unfinished_messages", good)
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
         """Saves the message nobody saved during the call: as the model puts it together from the transcript, or else
         in the caller's own words."""
-        text = self._unconfirmed(info, history)
+        # One already kept is finished whatever the rules say now (the message Agent may have another name).
+        text = info.kept["message"] if info.kept else self._unconfirmed(info, history)
         if not text:
             return
         said = [t["text"] for t in history if t["role"] == "caller"]

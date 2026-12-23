@@ -19,7 +19,8 @@ All notable changes to this project are documented here. The format follows
 
 - A message the AI didn't save during the call is now kept, in the caller's own words, as soon as the call ends. It
   waited for the model, for up to 10 minutes, and a restart in that time lost it. What the model makes of it then takes
-  the place of those words: one message and one alert, also after a restart.
+  the place of those words: one message and one alert, also after a restart. A stop in the seconds between saving it and alerting still loses the
+  alert, not the message.
 - AVA calls: the greeting can now say that calls may be recorded only while they are. `/ava/briefing` returns the
   sentence as `recording_notice`, for `{recording_notice}` in the Agent's greeting in place of a fixed sentence there.
 - A blocked AVA call no longer stays "live" in the call log, and shows why it was refused.

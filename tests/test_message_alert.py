@@ -676,6 +676,119 @@ def test_a_message_survives_the_service_stopping_after_the_call(tmp_path, monkey
     assert [bool(line.get("updates_earlier")) for line in lines] == ([False, True] if model_works else [False])
 
 
+def restart(tmp_path, monkeypatch, meanwhile, left=LEFT):
+    """A call whose message is kept but not finished, then meanwhile(skills), then two restarts: (app, alerts)."""
+    skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts="Sam")
+    app, alerts, nap = skills.app, [], asyncio.sleep
+    app.ha_token = "tok"
+
+    async def notify(phones, payload):
+        alerts.append(payload["message"])
+        return True
+
+    async def chat(*args, **kw):
+        return {"tool_calls": [{"function": {"name": "take_message", "arguments": json.dumps(
+            {"for_person": "Alex", "caller_name": "Kim", "message": "The footy training moved to six."})}}]}
+
+    app._notify_phones = notify
+    monkeypatch.setattr(app.brain, "_chat", chat)
+    monkeypatch.setattr(at.asyncio, "sleep", lambda s: nap(0))
+    monkeypatch.setattr(app, "busy", lambda: 1)
+
+    async def call():
+        skills.route(CALLER, "71.1")
+        if left is not LEFT:
+            skills.calls["71.1"].agent = skills._message_agent()
+        await skills.call_ended({"call_id": "71.1", "caller_number": CALLER, "transcript": left})
+    run(call())
+    assert len(app.store.get_state("unfinished_messages")) == 1 and alerts == []
+    meanwhile(skills)
+    monkeypatch.setattr(app, "busy", lambda: 0)
+
+    async def start():
+        at.Skills(app, "tok").finish_messages()
+        while app.bg:
+            await asyncio.gather(*app.bg)
+    run(start())
+    run(start())
+    return app, alerts
+
+
+def test_a_kept_message_that_was_dealt_with_or_is_gone_is_left_alone(tmp_path, monkeypatch):
+    def read(skills):
+        skills.app.store.set_message_status(skills.app.store.list_messages()[0]["id"], "done")
+
+    app, alerts = restart(tmp_path, monkeypatch, read)
+    [kept] = app.store.list_messages("done")
+    assert kept["message"].startswith("(Not confirmed") and alerts == []
+    assert app.store.get_state("unfinished_messages") == []
+
+
+@pytest.mark.parametrize("call_id, text", [(None, "someone else's"), ("71.1", "their second"), (None, None)])
+def test_a_kept_message_never_lands_on_another_one(tmp_path, monkeypatch, call_id, text):
+    def replace(skills):  # SQLite gives a deleted row's id to the next one
+        store = skills.app.store
+        [old] = store.list_messages()
+        store.db.execute("DELETE FROM messages")
+        assert store.message(call_id, {"message": text or old["message"], "caller_name": "Robin"}) == old["id"]
+
+    app, alerts = restart(tmp_path, monkeypatch, replace)
+    [other] = app.store.list_messages()
+    assert other["caller_name"] == "Robin" and alerts == [] and app.store.get_state("unfinished_messages") == []
+
+
+def test_a_message_read_while_the_model_works_on_it_is_left_alone_too(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    app, info = skills.app, at.CallInfo("71.2", caller=CALLER, call_id="71.2")
+    app.call_started(info)
+    app.keep_words(info, "their words")
+    app.store.set_message_status(info.kept["id"], "done")
+    sent = []
+    app.alert_message = lambda *a: sent.append(a)
+
+    async def save():
+        await app.save_message(info, {"message": "better words", "caller_name": "Kim"})
+    run(save())
+    assert app.store.list_messages("done")[0]["message"] == "their words" and sent == []
+
+
+BAD = [{"kept": {"id": 1}}, {"kept": {"id": 1, "message": "secret"}, "call": {"uuid": "a", "newer": 1}, "history": [],
+                             "ended": 0}, "secret", None,
+       {"kept": {"id": 1, "message": "secret"}, "call": {"uuid": "a", "flags": None}, "history": [], "ended": 0}]
+
+
+def test_unreadable_entries_are_dropped_and_the_others_finished(tmp_path, monkeypatch, caplog):
+    def spoil(skills):
+        store = skills.app.store
+        store.set_state("unfinished_messages", BAD + store.get_state("unfinished_messages"))
+        skills.app.unfinished(at.CallInfo("x", kept={"id": 99, "message": "x"}))  # nor do they trip up a call ending
+
+    app, alerts = restart(tmp_path, monkeypatch, spoil)
+    assert app.store.list_messages()[0]["caller_name"] == "Kim" and len(alerts) == 1
+    assert app.store.get_state("unfinished_messages") == [] and "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("junk", ["text", 5, {"a": 1}, BAD])
+def test_unreadable_entries_never_stop_the_service_from_starting(tmp_path, monkeypatch, junk):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_state("unfinished_messages", junk)
+
+    async def start():
+        skills.finish_messages()
+    run(start())
+    assert skills.app.store.get_state("unfinished_messages") == []
+
+
+def test_a_kept_message_is_announced_even_if_it_wouldnt_be_kept_today(tmp_path, monkeypatch):
+    def rename(skills):
+        skills.cfg["ava_agents"] = {"message_only": "renamed"}
+
+    app, alerts = restart(tmp_path, monkeypatch, rename, left=[
+        {"role": "user", "content": "this is Kim here and the footy boots are ready at the club"}])
+    assert len(alerts) == 1 and len(app.store.list_messages()) == 1
+    assert app.store.get_state("unfinished_messages") == []
+
+
 def test_a_message_waiting_for_the_model_is_kept_even_without_the_database(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch, messages_file=str(tmp_path / "messages.jsonl"))
     skills.app.store = None
@@ -717,6 +830,17 @@ def test_the_summary_lists_refused_callers_once_with_three_digits(tmp_path, monk
         "title": "3 calls refused", "message": "***001: 2 calls, on the block list\nwithheld number: too many calls"}
     run(app.send_blocked_summary())  # nothing new
     assert len(sent) == 2 and "0400" not in str(sent)
+
+
+def test_a_call_cut_off_after_the_summary_is_in_the_next_and_none_is_there_twice(tmp_path, monkeypatch):
+    app, sent = refused_calls(tmp_path, monkeypatch)
+    app.store.call_started("93.1", "0400000300", "outside", False)
+    run(app.send_blocked_summary())
+    app.store.call_ended("93.1", "hangup", flags=["refused_strikes"])
+    app.store.call_ended("90.1", "hangup", flags=["blocked:blocklist"])  # its report came after all
+    run(app.send_blocked_summary())
+    run(app.send_blocked_summary())
+    assert [p["message"] for _, p in sent[1:]] == ["***300: ended for abuse"]
 
 
 def test_a_caller_cut_off_for_abuse_is_in_the_summary_and_a_long_list_is_cut_short(tmp_path, monkeypatch):
@@ -765,14 +889,3 @@ def test_the_summary_time_is_checked():
     cfg = at.load_config(None)
     cfg["blocked_summary"] = "6pm"
     assert any("blocked_summary" in p for p in at.config_problems(cfg))
-def test_a_call_cut_off_after_the_summary_is_in_the_next_and_none_is_there_twice(tmp_path, monkeypatch):
-    app, sent = refused_calls(tmp_path, monkeypatch)
-    app.store.call_started("93.1", "0400000300", "outside", False)
-    run(app.send_blocked_summary())
-    app.store.call_ended("93.1", "hangup", flags=["refused_strikes"])
-    app.store.call_ended("90.1", "hangup", flags=["blocked:blocklist"])  # its report came after all
-    run(app.send_blocked_summary())
-    run(app.send_blocked_summary())
-    assert [p["message"] for _, p in sent[1:]] == ["***300: ended for abuse"]
-
-
