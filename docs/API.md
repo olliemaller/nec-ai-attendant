@@ -132,7 +132,8 @@ All JSON. Times ISO 8601 with offset.
         0.12.1+: voice_two_factor (a list from "house", "messages", "who_is_home"), voice_challenge_rounds (1 to 3),
         voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
         a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s);
-        message_alerts (text, a person in approval_notify or "" = off, the default; see "Message alerts"). A PUT that changes
+        message_alerts (text, a person in approval_notify or "" = off, the default; see "Message alerts").
+        A PUT that changes
         any of these or another voice ID setting (voice_threshold, voice_margin, voice_max_fails, voice_answer_within,
         pin_spoken), other_homes, llm_url or directory logs security event "settings_changed" with the setting names as its action (never the values).
         llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
@@ -179,9 +180,10 @@ event_type `nec_ai_attendant_call` (configurable: ha_event_type), data {"stage":
 "answered|transfer|message|emergency|ended", "call_id","caller","caller_name","mode","target"
 (the extension),"extension","target_name"; message adds "for_person","callback_number","message";
 emergency adds "said"; ended adds "outcome"}. No "transfer" is fired after the caller has hung up.
-On an AVA call, "emergency" is fired at the next tool call after the words. If no tool call showed them, even after an earlier one, one event
-comes from AVA's end-of-call report, before "ended", with "call_over": true (false when the call was put through to
-someone). "said" is empty when a PIN could be in the words: they hold digits, or (on an AVA call) a PIN was asked for.
+On an AVA call, "emergency" is fired at the next tool call after the words. If no tool call showed them,
+even after an earlier one, one event comes from AVA's end-of-call report, before "ended", with
+"call_over": true (false when the call was put through to someone). "said" is empty when a PIN could be
+in the words: they hold digits, or (on an AVA call) a PIN was asked for.
 The `announce` tool fires stage "announce" with "call_id","mode","caller_name","message","where" (a room
 the caller named, or empty): an HA automation speaks "message" on the right speaker.
 
@@ -238,18 +240,20 @@ message_alerts isn't "" and isn't in approval_notify (ignoring case), the dashbo
 
 With message_alerts set, a saved message (never one from a test call) also calls `notify.<service>` for the
 approval_notify phone of the person it's for, or for the person in message_alerts when nobody it names has one:
-`{"title": "Phone message for Alex" | "Phone message" | "Urgent phone message for Alex", "message": "Sam (***000):
-<up to 100 characters>\nPress and hold to block the number.", "data": {"push": {"interruption-level": "time-sensitive"} (urgent only), "actions":
-[{"action": "ATT_BLOCK_<nonce>", "title": "Block number", "destructive": true}] (when it may be blocked)}}`.
-Urgent comes from the caller's own words, not from the model: take_message has no field for it. An update of the
-message sends nothing more unless it has become urgent; that is looked at once more when the call ends.
-In 24 hours: 3 urgent alerts per number and 10 in all (then ordinary ones), and 30 ordinary ones, then one last
-"More phone messages" to the person in message_alerts. All counts are in memory and start again when the engine restarts.
-While any button is out (12 hours each) the engine keeps one WebSocket subscription to
-`mobile_app_notification_action`, as above, and connects again when it drops. An event whose data.action is exactly
-that name adds the number to the "block" list of /api/lists/block, once, and the same phones get "Number blocked" or
-"Number not blocked". PUT /api/lists/block replaces the whole list, so a dashboard page that read it before the tap
-and saves it afterwards takes the number off again: read the list just before saving. The buttons are kept in memory only: after an engine restart they are ignored.
+`{"title": "Phone message for Alex" | "Phone message" | "Urgent phone message for Alex", "message": "Sam
+(***000): <up to 100 characters>\nPress and hold to block the number.", "data": {"push": {"interruption-level":
+"time-sensitive"} (urgent only), "actions": [{"action": "ATT_BLOCK_<nonce>", "title": "Block number",
+"destructive": true}] (when it may be blocked)}}`. Urgent comes from the caller's own words, not from the model:
+take_message has no field for it. An update of the message sends nothing more unless it has become urgent; that
+is looked at once more when the call ends. In 24 hours: 3 urgent alerts per number and 10 from all strangers
+together (then they are ordinary ones), and 30 ordinary ones from strangers, then one last "More phone messages"
+to the person in message_alerts. House phones and allowlisted numbers are outside the two totals. All counts are
+in memory and start again when the engine restarts. While any button is out (12 hours each) the engine keeps one
+WebSocket subscription to `mobile_app_notification_action`, as above, and connects again when it drops. An event
+whose data.action is exactly that name adds the number to the "block" list of /api/lists/block, once, and the
+same phones get "Number blocked" or "Number not blocked". PUT /api/lists/block replaces the whole list, so a
+dashboard page that read it before the tap and saves it afterwards takes the number off again: read the list
+just before saving. The buttons are kept in memory only: after an engine restart they are ignored.
 
 ## Recording
 Asterisk MixMonitor writes /var/spool/asterisk/monitor/attendant/<call_id>.wav; the engine

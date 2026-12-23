@@ -9,15 +9,17 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - **An alert on your phone when a caller leaves a message** (`message_alerts`, off by default). It goes to the phone
-  `approval_notify` has for the person the message is for. A message for anyone, a room or someone without a phone goes
-  only to the person you name in `message_alerts`. It shows the name the caller gave, the last 3 digits of their number and the first 100 characters of the
-  message, with longer numbers taken out. A call with a voice check, or a message put
-  together after the call, is never quoted.
+  `approval_notify` has for the person the message is for. A message for anyone, a room or someone without a phone
+  goes only to the person you name in `message_alerts`. It shows the name the caller gave, the last 3 digits of their
+  number and the first 100 characters of the message, with longer numbers taken out. A call with a voice check, or a
+  message put together after the call, is never quoted.
 - A message is marked urgent when the caller says it is, in their own words. Urgent alerts are time-sensitive, so they
-  can come through a Focus: at most 3 a day from one number and 10 in all, then ordinary ones. Ordinary
-  alerts stop at 30 a day, with one last alert that says more messages are on the dashboard.
-- **Block number** on the alert puts the caller on the dashboard's block list. It works for 12 hours, and isn't offered
-  for withheld or internal numbers, allowlisted ones, or any number a household member was verified from.
+  can come through a Focus: at most 3 a day from one number and 10 from all strangers together, then ordinary ones.
+  Ordinary alerts from strangers stop at 30 a day, with one last alert that says new messages are only on the
+  dashboard.
+- **Block number** on the alert puts the caller on the dashboard's block list. It works for 12 hours, and isn't
+  offered for withheld or internal numbers, allowlisted ones, any number a household member was verified from, or a
+  number on a call with a voice check.
 
 ### Fixed
 
@@ -33,7 +35,8 @@ All notable changes to this project are documented here. The format follows
   it: the caller hears that it couldn't be added.
 - Dates: the nightly review keeps its time when the clocks change (it ran an hour out, and twice when they went back);
   new messages stay in order when the clocks go back; a calendar event that began on an earlier day is read out without
-  its start time; "the weekend" asked on a Sunday means that day, not the next weekend.
+  its start time; "the weekend" asked on a Sunday means that day, and "next weekend" asked on a Saturday
+  means the one a week later.
 
 ## [0.14.2] - 2026-12-23
 

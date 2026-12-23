@@ -221,8 +221,8 @@ calls, `approval_result` waits up to 15 s per call and says "still waiting" unti
 `approval_timeout` passes. `pin_result` also waits for the prompt to end and for the caller to finish typing, often
 20 to 25 s in all. Keep AVA's MCP tool timeout (`timeout_ms`) at 45 s or more, or a correct PIN can go unanswered.
 
-**Message alerts.** With a name in `message_alerts`, each message a caller leaves is also a notification, sent the same way
-and with the same administrator token:
+**Message alerts.** With a name in `message_alerts`, each message a caller leaves is also a notification, sent the
+same way and with the same administrator token:
 
 - **Who gets it:** the person the message is for, on their phone in `approval_notify`. A message for anyone, for a
   room, or for someone without a phone there goes only to the person named in `message_alerts`. If that person's phone
@@ -230,21 +230,26 @@ and with the same administrator token:
   their own phone there still get theirs. Adding someone to that list also turns on phone approval for them.
 - **What it shows:** the name the caller gave, the last 3 digits of their number and the first 100 characters of the
   message. The words are a stranger's and pass through Apple's or Google's notification service, so runs of four or
-  more digits, said or written, become "[number]" (a time stays when it's said as one, "at ten thirty"). On a call where a voice check was started, or when the message was only pieced
-  together after the call, it just says that someone left a message. To hide the text on a locked phone, turn off
-  notification previews for the Home Assistant app.
+  more digits, said or written, become "[number]". That is a best effort: there are always more ways to say a code. On
+  a call where a voice check was started, or when the message was only pieced together after the call, it just says
+  that someone left a message. To hide the text on a locked phone, turn off notification previews for the Home
+  Assistant app.
 - **Urgent:** when the caller says it's urgent or an emergency (and not "it's not urgent"), the alert is
   time-sensitive, never critical. It has to be in their own words: a bare "yes" to "is it urgent?" isn't recognised,
-  and anything unclear is an ordinary alert. One number can cause 3 of those in 24 hours, and all numbers
-  together 10; after that alerts are ordinary.
-  If they only say so after the message is saved, a second, urgent alert follows.
-- **Limit:** 30 ordinary alerts in 24 hours, so a flood of faked numbers can't fill your phone. One last alert, to
-  the person in `message_alerts`, then says that more messages are on the dashboard. Every message is still saved.
+  and anything unclear is an ordinary alert. One number can cause 3 of those in 24 hours, and all strangers together
+  10; after that they count as ordinary alerts. If they only say so after the message is saved, a second, urgent alert
+  follows.
+- **Limit:** 30 ordinary alerts from strangers in 24 hours, so a flood of faked numbers can't fill your phone. One
+  last alert then goes to the person in `message_alerts` and says that new messages are only on the dashboard. Urgent
+  ones still come through until their own 10 are used up; then nothing from a stranger alerts until the 24 hours are up.
+  House phones and allowlisted numbers don't count towards either total and aren't stopped by them. Every message is
+  still saved.
 - **Block number** (press and hold) puts the caller on the dashboard's block list, and a short notification confirms
-  it. No confirmation means the number wasn't blocked. The button works for 12 hours. It isn't there for withheld
-  numbers, numbers of six digits or fewer, house phones, the directory, the allowlist, or a number a household member
-  was verified from (as far back as the call log goes) or is on a call from with a voice check, because caller ID can be faked; this is checked again at the
-  tap. It's also left out when Home Assistant can't tell the attendant about taps.
+  it. No confirmation means the number wasn't blocked. The button works for 12 hours. Caller ID can be faked, so it
+  isn't offered for withheld numbers, numbers of six digits or fewer, house phones, the directory, the allowlist, a
+  number a household member was verified from (as far back as the call log goes), or a number that is on a call with a
+  voice check at that moment. All of this is checked again at the tap. It's also left out when Home Assistant can't
+  tell the attendant about taps.
 - **After a restart of the attendant** the buttons on older alerts do nothing: use the dashboard. While Home Assistant
   restarts, taps are lost too; the attendant connects again within about 30 seconds and the buttons work again.
 - If Home Assistant doesn't answer, that alert is lost, but the message is saved as always.
