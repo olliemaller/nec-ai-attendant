@@ -3792,6 +3792,9 @@ class App:
         self.test_finished = asyncio.Event()
         self.store: Any = None
         self.learning: Any = None
+        # Token files named in the config file itself, which only root can write (before the dashboard's settings).
+        self.config_tokens = {str(h["key"]): str(h["ha_token_file"]) for h in cfg.get("other_homes") or []
+                              if isinstance(h, dict) and h.get("key") and h.get("ha_token_file")}
         self.stock_cache: dict[str, tuple[float, str]] = {}  # ticker -> (when, spoken price): kept five minutes
         if cfg.get("db_file"):
             from attendant_store import Learning, Store
@@ -3958,6 +3961,10 @@ class App:
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
         if voices is not None and changes["voice"] not in voices:
             raise ValueError(f"voice must be one of: {', '.join(sorted(voices))}")
+        if hasattr(self, "homes"):  # at start-up a home with a refused token file is only off (load_homes)
+            for home in changes.get("other_homes") or []:
+                if self.home_token_path(home) is None:
+                    raise ValueError(f"other_homes: {home['key']}'s token file must be in {self.home_token_dir()}")
         for key, value in changes.items():
             if key in SETTINGS:
                 cfg_key = SETTINGS[key][0]
@@ -4236,13 +4243,14 @@ class App:
         """Other homes whose token file exists (a home without one stays off), and the house tool to match."""
         self.homes: dict[str, dict[str, Any]] = {}
         for home in self.cfg.get("other_homes") or []:
-            path = Path(str(home.get("ha_token_file") or self.home_token_dir() / f"{home['key']}.token"))
+            path = self.home_token_path(home)
             try:
-                token = path.read_text().strip() if path.is_file() else ""
+                token = path.read_text().strip() if path is not None and path.is_file() else ""
             except OSError:
                 token = ""
             if not token:
-                LOG.warning("no Home Assistant token for %s at %s: that home is off", home.get("name"), path)
+                LOG.warning("no Home Assistant token for %s at %s: that home is off", home.get("name"),
+                            path or f"an allowed place (it must be in {self.home_token_dir()})")
                 continue
             self.homes[str(home["key"])] = {**home, "token": token}
         if self.homes:
@@ -4252,12 +4260,26 @@ class App:
     def home_token_dir(self) -> Path:
         return Path(self.cfg.get("db_file") or "/var/lib/nec-ai-attendant/attendant.db").parent / "homes"
 
+    def in_token_dir(self, path: Path) -> bool:
+        return path.resolve().parent == self.home_token_dir().resolve()  # resolved: "..", and links inside it
+
+    def home_token_path(self, home: dict[str, Any]) -> Path | None:
+        """Where another home's token is, or None when it may not be read: a path from the dashboard must be in the
+        tokens folder, or the API could have any file the engine can read sent to an address it chose."""
+        given = str(home.get("ha_token_file") or "")
+        if not given or given.startswith("/var/lib/nec-ai-attendant/homes/"):
+            given = str(self.home_token_dir() / f"{home['key']}.token")
+        path = Path(given)
+        return path if self.in_token_dir(path) or given == self.config_tokens.get(str(home["key"])) else None
+
     def set_home_token(self, key: str, token: str | None) -> None:
         """Stores (or with None removes) another home's Home Assistant token, readable by the engine only."""
         homes = {str(h.get("key")): h for h in self.cfg.get("other_homes") or []}
         if key not in homes:
             raise KeyError(key)
-        path = Path(str(homes[key].get("ha_token_file") or self.home_token_dir() / f"{key}.token"))
+        path = self.home_token_path(homes[key])
+        if path is None or not self.in_token_dir(path):
+            raise ValueError("this home's token file is set in the config file: change it there")
         if token is None:
             path.unlink(missing_ok=True)
         else:

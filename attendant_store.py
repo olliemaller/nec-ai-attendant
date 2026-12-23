@@ -208,7 +208,7 @@ RESTART_SETTINGS = {"whisper_model"}
 # Changing one of these from the dashboard is itself a security event (kind "settings_changed").
 SECURITY_SETTINGS = ("voice_two_factor", "approval_notify", "approval_required", "approval_timeout",
                      "voice_challenge_rounds", "voice_answer_start_within", "voice_threshold", "voice_margin",
-                     "voice_max_fails", "voice_answer_within", "pin_spoken")
+                     "voice_max_fails", "voice_answer_within", "pin_spoken", "other_homes", "llm_url", "directory")
 TWO_FACTOR_ACTIONS = ("house", "messages", "who_is_home")
 NOTIFY_RE = re.compile(r"(notify\.)?([a-z0-9_]{1,80})")
 SECURITY_KINDS = ("voice_failed", "pin_failed", "lockout", "pin_fallback", "house_control", "approval_denied",

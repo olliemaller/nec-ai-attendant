@@ -7,6 +7,8 @@ import pytest
 
 import attendant as at
 import voiceid as vid
+from attendant_store import check_settings
+from test_security_api import H, run_api
 from test_skills import FakeTap, PairStt, asks, ended, fake_llm, meta, run, skills_for, voice_ready
 from test_voice import ME, SOMEONE_ELSE, Script, enrol_alex, make_voice_app, session_for
 
@@ -457,3 +459,65 @@ def test_what_someone_tells_the_message_agent_is_kept(tmp_path, monkeypatch):
     assert len(kept(tmp_path / "b", monkeypatch, SUBSTANCE, first="transferred")[0]) == 1  # back from a transfer
     assert kept(tmp_path / "c", monkeypatch, SUBSTANCE)[0] == []  # which Agent it was isn't known
     assert kept(tmp_path / "d", monkeypatch, SUBSTANCE, agent="receptionist")[0] == []
+
+
+# ---- settings from the dashboard ----------------------------------------------------------------------------------------
+def beach(path="", url="http://192.0.2.7"):
+    return {"key": "beach", "name": "the beach house", "ha_url": url, **({"ha_token_file": str(path)} if path else {})}
+
+
+def test_the_api_cant_point_a_home_at_another_file(tmp_path):
+    secret = tmp_path / "other.token"
+    secret.write_text("x" * 40 + "\n")
+    app = make_voice_app(tmp_path)
+    folder = app.home_token_dir()
+    folder.mkdir()
+    (folder / "link.token").symlink_to(secret)
+    for path in (secret, folder / "link.token", folder / ".." / "other.token"):
+        with pytest.raises(ValueError):
+            app.apply_settings(check_settings({"other_homes": [beach(path)]}))
+        assert app.homes == {} and not app.cfg.get("other_homes")  # nothing changed
+        app.store.save_settings({"other_homes": [beach(path)]})  # saved by an older version
+        app = make_voice_app(tmp_path)
+        assert app.homes == {}
+        for token in ("y" * 40, None):
+            with pytest.raises(ValueError):
+                app.set_home_token("beach", token)
+        assert secret.read_text() == "x" * 40 + "\n"
+        app.store.db.execute("DELETE FROM settings")
+        app = make_voice_app(tmp_path)
+    app.apply_settings(check_settings({"other_homes": [beach()]}))
+    app.set_home_token("beach", "y" * 40)
+    assert app.homes["beach"]["token"] == "y" * 40 and (folder / "beach.token").is_file()
+
+
+def test_a_token_file_named_in_the_config_file_still_works(tmp_path):
+    chosen = tmp_path / "chosen.token"
+    chosen.write_text("x" * 40)
+    app = make_voice_app(tmp_path, other_homes=[beach(chosen)])
+    assert "beach" in app.homes  # only root writes the config file
+    app.apply_settings(check_settings({"other_homes": [beach(chosen, "http://192.0.2.8")]}))
+    assert app.homes["beach"]["ha_url"] == "http://192.0.2.8"
+    for token in ("y" * 40, None):
+        with pytest.raises(ValueError):
+            app.set_home_token("beach", token)
+    assert chosen.read_text() == "x" * 40
+
+
+def test_changing_homes_the_model_or_the_directory_is_a_security_event(tmp_path):
+    app = make_voice_app(tmp_path)
+
+    async def go(c):
+        for change in ({"other_homes": [beach()]}, {"llm_url": "http://192.0.2.9/v1"},
+                       {"directory": {"103": "Alex", "104": "Kim"}}):
+            assert (await c.put("/api/settings", json=change, headers=H)).status == 200
+            assert (await c.put("/api/settings", json=change, headers=H)).status == 200  # the same again: no event
+        return await (await c.get("/api/v1/security", headers=H)).json()
+
+    seen = []
+
+    async def wrapped(c):
+        seen.extend(await go(c))
+
+    run_api(app, wrapped)
+    assert [e["action"] for e in seen] == ["directory", "llm_url", "other_homes"]

@@ -126,13 +126,13 @@ All JSON. Times ISO 8601 with offset.
         household, home_name, directory {"103": "Alex", ...}, operator_ext, internal_requires_directory,
         greeting, after_hours_greeting, recording_notice, pronunciations {"Word": "phonemes"},
         other_homes [{key, name, ha_url, agent_id?, announce_script?, announce_stages?}] (tokens are never
-        part of settings), voice_threshold, voice_max_fails, voice_enrol_minutes, voice_enrol_dial,
+        part of settings; an ha_token_file outside the engine's homes folder is refused), voice_threshold, voice_max_fails, voice_enrol_minutes, voice_enrol_dial,
         voice_margin, voice_answer_within, pin_spoken,
         0.12.1+: voice_two_factor (a list from "house", "messages", "who_is_home"), voice_challenge_rounds (1 to 3),
         voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
         a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s). A PUT that changes
         any of these or another voice ID setting (voice_threshold, voice_margin, voice_max_fails, voice_answer_within,
-        pin_spoken) logs security event "settings_changed" with the setting names as its action (never the values).
+        pin_spoken), other_homes, llm_url or directory logs security event "settings_changed" with the setting names as its action (never the values).
         llm_url, llm_model, llm_slot, whisper_model (one of a fixed list; needs a restart), tts_speed,
         retention_days. Saved settings live in the engine's database and override the config file.
 - GET  /api/status also has "restart_needed": [setting names that wait for a restart] and "updater": bool.

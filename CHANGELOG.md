@@ -32,6 +32,10 @@ All notable changes to this project are documented here. The format follows
   message, and its text could be taken for an instruction while the model held the house tools. Each one is read with
   who it is from, when, and their number; long or many messages come in parts ("Say next to hear more"). The
   `read_messages` result keeps its `messages` list, now with only the times.
+- Another home's token file set through the API must now be in the engine's own `homes` folder (links are followed
+  first). It could name any file the engine can read, which was then sent to that home's address, overwritten or
+  deleted. A path in the config file still works, but its token can only be changed there.
+- Changing `other_homes`, `llm_url` or `directory` in the dashboard is now a `settings_changed` security event.
 
 ### Fixed
 
