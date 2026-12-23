@@ -192,7 +192,9 @@ def test_a_started_voice_check_is_remembered(tmp_path):
     (["see if he can call me urgently"], True), (["can you check if Sam is there it's urgent"], True),
     (["we've had an emergency"], True), (["there's been an emergency"], True),
     (["it's not a sales call it's urgent"], True), (["I was wondering if he could call me urgently"], True),
-    (["I can't wait because it's urgent"], True), (["I can't reach him and I need him urgently"], True)])
+    (["I can't wait because it's urgent"], True), (["I can't reach him and I need him urgently"], True),
+    (["he reckons it's urgent but it isn't"], False), (["urgent? nah"], False), (["it used to be urgent"], False),
+    (["he hasn't rung me back I need to speak to him urgently"], True), (["I don't think I need him urgently"], False)])
 def test_urgent_is_what_the_caller_said(said, urgent):
     assert at.says_urgent(said) is urgent
 

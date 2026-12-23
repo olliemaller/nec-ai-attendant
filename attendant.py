@@ -2120,16 +2120,17 @@ def phone_number(raw: Any) -> str:
 URGENT = re.compile(
     r"\burgent(ly)?\b(?! care\b)|\b(it'?s|is|'s|have|had|got|been) an? (\w+ )?emergency\b"
     r"(?=\s*($|(and|so|at|in|with|here|now|right|please|because|i|he|she|we|they|my|can|could)\b))", re.I)
-# ... and turned down: a negative anywhere before the word, "if it's", "is it", or "was".
+# ... and turned down: a negative anywhere before the word, "if it's", "is it" or "was", or taken back ("... but it isn't", "urgent? nah").
 NOT_URGENT = re.compile(
     r"(\b(not|no|non|nothing|never|hardly|less|doubt)\b|n't\b).*\b(urgent|emergency)"
     r"|\b(if|whether|unless|when)\s+((it|this|that|anything|something)\b.{0,20})?\burgent"
     r"|\b(if|when|unless)\b.*\bemergency"
-    r"|\b(is (it|this|that)|was|were)\s+((an?|so|very|really|that)\s+)?(urgent|emergency)", re.I)
+    r"|\b(is (it|this|that)|was|were|used to be)\s+((an?|so|very|really|that)\s+)?(urgent|emergency)"
+    r"|\burgent\?\s*(no|nah|nope|not really)\b|^\s*(it|this|that)( isn'?t|('s| is) not)( really)?\s*$", re.I)
 # Speech has few full stops: "it's" starts a new statement, unless the word before carries on into it.
 STATEMENT = re.compile(r"(\b(?:that|like|if|whether|unless|when|say|said|think|believe|reckon|sure|doubt|not because)"
                        r"\s+)?"
-                       r"\b(?:(?:it|that|there)'s|(?:it|this) is|and (?=i\b|we\b|please\b))", re.I)
+                       r"\b(?:(?:it|that|there)'s|(?:it|this) is|i need|and (?=i\b|we\b|please\b))", re.I)
 
 
 def says_urgent(heard: list[str]) -> bool:
@@ -2137,7 +2138,7 @@ def says_urgent(heard: list[str]) -> bool:
     field and guesses a required one. The last thing they said about it counts; when in doubt it's an ordinary alert."""
     urgent = False
     text = STATEMENT.sub(lambda m: m[0] if m[1] else f"\n{m[0]}", "\n".join(heard).replace("\u2019", "'"))
-    for statement in re.split(r"[.,;:!?\n]|\bbut\b", text):
+    for statement in re.split(r"[.,;:!\n]|\?(?!\s*(?:no|nah|nope|not)\b)|\bbut\b", text):
         if NOT_URGENT.search(statement):
             urgent = False
         elif URGENT.search(statement):
