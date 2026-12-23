@@ -29,6 +29,11 @@ delayed share prices (only the ticker is sent).
 - **Puts people through** only to house extensions in your directory, and asks unknown callers
   their name first.
 - **Takes messages** with a callback number, stored in SQLite and sent to Home Assistant.
+- **Reads them back by phone** to the household member they're for, once the checks have passed. They can ask for
+  "older messages", "messages from yesterday" (or "from Monday", "from Monday to Wednesday") or "messages from
+  Jordan", and say "mark that as heard", "mark the one from Jordan as heard" or "mark them all as heard". That is the
+  same as marking it done in the dashboard, and only works for a message that was read out to the end. "Delete that"
+  marks it as heard too: nothing is deleted by phone. Anything less clear marks nothing, and the caller is told so.
 - **Quiet hours:** messages only overnight, except for numbers you always put through.
 - **Call recording** through Asterisk MixMonitor, with automatic deletion after 90 days.
 - **Ignores tones, TV and its own echo**, and can be interrupted mid-sentence.
@@ -99,7 +104,10 @@ and none of it can change what a caller is allowed to do:
 - **Caller notes.** After an outside call, a short note against the caller's number from what they
   said (who they are, what they called about). The next call from that number gets it as
   background only: caller ID can be faked, so the allowlist, voice ID and PINs still decide.
-  Anything that reads like an instruction is dropped. Edit or forget notes in the dashboard.
+  Any sentence with digits in it, or that reads like an instruction, is dropped, and the attendant is told never to tell
+  a caller what the note says. Edit or forget notes in the dashboard. AVA calls get a note too, but not a call with a
+  voice check or a PIN, since the words could hold either, and not when other calls keep the line busy for 10 minutes
+  afterwards: a note never starts during a call, though a call can come in while one is being written. For AVA to know the note on the next call, look up `/ava/briefing` before the call and put its `note` in the Agent's prompt (see below).
 - **How each number sounds.** Its speaking level, the echo of the attendant's own voice and its
   delay, the line noise and how long the caller pauses mid-sentence, so barge-in and
   end-of-speech start already tuned.
@@ -190,8 +198,10 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   Add `&switches=1` to make AVA calls follow the dashboard's switches. Your dialplan must then handle two more
   answers: `house` (answering outside calls is off: ring the house phones) and `:record` after the Agent's name
   (recording is on: start MixMonitor). Without it, AVA answers whatever the switches say.
-- `GET /ava/briefing?uid=`: `{"briefing": "..."}`, today's weather, calendar and new-message count for a
-  house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a greeting.
+- `GET /ava/briefing?uid=`: `{"briefing": "...", "note": "..."}`. `briefing` is today's weather, calendar and
+  new-message count for a house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a
+  greeting. `note` is what earlier calls from an outside number suggest about the caller (empty without one): only for
+  the prompt, at its end, never for a greeting, because caller ID can be faked.
 - `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,
   `shopping_list`, voice and PIN checks, `approval_result` when `approval_notify` is set), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up

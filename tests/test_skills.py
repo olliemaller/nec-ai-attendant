@@ -20,6 +20,7 @@ def skills_for(tmp_path, monkeypatch, **over):
     cfg["calls_file"] = str(tmp_path / "c.jsonl")
     cfg["recordings_dir"] = str(tmp_path / "rec")
     cfg["skills_peers"] = ["127.0.0.1"]
+    cfg["learn_callers"] = False  # a note after each call would ask a model
     cfg["voice_challenge_rounds"] = 1  # the older tests script one round; the 0.12 tests set 2
     cfg.update(over)
     app = at.App(cfg, load_models=False)
@@ -316,7 +317,7 @@ def test_pin_then_messages_and_cleanup_on_hangup(tmp_path, monkeypatch):
     voice_ready(skills, monkeypatch, [(True, True)])
     import voiceid
     monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
-    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": "ring me"}])
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"id": 1, "from": "Sam", "message": "ring me"}])
     skills.tap = FakeTap((b"\0\0" * 800, 0.9), "1357", "2468")
     skills.route("0491570156", "10.1")
     m = meta("10.1", "It's Alex, read my messages please.")
@@ -380,7 +381,7 @@ def test_an_allowlisted_number_gives_the_pin_then_still_needs_the_voice(tmp_path
     skills.app.store.set_numbers("allow", ["0491570100"])
     skills.route("0491570100", "19.1")
     voice_ready(skills, monkeypatch, [(True, True)])
-    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": "ring me"}])
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"id": 1, "from": "Sam", "message": "ring me"}])
     skills.tap = FakeTap("2468", (b"\0\0" * 800, 0.9))
     m = meta("19.1", "It's Alex, read my messages please.", caller="0491570100")
     asked = run(skills.call_tool("verify_caller", {"person": "Alex"}, m))
@@ -416,7 +417,7 @@ def test_ava_asking_again_gets_the_running_check(tmp_path, monkeypatch):
     voice_ready(skills, monkeypatch, [(True, True)])
     import voiceid
     monkeypatch.setattr(voiceid, "check_pin", lambda pin, stored: pin == "2468")
-    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": "ring me"}])
+    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"id": 1, "from": "Sam", "message": "ring me"}])
     skills.tap = FakeTap((b"\0\0" * 800, 0.9), "2468")
     skills.route("0400000000", "17.1")
     m = meta("17.1", "It's Alex, read my messages please.", caller="0400000000")
@@ -1324,7 +1325,8 @@ def asks(tmp_path, monkeypatch, uid, number="0400000000", verdicts=((True, True)
     voice_ready(skills, monkeypatch, list(verdicts))
     monkeypatch.setattr(skills.app.store, "pin_hash", lambda person: "hash")
     monkeypatch.setattr("voiceid.check_pin", lambda pin, stored: pin == "2468")
-    monkeypatch.setattr(skills.app, "messages_for", lambda person: [{"from": "Sam", "message": f"for {person}"}])
+    monkeypatch.setattr(skills.app, "messages_for",
+                        lambda person: [{"id": 1, "from": "Sam", "message": f"for {person}"}])
     skills.tap = FakeTap(*answers)
     return skills, lambda name, args=None: run(skills.call_tool(name, args or {}, meta(uid, caller=number)))
 
