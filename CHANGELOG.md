@@ -14,6 +14,14 @@ All notable changes to this project are documented here. The format follows
   they have one, and their phone's approval if that is set up. One passed round used to be enough.
 - A PIN counts only for the person it belongs to. Checking someone else on the same call, or a handover, no longer
   carries it over to them.
+- AVA calls: a wrong first PIN from an allowlisted number now ends the check for that call, as a failed voice check
+  does. The caller could simply start again.
+- AVA calls: two PIN results asked for at once now act once. They could count a wrong PIN twice, or run a house
+  request or phone approval twice.
+- A PIN entry is never cut at six digits: without the hash key it is taken whole after a 2 second pause, so a longer
+  wrong entry stays wrong.
+- Hanging up during PIN entry, or typing nothing, no longer counts towards the lockout. A near-miss voice that the
+  person's PIN then confirmed counts towards the daily limit only, not the hourly one.
 
 ## [0.13.11] - 2026-12-22
 

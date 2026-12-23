@@ -1269,10 +1269,9 @@ def test_a_request_does_not_outlive_its_failed_check(tmp_path, monkeypatch):
     skills, tool = asks(tmp_path, monkeypatch, "31.7", answers=["1357", "2468", (b"\1\0" * 800, 0.9)])
     tool("read_messages")
     assert tool("pin_result")["speak"] == at.WRONG_PIN
-    tool("verify_caller", {"person": "Alex"})  # they want something else now
-    tool("pin_result")
-    passed = tool("voice_result")
-    assert passed["ok"] and "messages" not in passed and skills.calls["31.7"].voice_person == "Alex"
+    assert not skills.calls["31.7"].read_after
+    again = tool("verify_caller", {"person": "Alex"})  # a wrong first PIN is final for the call
+    assert again["speak"] == at.NOT_CONFIRMED and "messages" not in again and not skills.checks
 
 
 def test_a_house_request_is_checked_but_never_kept(tmp_path, monkeypatch):

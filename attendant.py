@@ -3116,11 +3116,13 @@ class CallSession:
                        (" Or say it one digit at a time." if spoken else ""), barge=False)
         self._fresh_input()
         self.digits.clear()
-        pin, loop = "", asyncio.get_running_loop()
-        deadline = loop.time() + 15
+        pin, before, loop = "", "", asyncio.get_running_loop()
+        deadline = last = loop.time() + 15
         while loop.time() < deadline:
             typed = "".join(self.digits)
-            if "#" in typed or (len(re.sub(r"\D", "", typed)) >= 6):
+            if typed != before:
+                before, last = typed, loop.time()
+            if "#" in typed or (len(re.sub(r"\D", "", typed)) >= 6 and loop.time() - last > PIN_PAUSE_S):
                 pin = re.sub(r"\D", "", typed.split("#")[0])
                 break
             utt = await self.listen(1.0)
@@ -3136,7 +3138,7 @@ class CallSession:
                               ("no PIN given" if not pin else "wrong PIN"))
         LOG.info("[%s] PIN check %s: %s", info.uuid[:8], person, "pass" if passed else "fail")
         if not passed:
-            check_failed(self.app, info, person, "pin", then)
+            pin_failed(self.app, info, person, pin, then)
             locked = voice.locked(person, "pin")
             return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
                     ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
@@ -3321,6 +3323,7 @@ class CallSession:
 # People pause while repeating a challenge ("pink koala ... eight nine two seven"): don't end their answer
 # at the first gap, as an ordinary turn would.
 CHALLENGE_PAUSE_S = 1.5
+PIN_PAUSE_S = 2.0  # six or more digits without the hash key: this long after the last one, that's the whole entry
 CHALLENGE_SPEED = 0.75  # the challenge words, slower than normal speech (the dashboard's lowest speed is 0.7)
 VOICE_BROKEN = "the voice check isn't working right now. Offer to take a message instead."
 
@@ -3560,12 +3563,20 @@ def security_alert(app: Any, info: CallInfo, kind: str, person: str, action: str
 NOTHING_HEARD = "nothing heard"  # attendant_store.failed_checks_since leaves these out of the lockout count
 
 
+def pin_failed(app: Any, info: CallInfo, person: str, pin: str, action: str) -> None:
+    """A failed PIN entry. Nothing typed is still an alert, but it's no guess, so it can't start a lockout."""
+    if pin:
+        check_failed(app, info, person, "pin", action)
+    else:
+        security_alert(app, info, "pin_failed", person, action)
+
+
 def check_failed(app: Any, info: CallInfo, person: str, kind: str, action: str = "") -> None:
     """After a failed voice or PIN check is logged: alert a wrong PIN, and the failure that starts a lockout."""
     if kind == "pin":
         security_alert(app, info, "pin_failed", person, action)
     now, store = time.time(), app.store
-    if (store.failed_checks_since(person, kind, now - 3600) == int(app.cfg.voice_max_fails)
+    if (store.failed_checks_since(person, kind, now - 3600, confirmed=False) == int(app.cfg.voice_max_fails)
             or store.failed_checks_since(person, kind, now - 86400) == int(app.cfg.voice_daily_max_fails)):
         security_alert(app, info, "lockout", person, kind)
 
@@ -3605,7 +3616,7 @@ class VoiceControl:
 
     def locked(self, person: str, kind: str) -> bool:
         now, store = time.time(), self.store
-        return (store.failed_checks_since(person, kind, now - 3600) >= int(self.cfg.voice_max_fails)
+        return (store.failed_checks_since(person, kind, now - 3600, confirmed=False) >= int(self.cfg.voice_max_fails)
                 or store.failed_checks_since(person, kind, now - 86400) >= int(self.cfg.voice_daily_max_fails))
 
     async def embed(self, pcm: bytes) -> Any:
@@ -5021,7 +5032,7 @@ class Skills:
                 result = self.approval_start(info, dict(info.pending_args))
             info.pending = ""
         if ("voice_failed" in info.flags and not info.voice_person and name != "take_message"
-                and not result.get("ok")):
+                and not result.get("ok") and result.get("speak") != WRONG_PIN):
             # Said word for word: a small model keeps asking for the check again when the caller insists who they are.
             result = {**result, "speak": NOT_CONFIRMED, "say": NOT_CONFIRMED}
         self.app.log_turn(info, "tool", "", tool=name, args=args, result=result)
@@ -5170,6 +5181,7 @@ class Skills:
         voice = self.app.voice
         if words_ok and not late and info.pin_ok and info.verified_by != "pin":
             # The PIN came first (allowlisted number): it stands in for the near miss without being asked again.
+            self.app.store.near_miss_confirmed(info.call_id, person)
             security_alert(self.app, info, "pin_fallback", person, "verify")
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
         if (words_ok and not late and info.verified_by != "pin" and voice is not None and voice.has_pin(person)
@@ -5190,18 +5202,32 @@ class Skills:
         except Exception as exc:  # noqa: BLE001
             LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
             return {"ok": False, "error": "PIN entry isn't working right now: try again later"}
-        self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening}
+        self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening,
+                                     "lock": asyncio.Lock()}
         return {"ok": True, "speak": "Please type your PIN on the keypad, then the hash key.",
                 "say": "Please type your PIN on the keypad, then the hash key.",
                 "next": "Say exactly that to the caller, then call pin_result."}
 
     async def pin_result(self, info: CallInfo) -> dict[str, Any]:
-        from voiceid import check_pin
-
         check = self.checks.get(info.call_id)
         if not check or check["kind"] != "pin":
             return {"ok": False, "error": "no PIN is being asked for: call read_messages or house_control first"}
+        async with check["lock"]:  # as in voice_result: AVA can ask twice, and one PIN must act (and count) once
+            if self.checks.get(info.call_id) is check:
+                check.pop("result", None)
+                try:
+                    check["result"] = await self._pin_answer(info, check)
+                finally:
+                    if check.get("done") and self.checks.get(info.call_id) is check:
+                        del self.checks[info.call_id]
+        return check.get("result") or {"ok": False, "error": "PIN entry isn't working right now: try again later"}
+
+    async def _pin_answer(self, info: CallInfo, check: dict[str, Any]) -> dict[str, Any]:
+        from voiceid import check_pin
+
         pin = await check["listening"].pin(check["since"])
+        if self.checks.get(info.call_id) is not check:  # they hung up while typing: not a wrong PIN
+            return {"ok": False, "error": "the call ended"}
         if pin == "not_said":
             return {"ok": False, "error": "ask the caller to type their PIN first, then call pin_result"}
         then = check["then"]
@@ -5209,7 +5235,7 @@ class Skills:
         first = then.get("then") == "voice"  # an allowlisted number: the PIN first, then the voice check
         person = str(then.get("person") or "") if verify or first else info.voice_person
         if person and self.app.voice.locked(person, "pin"):  # tries used up (on another call) since pin_start
-            self.checks.pop(info.call_id, None)
+            check["done"] = True
             await self.tap.stop(check["listening"])
             return {"ok": False, "error": "there have been too many PIN tries: don't check it now. "
                                           "Don't read messages or control anything."}
@@ -5224,15 +5250,16 @@ class Skills:
             LOG.info("[ava %s] PIN check %s: too few digits, asking again", info.call_id, person)
             line = "I didn't get all of that. Please type your PIN again, then the hash key."
             return {"ok": True, "speak": line, "say": line, "next": "Say exactly that to the caller, then call pin_result."}
-        self.checks.pop(info.call_id, None)
+        check["done"] = True
         await self.tap.stop(check["listening"])
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
                               ("no PIN given" if not pin else "wrong PIN"))
         LOG.info("[ava %s] PIN check %s: %s (digits %s, hash %s)", info.call_id, person, "pass" if passed else "fail",
                  "none" if not n else "4 to 6" if 4 <= n <= 6 else "too few" if n < 4 else "too many", "#" in typed)
         if not passed:
-            check_failed(self.app, info, person, "pin", "verify" if verify or first else str(then.get("then") or "house"))
+            pin_failed(self.app, info, person, pin, "verify" if verify or first else str(then.get("then") or "house"))
             if first:
+                info.flags.append("voice_failed")  # that was this call's check: no second go at the PIN
                 return {"ok": False, "speak": WRONG_PIN, "say": WRONG_PIN,
                         "error": "the PIN was wrong, so you can't confirm the caller is " + person +
                         ". Don't read messages or control anything; offer to take a message or put them through."}
@@ -5254,6 +5281,7 @@ class Skills:
         if verify:
             self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages
             self.passes.pop((info.call_id, person), None)
+            self.app.store.near_miss_confirmed(info.call_id, person)
             security_alert(self.app, info, "pin_fallback", person, "verify")
             # never learn here: this voice failed the check, and learning it would let a PIN holder retrain it
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
@@ -5574,14 +5602,16 @@ class Listening:
             await asyncio.sleep(0.1)
 
     async def pin(self, since: float) -> str:
-        """Digits typed after the prompt up to #, '' for none within 15 s, 'not_said' when AVA hasn't asked."""
+        """Digits typed after the prompt up to # (or, from the longest PIN's six on, a pause), '' for none within
+        15 s, 'not_said' when AVA hasn't asked. Never cut: a longer entry must stay wrong."""
         prompt_end = await self._after_prompt(since)
         if prompt_end is None:
             return "not_said"
         deadline = prompt_end + 15
         while time.monotonic() < deadline:
-            typed = "".join(d for t, d in self.digits if t >= since)
-            if "#" in typed or len(re.sub(r"\D", "", typed)) >= 6:
+            keys = [(t, d) for t, d in self.digits if t >= since]
+            typed = "".join(d for _, d in keys)
+            if "#" in typed or (len(re.sub(r"\D", "", typed)) >= 6 and time.monotonic() - keys[-1][0] > PIN_PAUSE_S):
                 return re.sub(r"\D", "", typed.split("#")[0])
             await asyncio.sleep(0.1)
         return ""

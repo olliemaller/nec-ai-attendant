@@ -625,12 +625,21 @@ class Store:
         return [{"id": r[0], "time": r[1], "call_id": r[2], "person": r[3], "kind": r[4], "score": r[5],
                  "passed": bool(r[6]), "detail": r[7], "round": r[8], "verified_by": r[9]} for r in rows]
 
-    def failed_checks_since(self, person: str, kind: str, since_epoch: float) -> int:
+    def near_miss_confirmed(self, call_id: str, person: str) -> None:
+        """This call's last failed voice check was them after all: their PIN confirmed it."""
+        self.db.execute("UPDATE voice_checks SET detail = detail || ', PIN ok' WHERE id = (SELECT MAX(id) FROM "
+                        "voice_checks WHERE call_id = ? AND person = ? AND kind = 'voice' AND passed = 0)",
+                        (call_id, person))
+
+    def failed_checks_since(self, person: str, kind: str, since_epoch: float, confirmed: bool = True) -> int:
+        """confirmed: also count near misses the PIN confirmed. The daily limit does, so that a stolen PIN can't buy
+        endless tries at the voice."""
         # An unlock from the dashboard starts the count again after the last check it saw (0.12.1).
         after = int((self.get_state("unlocked") or {}).get(f"{person}/{kind}", 0))
         # By epoch: local-time text sorts wrongly across a daylight-saving change. Older rows only have the text.
         return self.db.execute("SELECT COUNT(*) FROM voice_checks WHERE person = ? AND kind = ? AND passed = 0 "
-                               "AND COALESCE(detail, '') != 'nothing heard' "
+                               "AND COALESCE(detail, '') NOT IN ('nothing heard', 'no PIN given') "
+                               + ("" if confirmed else "AND COALESCE(detail, '') NOT LIKE '%, PIN ok' ") +
                                "AND (epoch >= ? OR (epoch IS NULL AND time >= ?)) AND id > ?",
                                (person, kind, since_epoch, self.now(since_epoch), after)).fetchone()[0]
 

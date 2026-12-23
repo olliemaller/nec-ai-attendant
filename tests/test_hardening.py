@@ -120,3 +120,155 @@ def test_a_handover_keeps_the_pin_with_its_person(tmp_path, monkeypatch):
     skills.route("0400000000", "41.4", "concierge", "41.2")
     new = skills.calls["41.4"]
     assert new.pin_ok and new.pin_person == "Alex" and new.verified_by == "voice+pin"
+
+
+# ---- PIN entry --------------------------------------------------------------------------------------------------
+def test_a_wrong_first_pin_ends_the_check_for_that_call(tmp_path, monkeypatch):
+    skills, tool = asks(tmp_path, monkeypatch, "42.1", answers=["1357", "2468", SPOKEN])
+    tool("read_messages")
+    assert tool("pin_result")["speak"] == at.WRONG_PIN
+    for name in ("verify_caller", "read_messages", "house_control", "pin_result"):
+        again = tool(name, {"person": "Alex", "request": "turn on the lights"})
+        assert again["ok"] is False and again["speak"] == at.NOT_CONFIRMED, (name, again)
+    assert not skills.checks and len(skills.tap.listened) == 1
+
+
+def slow_pin(skills, pin):
+    """The next PIN entry takes a moment, as real typing does."""
+    async def typed(self, since):
+        await asyncio.sleep(0.02)
+        return pin
+
+    return typed
+
+
+@pytest.mark.parametrize("typed, fails", [("1357", 1), ("2468", 0)])
+def test_two_pin_results_at_once_act_once(tmp_path, monkeypatch, typed, fails):
+    skills, tool = asks(tmp_path, monkeypatch, "42.2", number="0491570156")
+    info, ran = skills.calls["42.2"], []
+    info.voice_person, info.verified_by = "Alex", "voice"
+    monkeypatch.setattr("test_skills.FakeListening.pin", slow_pin(skills, typed))
+
+    async def converse(info, request, home=""):
+        ran.append(request)
+        await asyncio.sleep(0.02)
+        return {"ok": True}
+
+    monkeypatch.setattr(skills.app, "ha_converse", converse)
+    house, m = {"request": "turn on the lights"}, meta("42.2", caller="0491570156")
+
+    async def go():
+        assert (await skills.call_tool("house_control", house, m))["ok"]
+        first = asyncio.ensure_future(skills.call_tool("pin_result", {}, m))
+        second = asyncio.ensure_future(skills.call_tool("pin_result", {}, m))
+        await asyncio.sleep(0.03)  # the PIN is in and the house request is running: AVA asks once more
+        return await asyncio.gather(first, second, skills.call_tool("house_control", house, m))
+
+    replies = run(go())
+    assert replies[0] == replies[1]
+    checks = [c for c in skills.app.store.voice_checks() if c["kind"] == "pin"]
+    assert len(checks) == 1 and len(ran) == 1 - fails, (checks, ran)
+
+
+def test_an_approval_is_asked_for_once_when_two_pin_results_come_at_once(tmp_path, monkeypatch):
+    skills, tool = asks(tmp_path, monkeypatch, "42.3", number="0491570156")
+    skills.cfg["approval_notify"] = {"Alex": "mobile_app_alexs_phone"}
+    info, sent = skills.calls["42.3"], []
+    info.voice_person, info.verified_by = "Alex", "voice"
+    monkeypatch.setattr("test_skills.FakeListening.pin", slow_pin(skills, "2468"))
+
+    async def ask(info, action, request="", test=False):
+        sent.append(action)
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(skills.app, "ask_approval", ask)
+    m = meta("42.3", caller="0491570156")
+
+    async def go():
+        await skills.call_tool("read_messages", {}, m)
+        both = await asyncio.gather(*(skills.call_tool("pin_result", {}, m) for _ in range(2)))
+        await asyncio.sleep(0)
+        return both
+
+    a, b = run(go())
+    assert a == b and a["speak"] == at.APPROVAL_PROMPT and sent == ["messages"]
+
+
+def typed_pin(*keys, gap=0.0, later=(), wait=0.0):
+    """What Listening.pin makes of these keys: keys at once, then `later` after `wait` seconds."""
+    async def go():
+        got = at.Listening("1", 500)
+
+        async def asked(since, wait=3.0):
+            return since
+
+        got._after_prompt = asked
+        since = at.time.monotonic()
+        got.digits += [(at.time.monotonic(), k) for k in keys]
+        task = asyncio.ensure_future(got.pin(since))
+        await asyncio.sleep(wait)
+        got.digits += [(at.time.monotonic(), k) for k in later]
+        return await asyncio.wait_for(task, 6)
+
+    return run(go())
+
+
+def test_a_long_wrong_pin_is_never_cut_to_a_valid_length():
+    assert typed_pin(*"246813", later="579#", wait=0.4) == "246813579"
+    assert typed_pin(*"2468135") == "2468135"  # no hash key: taken whole after a pause
+    assert typed_pin(*"246813") == "246813"
+    assert typed_pin(*"2468#") == "2468"
+
+
+def test_a_long_wrong_pin_on_a_call_answered_here_is_never_cut(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="246813")
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", call_id="c1", voice_person="Alex")
+    s = session_for(app, info)
+    Script(s, [])
+    s._fresh_input = lambda: None
+    late = ["246813", "", "57#"]
+
+    async def listen(timeout):
+        s.digits.extend(late.pop(0) if late else "")
+        await asyncio.sleep(0.05)
+
+    s.listen = listen
+    note = run(s.pin_check(info, "turn on the lights", ""))
+    assert "the PIN was wrong" in note and not info.pin_ok
+
+
+def test_hanging_up_or_typing_nothing_isnt_a_wrong_pin(tmp_path, monkeypatch):
+    skills, call = checked(tmp_path, monkeypatch, "43.1", [""], [], [], voice_max_fails=1)
+    call("verify_caller", {"person": "Alex"})
+    assert call("pin_result")["speak"] == at.WRONG_PIN  # still no way in
+    assert [c["detail"] for c in skills.app.store.voice_checks()] == ["no PIN given"]
+    assert not skills.app.voice.locked("Alex", "pin")
+
+    skills.route("0400000000", "43.2")
+    m = meta("43.2", caller="0400000000")
+
+    async def hang_up():
+        monkeypatch.setattr("test_skills.FakeListening.pin", slow_pin(skills, ""))
+        await skills.call_tool("verify_caller", {"person": "Alex"}, m)
+        waiting = asyncio.ensure_future(skills.call_tool("pin_result", {}, m))
+        await asyncio.sleep(0)
+        await skills.call_ended({"call_id": "43.2", "outcome": "caller_hangup"})
+        return await waiting
+
+    assert run(hang_up())["ok"] is False
+    assert len(skills.app.store.voice_checks()) == 1 and "43.2" not in skills.checks
+
+
+@pytest.mark.parametrize("allow, answers", [(True, ["2468", SPOKEN]), (False, [SPOKEN, "2468"])])
+def test_a_near_miss_voice_the_pin_confirmed_doesnt_lock_them_out(tmp_path, monkeypatch, allow, answers):
+    near = (ME * 0.5 + at.np.eye(512, dtype="float32")[7]) / 1.12  # right words, a voice that isn't close enough
+    skills, call = checked(tmp_path, monkeypatch, "43.3", answers, ["golden tractor"], [near], allow=allow,
+                           voice_max_fails=1)
+    call("verify_caller", {"person": "Alex"})
+    call("pin_result" if allow else "voice_result")
+    done = call("voice_result" if allow else "pin_result")
+    assert "confirmed by their PIN" in done["status"], done
+    assert not skills.app.voice.locked("Alex", "voice")
+    skills.cfg["voice_daily_max_fails"] = 1  # a day's worth still stops: a stolen PIN mustn't buy endless voice tries
+    assert skills.app.voice.locked("Alex", "voice")
