@@ -36,7 +36,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.14.2"
+VERSION = "0.15.0"
 SCHEMA_VERSION = 1  # PRAGMA user_version: raise it with each new step in Store.__init__ (1 = 0.13.0)
 
 SCHEMA = """
@@ -195,6 +195,7 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "approval_notify": ("approval_notify", "approval"),
     "approval_required": ("approval_required", bool),
     "approval_timeout": ("approval_timeout", int),
+    "message_alerts": ("message_alerts", "text0:40"),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),
@@ -481,17 +482,22 @@ class Store:
 
     def purge(self, days: int) -> int:
         """Removes calls (with their turns and recordings) older than `days`, and voice checks and security events
-        as old; messages stay until marked done and old."""
+        as old; messages stay until marked done and old. A call whose recording can't be deleted stays, without its
+        turns, so the next purge tries again."""
         cutoff = time.time() - days * 86400
         old = [r[0] for r in self.db.execute("SELECT id FROM calls WHERE started_epoch < ? AND status = 'done'",
                                              (cutoff,))]
+        stuck = []
         for call_id in old:
             if (path := self.recording_path(call_id)) is not None:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as exc:  # one stuck file mustn't stop the rest of the clean-up
                     LOG.warning("couldn't delete the old recording %s: %s", path, exc)
-        cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done'", (cutoff,))
+                    stuck.append(call_id)
+        self.db.executemany("DELETE FROM turns WHERE call_id = ?", [(call_id,) for call_id in stuck])
+        cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done' "
+                              "AND id NOT IN (SELECT value FROM json_each(?))", (cutoff, json.dumps(stuck)))
         self.db.execute("DELETE FROM messages WHERE status = 'done' AND created_at < ?", (self.now(cutoff),))
         self.db.execute("DELETE FROM security_events WHERE epoch < ?", (cutoff,))
         self.db.execute("DELETE FROM voice_checks WHERE epoch < ? OR (epoch IS NULL AND time < ?)",
@@ -512,6 +518,11 @@ class Store:
             self.db.executemany("INSERT INTO numbers (list, number, added_at) VALUES (?, ?, ?)",
                                 [(kind, n, self.now()) for n in clean])
         return clean
+
+    def verified_from(self, digits: str) -> bool:
+        """Whether a household member was verified on a call from the number that ends in these digits."""
+        return self.db.execute("SELECT 1 FROM calls WHERE verified_by != '' AND caller LIKE ? LIMIT 1",
+                               (f"%{digits}",)).fetchone() is not None
 
     def overrides(self) -> dict[str, Any]:
         return {r[0]: json.loads(r[1]) for r in self.db.execute("SELECT key, value FROM settings")}
@@ -579,7 +590,8 @@ class Store:
         return out
 
     def forget_voice(self, person: str) -> bool:
-        """Deletes the voiceprint and the PIN: the person is back to not enrolled."""
+        """Deletes the voiceprint, what was learnt from calls and the PIN: the person is back to not enrolled."""
+        self.db.execute("DELETE FROM state WHERE key = ?", (f"voice_call_samples:{person}",))
         self.db.execute("DELETE FROM voiceprints_extra WHERE person = ?", (person,))
         cur = self.db.execute("DELETE FROM voiceprints WHERE person = ?", (person,))
         self.publish("voice", {"person": person, "enrolled": False})
@@ -728,8 +740,8 @@ class Store:
 
     def list_messages(self, status: str = "new") -> list[dict[str, Any]]:
         where, params = ("", ()) if status == "all" else ("WHERE status = ?", (status,))
-        ids = [r[0] for r in self.db.execute(f"SELECT id FROM messages {where} ORDER BY created_at DESC LIMIT 500",
-                                             params)]
+        # By id: local-time text sorts wrongly when the clocks go back.
+        ids = [r[0] for r in self.db.execute(f"SELECT id FROM messages {where} ORDER BY id DESC LIMIT 500", params)]
         return [m for m in (self.get_message(i) for i in ids) if m]
 
     def set_message_status(self, msg_id: int, status: str) -> dict[str, Any] | None:

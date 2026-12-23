@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import contextlib
 import datetime as dt
 import hmac
 import json
@@ -155,6 +156,9 @@ DEFAULTS: dict[str, Any] = {
     "approval_notify": {},
     "approval_required": False,  # True: someone with no approval_notify entry can't do those things from outside
     "approval_timeout": 45,  # seconds to wait for Approve
+    # A notification on the approval_notify phones when a caller leaves a message: the phone of the person it's for,
+    # or of the person named here when it's for anyone, a room or someone without a phone there. "" = off.
+    "message_alerts": "",
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -272,6 +276,7 @@ DEFAULTS: dict[str, Any] = {
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
 NAME_FIRST = "Ask the caller's name first, then call transfer_call again with caller_name as they said it."
 MESSAGE_LOST = "Sorry, I couldn't save that message."
+ADDITION_LOST = "Sorry, I couldn't add that to your message."  # the message itself is safe
 # The message refusal that only needs the message itself: answered with ask_message_prompt, no extra LLM round.
 MESSAGE_FIRST = ("Not saved: the message must be what the caller actually said. Ask them what their message is, "
                  "then use their own words.")
@@ -510,8 +515,19 @@ def config_problems(cfg: Config) -> list[str]:
     if not isinstance(targets, dict) or not all(
             isinstance(v, str) and re.fullmatch(r"(notify\.)?[a-z0-9_]+", v) for v in targets.values()):
         problems.append("approval_notify must map people to notify services such as mobile_app_sams_phone")
+    elif not isinstance(cfg.get("message_alerts"), str):
+        problems.append('message_alerts must be the name of a person with a phone in approval_notify, or "" for off')
+    elif problem := message_alerts_problem(cfg["message_alerts"], targets):
+        problems.append(problem)
     problems += other_home_problems(cfg.get("other_homes"))
     return problems
+
+
+def message_alerts_problem(person: str, targets: dict[str, str]) -> str:
+    """What is wrong with this choice for message_alerts, given approval_notify, or ""."""
+    if not person or approval_target({"approval_notify": targets}, person):
+        return ""
+    return f'message_alerts: {person} has no phone in approval_notify; add it there first, or use "" for off'
 
 
 def other_home_problems(homes: Any) -> list[str]:
@@ -704,6 +720,7 @@ class CallInfo:
     message_for: str = ""  # who the last message on this call was for (shown in the dashboard)
     blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "rate", "busy" or ""
     strikes: int = 0
+    emergencies: set[str] = field(default_factory=set)  # AVA calls: what raised the emergency event so far
     flags: list[str] = field(default_factory=list)
     ended: bool = False  # the caller has hung up (only take_message still works)
     session: bool = False  # an AudioSocket session has started for this call
@@ -711,7 +728,10 @@ class CallInfo:
     enrol_code: bool = False  # an enrolment is armed but this phone's extension isn't known: ask for the code
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
+    checked: bool = False  # a voice check was started: what was said may hold check words, so no alert quotes it
+    after_call: bool = False  # its message was put together from the transcript afterwards: no alert quotes it either
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
+    pin_asked: bool = False  # on an AVA call: from here on their words may hold a PIN
     pin_person: str = ""  # whose PIN that was: a check of anyone else clears pin_ok
     voice_emb: Any = None  # (person, embedding) of the last round passed, for learn_voice
     # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"; "+app" once their
@@ -1218,14 +1238,18 @@ def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]
 def lookup_day(day: str, now: dt.datetime) -> tuple[dt.date, int] | None:
     """(first day, number of days) for look_up's day: today, tomorrow, a weekday, YYYY-MM-DD or week."""
     today = now.date()
-    day = day.strip().lower().removeprefix("on ").removeprefix("this ").removeprefix("next ")
+    day = re.sub(r"^((on|this|the) )+", "", day.strip().lower())
+    which, day = re.match(r"(next |coming )?(.*)", day, re.S).groups()
     if day in ("", "today", "tonight"):
         return today, 1
     if day == "tomorrow":
         return today + dt.timedelta(days=1), 1
-    if day in ("week", "the week", "the next few days", "next few days", "weekend", "the weekend"):
-        if "weekend" in day:
-            return today + dt.timedelta(days=(5 - today.weekday()) % 7), 2
+    if day in ("week", "few days", "weekend"):
+        if day == "weekend":
+            if today.weekday() == 6 and not which:
+                return today, 1  # it's Sunday: what's left of this one
+            ahead = 7 if today.weekday() == 5 and which == "next " else (5 - today.weekday()) % 7
+            return today + dt.timedelta(days=ahead), 2
         return today, 3
     names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
     if day in names:
@@ -1626,7 +1650,7 @@ class Brain:
             if voice.locked(match, "voice", info):
                 return {"ok": False, "error": "too many failed voice checks for them this hour: offer to take a "
                                               "message"}, None
-            info.pending, info.pending_args = "verify", {"person": match}
+            info.pending, info.pending_args, info.checked = "verify", {"person": match}, True
             return {"ok": True, "status": "the phone system is checking their voice now"}, None
         if name == "read_messages":
             if not info.voice_person or self.app.store is None:
@@ -1747,11 +1771,15 @@ class Brain:
                 if clean_arg(args.get("callback_number")):
                     merged.pop("callback_number_unverified", None)
                     merged.update({k: v for k, v in record.items() if k.startswith("callback_number")})
+                try:
+                    self.app.update_message(info, prior["id"], merged)
+                except OSError as exc:
+                    LOG.error("[%s] %s", info.uuid[:8], exc)
+                    return {"ok": False, "error": ADDITION_LOST}, None
                 for k, v in list(info.messages.items()):
                     if v is prior:
                         del info.messages[k]
                 info.messages[target] = {"id": prior["id"], "record": merged}
-                self.app.update_message(info, prior["id"], merged)
                 return {"ok": True, "saved": True, "note": "added to the message already saved on this call"}, None
             info.saved.append(key)
             try:
@@ -2088,6 +2116,62 @@ def phone_number(raw: Any) -> str:
     return (("+" if lead.startswith("+") else "") + digits[:15]) if digits else ""
 
 
+# The caller's own words saying it is urgent. An "emergency" followed by a noun ("emergency services levy") isn't one.
+URGENT = re.compile(
+    r"\burgent(ly)?\b(?! care\b)|\b(it'?s|is|'s|have|had|got|been) an? (\w+ )?emergency\b"
+    r"(?=\s*($|(and|so|at|in|with|here|now|right|please|because|i|he|she|we|they|my|can|could)\b))", re.I)
+# ... and turned down: a negative anywhere before the word, "if it's", "is it" or "was", or taken back
+# ("... but it isn't", "urgent? nah").
+NOT_URGENT = re.compile(
+    r"(\b(not|no|non|nothing|never|hardly|less|doubt)\b|n't\b).*\b(urgent|emergency)"
+    r"|\b(if|whether|unless|when)\s+((it|this|that|anything|something)\b.{0,20})?\burgent"
+    r"|\b(if|when|unless)\b.*\bemergency"
+    r"|\b(is (it|this|that)|was|were|used to be)\s+((an?|so|very|really|that)\s+)?(urgent|emergency)"
+    r"|\burgent\?\s*(no|nah|nope|not really)\b|^\s*(it|this|that)( isn'?t|('s| is) not)( really)?\s*$", re.I)
+# Speech has few full stops: "it's" starts a new statement, unless the word before carries on into it.
+STATEMENT = re.compile(r"(\b(?:that|like|if|whether|unless|when|say|said|think|believe|reckon|sure|doubt|not because)"
+                       r"\s+)?"
+                       r"\b(?:(?:it|that|there)'s|(?:it|this) is|i need|and (?=i\b|we\b|please\b))", re.I)
+
+
+def says_urgent(heard: list[str]) -> bool:
+    """Whether the caller said it is urgent. Their words, not a field for the model: a small one skips an optional
+    field and guesses a required one. The last thing they said about it counts; when in doubt it's an ordinary alert."""
+    urgent = False
+    text = STATEMENT.sub(lambda m: m[0] if m[1] else f"\n{m[0]}", "\n".join(heard).replace("\u2019", "'"))
+    for statement in re.split(r"[.,;:!\n]|\?(?!\s*(?:no|nah|nope|not)\b)|\bbut\b", text):
+        if NOT_URGENT.search(statement):
+            urgent = False
+        elif URGENT.search(statement):
+            urgent = True
+    return urgent
+
+
+TENS = r"(?:ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty)"
+DIGIT = rf"(?:\d|\b(?:{'|'.join(NUMBER_WORDS)})\b)"
+LONGER = rf"\b(?:{TENS}|hundred|thousand|double|triple)\b"  # worth two digits or more
+SPOKEN_NUMBER = re.compile(rf"(?:{DIGIT}|{LONGER})(?:(?:[\W_]|\b(?:and|then|um|uh)\b)*(?:{DIGIT}|{LONGER}))+", re.I)
+TIME_BEFORE = re.compile(r"\b(?:at|by|before|after|until|till|around|about)\s+$", re.I)
+CLOCK_TIME = re.compile(rf"(?:ten|eleven|twelve)[\s-]+{TENS}(?:[\s-]+{DIGIT})?|1[0-2]\.[0-5]\d", re.I)
+DIGITAL_TIME = re.compile(r"[01]?\d:[0-5]\d|2[0-3]:[0-5]\d")
+
+
+def hide_number(m: re.Match[str]) -> str:
+    """[number] for four digits or more, said or written; "ten thirty" stays only where a time belongs ("at ...").
+    A best effort: there are always more ways to say a code."""
+    digits = (len(re.findall(DIGIT, m[0], re.I)) + 2 * len(re.findall(LONGER, m[0], re.I))
+              + len(re.findall("thousand", m[0], re.I)))
+    is_time = DIGITAL_TIME.fullmatch(m[0]) or (CLOCK_TIME.fullmatch(m[0]) and TIME_BEFORE.search(m.string[:m.start()]))
+    return m[0] if digits < 4 or is_time else "[number]"
+
+
+def alert_words(text: str) -> str:
+    """A stranger's words for a lock screen: one short line, no control characters, braces or angle brackets, and
+    no run of four or more digits, said or written (a PIN, a code, a phone number)."""
+    text = "".join(c if c.isprintable() and c not in "{}<>" else " " for c in text)
+    return textwrap.shorten(SPOKEN_NUMBER.sub(hide_number, text), ALERT_CHARS, placeholder="...")
+
+
 def safe_name(raw: Any) -> str:
     """A caller's name as the household will see or hear it (HA announcements): letters, spaces, hyphens and
     apostrophes, at most 40 characters."""
@@ -2119,6 +2203,20 @@ ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|the
 EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attack|can'?t breathe|cannot breathe|"
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
 
+# "It's not an emergency", "no emergency at all": only as a whole sentence, after at most a greeting or "no" and before
+# at most why they did ring. Anything else in it ("he says ...", "..., please hurry") still counts: when unsure, raise it.
+NOT_EMERGENCY = re.compile(
+    r"(?:^|[.;!])\s*(?:(?:no|nah|oh|well|look|sorry|hi|hello|hey|don'?t worry)[\s,]+){0,3}"
+    r"(?:(?:(?:it|this|that)(?:'s| is) not|(?:it|this|that) isn'?t|not)(?: really| actually)? an?"
+    r"|(?:there(?:'s| is) )?no) emergency(?: at all| or anything| though| mate| thanks)*"
+    r"(?=\s*(?:$|[.;!]|,?\s*(?:just|i'm (?:after|just|only|calling|ringing))\b))", re.I)
+
+
+def is_emergency(text: str) -> bool:
+    text = text.replace("\u2019", "'")
+    return EMERGENCY.search(NOT_EMERGENCY.sub(" ", text)) is not None
+
+
 LEAK = re.compile(r"system prompt|my (instructions|prompt|rules|programming|guidelines)|"
                   r"\b(transfer_call|take_message|end_call|house_control|look_up|tool call|function call)\b|"
                   r"allow ?list|block ?list|\bdirectory\b|home assistant|\bllama|\bqwen|192\.168|https?://|"
@@ -2139,6 +2237,8 @@ class Guard:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.recent: dict[str, collections.deque[float]] = {}
+        self.urgent: dict[tuple[str, bool], list[float]] = {}  # (number, known) -> when it caused an urgent alert
+        self.alerts = (0.0, 0)  # when this day of ordinary message alerts began, and how many there were
         self.active = 0
         words = [w for w in cfg.get("blocked_words") or [] if w]
         self.words = re.compile(r"\b(" + "|".join(map(re.escape, words)) + r")\w*", re.I) if words else None
@@ -2149,8 +2249,7 @@ class Guard:
         if info.mode == "internal":
             return ""
         number = info.caller or "withheld"
-        blocked = {phone_number(n) for n in self.cfg.get("blocklist") or []} | (extra_block or set())
-        if info.caller and info.caller in blocked:
+        if self.blocklisted(info.caller, extra_block or set()):
             return "blocklist"
         if info.note.startswith("transfer_failed"):  # the same call coming back from a missed transfer
             return ""
@@ -2165,9 +2264,36 @@ class Guard:
         q.append(now)
         return ""
 
+    @staticmethod
+    def known(info: CallInfo) -> bool:
+        """House phones and allowlisted numbers: outside the totals that a flood of strangers can use up."""
+        return info.allowlisted or info.mode == "internal"
+
+    def admit_urgent(self, info: CallInfo) -> bool:
+        """Whether this caller may cause another urgent alert (withheld callers share one count); counts it if so."""
+        now, key = time.time(), (info.caller or "withheld", self.known(info))
+        self.urgent = {n: kept for n, times in self.urgent.items() if (kept := [t for t in times if t > now - 86400])}
+        total = sum(len(times) for (_, known), times in self.urgent.items() if not known)
+        if len(self.urgent.get(key, [])) >= URGENT_PER_DAY or (not key[1] and total >= URGENT_PER_DAY_ALL):
+            return False
+        self.urgent.setdefault(key, []).append(now)
+        return True
+
+    def admit_alert(self, info: CallInfo) -> str:
+        """Counts a stranger's ordinary message alert: "send" it, make it the "last" one, or "" for none."""
+        if self.known(info):
+            return "send"
+        now, (since, count) = time.time(), self.alerts
+        since, count = (since, count + 1) if now - since < 86400 else (now, 1)
+        self.alerts = (since, count)
+        return "send" if count <= ALERTS_PER_DAY else "last" if count == ALERTS_PER_DAY + 1 else ""
+
+    def blocklisted(self, number: str, extra: set[str]) -> bool:
+        return bool(number) and number in {phone_number(n) for n in self.cfg.get("blocklist") or []} | extra
+
     def check_input(self, info: CallInfo, text: str) -> tuple[str, str]:
         """('ok', '') or (verdict, fixed reply) for what the caller just said, before the LLM sees it."""
-        if EMERGENCY.search(text):
+        if is_emergency(text):
             return "emergency", self.cfg.emergency_reply
         if info.mode == "internal":
             return "ok", ""
@@ -2252,6 +2378,11 @@ CALLER_PASSES_ON = re.compile(
 # ... unless they rang to hear their messages, misdialled, or were selling something and were turned down.
 NOT_A_MESSAGE = re.compile(r"\bmessages\b|\bwrong number\b|\bmis-?dial", re.I)
 DECLINED = re.compile(r"\bnot interested\b|\bno,? thank(s| you)\b|\b(sales|marketing) calls?\b", re.I)
+ALERT_CHARS = 100  # of a message shown in its phone alert
+URGENT_PER_DAY = 3  # urgent alerts one number can cause in 24 hours; after that its alerts are ordinary ones
+URGENT_PER_DAY_ALL = 10  # ... and all strangers together, since caller ID can be faked
+ALERTS_PER_DAY = 30  # ordinary alerts from strangers in 24 hours; then one last one points to the dashboard
+BLOCK_FOR = 12 * 3600  # seconds an alert's "Block number" button works
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
 
@@ -2860,6 +2991,7 @@ class CallSession:
                 info.heard.extend(pinfo.heard)
                 info.saved.extend(pinfo.saved)
                 info.messages.update(pinfo.messages)
+                info.checked = pinfo.checked
                 info.caller_name = info.caller_name or pinfo.caller_name
                 if pinfo.name and cfg.get("transfer_failed_named"):
                     opening = cfg.transfer_failed_named.format(name=pinfo.name)
@@ -2966,7 +3098,7 @@ class CallSession:
                 self.app.log_turn(info, "system", f"safeguard: {verdict}")
                 self.app.log_turn(info, "attendant", canned)
                 if verdict == "emergency":
-                    self.app.spawn(self.app.ha_event(info, "emergency", said=text))
+                    self.app.spawn(self.app.ha_event(info, "emergency", said="" if has_digits(text) else text))
                     self.history += [{"role": "user", "content": text}, {"role": "assistant", "content": canned}]
                     info.heard.append(text)
                 else:
@@ -3564,6 +3696,8 @@ def learn_voice(app: Any, info: CallInfo) -> None:
     person, got = info.voice_person, info.voice_emb
     if not got or got[0] != person or not info.verified_by.startswith("voice") or app.store is None or app.voice is None:
         return
+    if app.store.voiceprint(person) is None:  # deleted while they were on the phone
+        return
     if app.voice.has_pin(person) and not info.pin_ok:
         return
     if (approval_target(app.cfg, person) and app.cfg.get("voice_two_factor")
@@ -3812,6 +3946,11 @@ class App:
         # Token files named in the config file itself, which only root can write (before the dashboard's settings).
         self.config_tokens = {str(h["key"]): str(h["ha_token_file"]) for h in cfg.get("other_homes") or []
                               if isinstance(h, dict) and h.get("key") and h.get("ha_token_file")}
+        # "Block number" buttons still out: action name -> (number, phones, when it stops working)
+        self.block_buttons: dict[str, tuple[str, list[str], float]] = {}
+        self.block_listener: asyncio.Task[Any] | None = None
+        self.taps_refused = -math.inf  # when Home Assistant last refused to tell this token about taps
+        self.block_listening = asyncio.Event()  # set while Home Assistant would tell us about a tap
         self.stock_cache: dict[str, tuple[float, str]] = {}  # ticker -> (when, spoken price): kept five minutes
         if cfg.get("db_file"):
             from attendant_store import Learning, Store
@@ -3859,7 +3998,7 @@ class App:
         nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         if nxt <= now:
             nxt += dt.timedelta(days=1)
-        return (nxt - now).total_seconds()
+        return nxt.timestamp() - now.timestamp()  # nxt - now is an hour out when the clocks change in between
 
     async def review_now(self) -> list[dict[str, Any]]:
         """Reads the calls since the last review (at most the last 3 days) and stores suggested rules."""
@@ -3938,6 +4077,8 @@ class App:
             self._store("turn", "turn", info.call_id, role, text, **kw)
 
     async def call_ended(self, info: CallInfo, hung_up: bool) -> None:
+        for message in info.messages.values():  # "and it's urgent", said after the message was saved
+            self.alert_message(info, message["record"])
         if info.action in ("transfer", "fallback"):
             outcome = info.action  # an unanswered transfer comes back and ends with a later outcome
         elif info.saved:
@@ -3969,15 +4110,23 @@ class App:
         """Applies validated settings (raises ValueError, changing nothing, for a voice this box doesn't have)."""
         from attendant_store import SETTINGS
 
-        if changes.get("approval_notify"):
+        # Only names being added: one saved before that person left the directory mustn't keep the attendant from
+        # starting, or block every other change to the list.
+        if hasattr(self, "homes") and changes.get("approval_notify"):
             directory = changes.get("directory", self.cfg.get("directory")) or {}
             people = {str(n).lower() for n in directory.values()}
-            unknown = [p for p in changes["approval_notify"] if p.lower() not in people]
+            unknown = [p for p in changes["approval_notify"]
+                       if p.lower() not in people and p not in self.cfg.approval_notify]
             if unknown:
                 raise ValueError(f"approval_notify: {', '.join(unknown)} isn't a person in the directory")
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
         if voices is not None and changes["voice"] not in voices:
             raise ValueError(f"voice must be one of: {', '.join(sorted(voices))}")
+        # Not at start-up: a chosen person whose phone was removed since then mustn't keep the attendant from starting.
+        if hasattr(self, "homes") and "message_alerts" in changes:
+            if problem := message_alerts_problem(changes["message_alerts"],
+                                                 changes.get("approval_notify", self.cfg.approval_notify)):
+                raise ValueError(problem)
         if hasattr(self, "homes"):  # at start-up a home with a refused token file is only off (load_homes)
             for home in changes.get("other_homes") or []:
                 if self.home_token_path(home) is None:
@@ -4552,17 +4701,39 @@ class App:
         LOG.info("[%s] house_control (%s) %s -> %s", info.uuid[:8], where, private(request), private(speech))
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
+    @contextlib.asynccontextmanager
+    async def _phone_taps(self) -> Any:
+        """HA's WebSocket API with this home's ha_url and token, subscribed to the buttons tapped on phones."""
+        import aiohttp
+
+        step = float(self.cfg.get("ha_timeout", 8))
+        url = re.sub(r"^http", "ws", str(self.cfg.ha_url).rstrip("/")) + "/api/websocket"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(sock_connect=step, connect=step)) as http, \
+                http.ws_connect(url, heartbeat=20) as ws:
+            await ws.receive_json(timeout=step)  # auth_required
+            await ws.send_json({"type": "auth", "access_token": self.ha_token})
+            if (await ws.receive_json(timeout=step)).get("type") != "auth_ok":
+                raise RuntimeError("Home Assistant refused the token")
+            await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": "mobile_app_notification_action"})
+            reply = await ws.receive_json(timeout=step)
+            if not reply.get("success"):
+                raise RuntimeError(f"can't subscribe to the button taps: {reply.get('error')}")
+            yield ws
+
+    @staticmethod
+    def _tapped(msg: dict[str, Any]) -> Any:
+        """The action name of the button in an event from _phone_taps, or None."""
+        return (msg.get("event") or {}).get("data", {}).get("action") if msg.get("type") == "event" else None
+
     async def ask_approval(self, info: CallInfo, action: str, request: str = "", test: bool = False) -> str:
         """Asks the verified caller's phone to approve action through Home Assistant's mobile app (an actionable
         notification) and waits for the tap: "approved", "denied", "timeout", or "error" when HA can't be reached
         (the caller is then refused). The answer comes back as HA's mobile_app_notification_action event on HA's
         WebSocket API, with this home's ha_url and token; only this request's random action names count."""
-        import aiohttp
-
         cfg, person = self.cfg, info.voice_person
         service, nonce = approval_target(cfg, person), secrets.token_hex(16)
         yes, no = f"ATT_APPROVE_{nonce}", f"ATT_DENY_{nonce}"
-        wait, step = float(cfg.get("approval_timeout", 45)), float(cfg.get("ha_timeout", 8))
+        wait = float(cfg.get("approval_timeout", 45))
         when = dt.datetime.now(ZoneInfo(cfg.timezone)).strftime("%H:%M")
         what = APPROVAL_WHAT.get(action, action) + (f" ({request[:80]})" if request else "")
         # Never the PIN, the challenge words or the whole number.
@@ -4575,22 +4746,11 @@ class App:
                    "data": {"actions": [{"action": yes, "title": "Approve"},
                                         {"action": no, "title": "Deny", "destructive": True}],
                             "push": {"interruption-level": "time-sensitive"}}}
-        url = re.sub(r"^http", "ws", str(cfg.ha_url).rstrip("/")) + "/api/websocket"
         try:
             if not self.ha_token or not service:
                 raise RuntimeError("no Home Assistant token or notify service")
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(sock_connect=step, connect=step)) as http, \
-                    http.ws_connect(url, heartbeat=20) as ws:
-                await ws.receive_json(timeout=step)  # auth_required
-                await ws.send_json({"type": "auth", "access_token": self.ha_token})
-                if (await ws.receive_json(timeout=step)).get("type") != "auth_ok":
-                    raise RuntimeError("Home Assistant refused the token")
-                # Subscribe before the notification goes out, so a quick tap can't be missed.
-                await ws.send_json({"id": 1, "type": "subscribe_events",
-                                    "event_type": "mobile_app_notification_action"})
-                reply = await ws.receive_json(timeout=step)
-                if not reply.get("success"):
-                    raise RuntimeError(f"can't subscribe to the approval event: {reply.get('error')}")
+            # Subscribe before the notification goes out, so a quick tap can't be missed.
+            async with self._phone_taps() as ws:
                 await self._ha_post(f"/api/services/notify/{service}", payload)
                 LOG.info("[%s] approval sent to %s for %s", (info.call_id or info.uuid)[:8], service, action)
                 loop = asyncio.get_running_loop()
@@ -4600,8 +4760,7 @@ class App:
                         msg = await ws.receive_json(timeout=left)
                     except asyncio.TimeoutError:
                         break
-                    tapped = (msg.get("event") or {}).get("data", {}).get("action") if msg.get("type") == "event" \
-                        else None
+                    tapped = self._tapped(msg)
                     if tapped == yes:
                         return "approved"
                     if tapped == no:
@@ -4767,7 +4926,7 @@ class App:
         events.sort()
         said = []
         for _, summary, at_ in events[:6]:
-            if at_ is None:
+            if at_ is None or at_ < start:  # all day, or still on from an earlier day: its start time isn't today's
                 said.append(summary)
             else:
                 prefix = "" if days == 1 else at_.strftime("%A ")
@@ -4828,6 +4987,7 @@ class App:
         if kept:  # message_for also tells the end of the call that no fallback message is needed
             info.message_for = for_person
             LOG.info("[%s] message saved", info.uuid[:8])
+            self.alert_message(info, args)
         self.spawn(self.ha_event(info, "message", for_person=record.get("for_person", ""),
                                  callback_number=record.get("callback_number", ""),
                                  message=record.get("message", "")))
@@ -4838,16 +4998,22 @@ class App:
         return msg_id
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
-        """The message saved earlier on this call, updated in place: no second message, nothing announced again."""
-        info.message_for = clean_arg(args.get("for_person")) or "anyone"
+        """The message saved earlier on this call, updated in place: no second message, nothing announced again.
+        Raises OSError when neither the messages file nor the database took it, as save_message does."""
+        for_person = clean_arg(args.get("for_person")) or "anyone"
         if info.test:
+            info.message_for = for_person
             return
         record = {k: clean_arg(args.get(k)) for k in MESSAGE_FIELDS if clean_arg(args.get(k))}
-        self._append(self.cfg.messages_file, {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(
+        kept = self._append(self.cfg.messages_file, {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(
             timespec="seconds"), **record, "caller_id": info.caller, "updates_earlier": True})
         if msg_id is not None:
-            self._store("message update", "update_message", msg_id, record)
+            kept = self._store("message update", "update_message", msg_id, record) is not None or kept
+        if not kept and (self.cfg.messages_file or self.store):
+            raise OSError("message not updated: neither the messages file nor the database took it")
+        info.message_for = for_person
         LOG.info("[%s] message updated", info.uuid[:8])
+        self.alert_message(info, args)  # only if it has become urgent
 
     async def _notify(self, record: dict[str, Any]) -> None:
         import httpx
@@ -4857,6 +5023,160 @@ class App:
                 await client.post(self.cfg.notify_url, json=record)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("message notify failed: %s", exc)
+
+    # ---- message alerts: a phone notification for each message left, with a "Block number" button -------------
+    def alert_message(self, info: CallInfo, msg: dict[str, Any]) -> None:
+        """Alerts a saved message in the background, once; again only when it has since become urgent. msg is the
+        message's record on this call, which remembers that ("alerted")."""
+        if info.test or not self.cfg.get("message_alerts") or not self.ha_token:
+            return
+        phones = self.alert_phones(clean_arg(msg.get("for_person")))
+        if not phones:  # the chosen person or their phone was removed: never someone else's instead
+            LOG.warning("no message alert: the person in message_alerts has no phone or isn't in the directory")
+            return
+        urgent = says_urgent(info.heard) and msg.get("alerted") != "urgent" and self.guard.admit_urgent(info)
+        if msg.get("alerted") and not urgent:
+            return
+        msg["alerted"] = "urgent" if urgent else "normal"
+        admitted = "send" if urgent else self.guard.admit_alert(info)
+        if admitted == "send":
+            self.spawn(self._message_alert(info, dict(msg), urgent, phones))
+        elif admitted:
+            LOG.warning("%d message alerts in a day: no more ordinary ones until it is over", ALERTS_PER_DAY)
+            self.spawn(self._notify_phones(self.alert_phones(""), {
+                "title": "More phone messages", "message": f"There have been {ALERTS_PER_DAY} message alerts in a day, "
+                "so new messages are only on the dashboard for now. House phones and allowlisted numbers still come "
+                f"through, and urgent ones up to {URGENT_PER_DAY_ALL} a day."}))
+
+    def for_anyone(self, for_person: str) -> bool:
+        return for_person.lower() in ANYONE | {"", str(self.cfg.household).lower()}
+
+    def alert_phones(self, for_person: str) -> list[str]:
+        """The phones of the people a message is for, else only the one of the person chosen in message_alerts.
+        Never the phone of someone who has left the directory."""
+        people = {str(n).lower() for n in self.cfg.directory.values()}
+        theirs = [] if self.for_anyone(for_person) else [
+            p for p in self.cfg.approval_notify if p.lower() in people and self.addressed_to(for_person, p)]
+        chosen = [self.cfg.message_alerts] if self.cfg.message_alerts.lower() in people else []
+        return [t for t in dict.fromkeys(approval_target(self.cfg, p) for p in theirs or chosen) if t]
+
+    async def _message_alert(self, info: CallInfo, msg: dict[str, Any], urgent: bool, phones: list[str]) -> None:
+        for_person = clean_arg(msg.get("for_person"))
+        # Names from the directory only, never the model's words for who it's for.
+        names = [] if self.for_anyone(for_person) else [n for n in dict.fromkeys(self.cfg.directory.values())
+                                   if self.addressed_to(for_person, n)]
+        title = f"{'Urgent phone' if urgent else 'Phone'} message{' for ' if names else ''}{' and '.join(names)}"
+        number = "house phone" if info.mode == "internal" else mask_number(info.caller) or "withheld number"
+        # Not quoted: a PIN or the check words could be in it.
+        if info.checked or info.voice_person or info.after_call:
+            text = f"Someone ({number}) left a message. Read it on the dashboard."
+        else:
+            text = f"{alert_words(msg['caller_name'])} ({number}): {alert_words(clean_arg(msg.get('message')))}"
+        payload: dict[str, Any] = {"title": title, "message": text}
+        if urgent:
+            payload["data"] = {"push": {"interruption-level": "time-sensitive"}}
+        button = ""
+        if (info.mode != "internal" and not info.allowlisted and not info.voice_person
+                and self.can_block(info.caller)):
+            button = await self._block_button(info.caller, phones)
+        if button:
+            payload["message"] += "\nPress and hold to block the number."
+            payload.setdefault("data", {})["actions"] = [
+                {"action": button, "title": "Block number", "destructive": True}]
+        if await self._notify_phones(phones, payload):
+            LOG.info("[%s] %s message alert sent", (info.call_id or info.uuid)[:8], "urgent" if urgent else "normal")
+        else:
+            self.block_buttons.pop(button, None)
+
+    async def _notify_phones(self, phones: list[str], payload: dict[str, Any]) -> bool:
+        """Whether at least one phone's notify service took it."""
+        sent = await asyncio.gather(*(self._ha_post(f"/api/services/notify/{p}", payload) for p in phones),
+                                    return_exceptions=True)
+        for phone, result in zip(phones, sent):
+            if isinstance(result, Exception):
+                LOG.warning("phone alert to %s failed: %s", phone, type(result).__name__)
+        return not all(isinstance(r, BaseException) for r in sent)
+
+    def can_block(self, number: str) -> bool:
+        """Whether a phone alert may block this number. Caller ID can be faked, so never a withheld or short
+        (internal) number, one in the directory or on the allowlist, one a household member was verified from, or one
+        on a call with a voice check now (the database has that only once the call is over)."""
+        digits = re.sub(r"\D", "", number)
+        if self.store is None or len(digits) <= 6:
+            return False
+        try:
+            live = [*self.calls.values(), *(self.skills.calls.values() if self.skills else ())]
+            ended = self.skills.recent.values() if self.skills else ()
+            ours = [*self.cfg.directory, *self.store.numbers("allow"),
+                    *(i.caller for i in live if i.checked or i.voice_person),
+                    *(i.caller for i in ended if i.voice_person)]
+            return not (self.store.verified_from(digits[-9:])
+                        or any(re.sub(r"\D", "", n)[-9:] == digits[-9:] for n in ours))
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("couldn't check a number before blocking it: %s", exc)
+            return False
+
+    async def _block_button(self, number: str, phones: list[str]) -> str:
+        """A new action name for a "Block number" button, or "" when a tap couldn't be heard (HA not answering, or
+        its token isn't an administrator's). All of them share one listener, running while any is out."""
+        if time.monotonic() - self.taps_refused < 600:  # don't hold every alert up to be refused again
+            return ""
+        action = f"ATT_BLOCK_{secrets.token_hex(16)}"
+        self.block_buttons[action] = (number, phones, time.monotonic() + BLOCK_FOR)
+        if self.block_listener is None or self.block_listener.done():
+            self.block_listener = self.spawn(self._listen_for_blocks())
+        try:
+            await asyncio.wait_for(self.block_listening.wait(), float(self.cfg.get("ha_timeout", 8)))
+        except asyncio.TimeoutError:
+            self.block_buttons.pop(action, None)
+            return ""
+        return action
+
+    def _buttons_out(self) -> bool:
+        now = time.monotonic()
+        self.block_buttons = {a: b for a, b in self.block_buttons.items() if b[2] > now}
+        return bool(self.block_buttons)
+
+    async def _listen_for_blocks(self) -> None:
+        """Waits for taps on "Block number" until no button is left, connecting again when HA goes away."""
+        pause = 1
+        while self._buttons_out():
+            try:
+                async with self._phone_taps() as ws:
+                    self.block_listening.set()
+                    pause = 1
+                    while self._buttons_out():
+                        try:
+                            msg = await ws.receive_json(timeout=60)
+                        except asyncio.TimeoutError:  # only to look for buttons that have run out
+                            continue
+                        if button := self.block_buttons.pop(str(self._tapped(msg)), None):
+                            self._block_tapped(*button[:2])
+                    self.block_listening.clear()  # before closing, so a new button waits for the next connection
+            except Exception as exc:  # noqa: BLE001 - HA restarting: try again
+                self.block_listening.clear()
+                if isinstance(exc, RuntimeError):  # from _phone_taps: refused, not just away
+                    self.taps_refused = time.monotonic()
+                if pause == 1:
+                    LOG.warning("not listening for Block number taps, trying again: %s", type(exc).__name__)
+                await asyncio.sleep(pause)
+                pause = min(pause * 2, 30)
+
+    def _block_tapped(self, number: str, phones: list[str]) -> None:
+        """Puts the number on the dashboard's block list, if it still may be, and says so on the phones."""
+        done = False
+        if self.can_block(number):  # again: it may have been allowlisted or verified since
+            try:
+                self.store.set_numbers("block", [*self.store.numbers("block"), number])
+                done = True
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("couldn't save the block list: %s", exc)
+        LOG.info("Block number tapped on a phone: %s", "blocked" if done else "refused")
+        self.spawn(self._notify_phones(phones, {
+            "title": "Number blocked" if done else "Number not blocked",
+            "message": f"{mask_number(number)} is on the block list now. You can undo this on the dashboard." if done
+            else f"{mask_number(number)} may belong to the household or be allowlisted. Check the lists on the "
+                 "dashboard."}))
 
     async def handle_audio(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if not self._peer_ok(writer):
@@ -4970,6 +5290,18 @@ APPROVAL_RESULT_TOOL = {"type": "function", "function": {
     "description": "After telling the caller a request went to their phone, wait for them to approve it there and "
                    "get the result (and, if approved, the result of what they asked for).",
     "parameters": {"type": "object", "properties": {}}}}
+# Digits a caller typed or said: "2468", "two four", "twenty-four". Not one "oh", or "Oh no, he collapsed" would count.
+HAS_DIGITS = re.compile(r"\d|\b(zero|nought|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+                        r"|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty"
+                        r"|(oh|o|double|triple)[\s,.-]+(oh|o|double|triple))\b", re.I)
+
+
+def has_digits(text: str) -> bool:
+    """Whether a PIN could be in these words. "Call triple zero" and "no one" alone don't count."""
+    text = re.sub(r"\b(triple zero|000)\b", "oh", text, flags=re.I)  # one "oh" is fine, two are digits
+    return bool(HAS_DIGITS.search(re.sub(r"\bno one\b", " ", text, flags=re.I)))
+
+
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
@@ -4996,8 +5328,8 @@ class Skills:
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
         self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
-        # call id -> (when, a hash of its report, transferred): AVA's webhook can come twice
-        self.ended: dict[str, tuple[float, int, bool]] = {}
+        # call id -> (when, a hash of its report, transferred, emergencies raised): AVA's webhook can come twice
+        self.ended: dict[str, tuple[float, int, bool, set[str]]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
 
@@ -5011,6 +5343,12 @@ class Skills:
         info = CallInfo(uid, caller=caller, allowlisted=allowlisted, mode="internal" if internal else "outside",
                         call_id=uid)
         info.after_hours = not internal and not allowlisted and after_hours_now(self.cfg)
+        earlier = self.calls.get(uid) or self.recent.get(uid)  # the same call, back from an unanswered transfer
+        info.checked = earlier is not None and earlier.checked
+        if uid in self.ended:  # the same call again
+            info.emergencies = self.ended[uid][3]
+            if info.emergencies:
+                info.flags.append("emergency")
         return info
 
     def agent_for(self, info: CallInfo) -> str:
@@ -5062,6 +5400,10 @@ class Skills:
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
             info.pin_person, info.verified_by, info.approvals = prev.pin_person, prev.verified_by, prev.approvals
             info.voice_emb, prev.voice_emb = prev.voice_emb, None
+            info.checked = prev.checked
+            info.pin_asked, info.emergencies = prev.pin_asked, prev.emergencies
+            if info.emergencies:
+                info.flags.append("emergency")
             if "voice_failed" in prev.flags:  # a failed check stays final across a handover
                 info.flags.append("voice_failed")
             info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
@@ -5119,8 +5461,26 @@ class Skills:
             self.app.call_started(info)
         heard = ctx.get("heard")
         if isinstance(heard, list):
-            info.heard = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+            said = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+            for words in self._emergencies(info, said):
+                self.app.spawn(self.app.ha_event(info, "emergency", said=words))
+            info.heard = said
         return info
+
+    @staticmethod
+    def _emergencies(info: CallInfo, said: list[str]) -> list[str]:
+        """The words for an emergency event for each thing the caller said that sounds like one and hasn't raised it
+        yet: theirs, or "" when a PIN could be in them."""
+        out = []
+        for text in said:
+            key = re.sub(r"\W+", "", text[:500].lower())  # as much as a tool call shows
+            if info.blocked or key in info.emergencies or not is_emergency(text):
+                continue
+            info.emergencies.add(key)
+            info.flags.append("emergency")
+            out.append("" if info.pin_asked or has_digits(text) else text)
+            LOG.warning("[ava %s] emergency: %s", info.call_id, private(out[-1]))
+        return out
 
     async def briefing(self, uid: Any) -> str:
         """The concierge's opening lines (AVA pre-call lookup): today's weather and calendar and new messages,
@@ -5215,7 +5575,7 @@ class Skills:
                 if "isn't in the household" in error:
                     result = {"ok": False, "error": "Not saved: nobody by that name here. Ask who it's for.",
                               "say": "Who is the message for?"}
-                elif say := (error if error == MESSAGE_LOST
+                elif say := (error if error in (MESSAGE_LOST, ADDITION_LOST)
                              else self.cfg.get("ask_message_prompt") if error == MESSAGE_FIRST
                              else self.cfg.get("ask_name_prompt") if "name" in error else ""):
                     result = {**result, "say": str(say)}
@@ -5397,6 +5757,7 @@ class Skills:
         except Exception as exc:  # noqa: BLE001
             LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
             return {"ok": False, "error": "PIN entry isn't working right now: try again later"}
+        info.pin_asked = True
         self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening,
                                      "lock": asyncio.Lock()}
         return {"ok": True, "speak": "Please type your PIN on the keypad, then the hash key.",
@@ -5552,11 +5913,13 @@ class Skills:
             # A call that never came through /ava/route: log it and keep its message like any other. The message
             # Agent after an unanswered transfer is one, on the same channel but as a new conversation.
             info = self.classify(body.get("caller_number"), uid)
+            if self.app.guard.blocklisted(info.caller, self.app.numbers("block")):
+                info.blocked = "blocklist"
             self.app.call_started(info)
         if before and before[2] and not info.agent:
             info.agent = self._message_agent()
         info.agent = str(body.get("agent") or info.agent)
-        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred")
+        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred", info.emergencies)
         if len(self.ended) > 500:
             cutoff = time.time() - 3600
             self.ended = {k: v for k, v in self.ended.items() if v[0] > cutoff}
@@ -5564,10 +5927,12 @@ class Skills:
         if outcome == "transferred":
             info.action = "transfer"
             info.name = str(body.get("transfer_target") or "")[:80]
-        history, asked = [], ""
+        history, raw, asked = [], [], ""
         for msg in body.get("transcript") or []:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
                 role, text = "caller" if msg["role"] == "user" else "attendant", str(msg["content"])[:2000]
+                if role == "caller":
+                    raw.append(text)
                 if role == "attendant":
                     asked = text
                 elif "type your PIN" in asked and len(spoken_digits(text)) >= 4:
@@ -5576,8 +5941,14 @@ class Skills:
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
+        # Said after the last tool call, or on a call without one: one event for them all.
+        info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
+        for words in self._emergencies(info, raw)[:1]:
+            # Waited for, so that it reaches Home Assistant before "ended".
+            await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
         if outcome != "transferred" and not info.message_for:
             self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook
+        info.heard = [t["text"] for t in history if t["role"] == "caller"] or info.heard  # up to the very end
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
@@ -5595,6 +5966,7 @@ class Skills:
             if not told and not CALLER_PASSES_ON.search(text):
                 return
         info.heard = said  # the attendant's own guards check the model's fields against these words
+        info.after_call = True
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
             if not self.app.busy():
                 break

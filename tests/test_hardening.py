@@ -678,3 +678,242 @@ def test_the_example_dialplan_logs_no_whole_number():
         if "Log(" in line or "NoOp(" in line:
             line = line.replace('${IF($["${ATT_PAI}" != ""]?yes:no)}', "")  # only whether there was one
             assert "${CALLERID(num)}" not in line and "${ATT_PAI}" not in line and "PJSIP_HEADER" not in line, line
+
+
+# ---- emergencies on AVA calls -------------------------------------------------------------------------------
+def test_an_emergency_on_an_ava_call_raises_the_event(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "80.1")
+    fire = "Tell Sam the shed is on fire"
+
+    async def go():
+        for heard in (["Hello"], ["Hello", fire], ["Hello", fire]):  # AVA sends everything said so far each time
+            await skills.call_tool("look_up", {"topic": "weather"}, meta("80.1", *heard, caller="0400000000"))
+        await skills.call_ended({"call_id": "80.1:a", "outcome": "caller_hangup", "transcript": [
+            {"role": "user", "content": "Hello"}, {"role": "user", "content": fire}]})
+
+    run(go())
+    assert [e for e in events if e[0] == "emergency"] == [("emergency", {"said": fire})]  # once, while they talk
+    assert "emergency" in skills.app.store.get_call("80.1")["flags"]
+
+
+def test_an_emergency_no_tool_call_showed_is_raised_from_the_transcript(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("block", ["0400000009"])
+    skills.route("0400000000", "80.2")
+    skills.route("0400000009", "80.3")
+    for uid in ("80.2", "80.3"):  # a blocked caller can't set it off
+        ended(skills, {"call_id": f"{uid}:a", "outcome": "caller_hangup", "transcript": [
+            {"role": "assistant", "content": "Is this an emergency?"}, {"role": "user", "content": "She collapsed"}]})
+    assert [e for e in events if e[0] in ("emergency", "ended")][:2] == [
+        ("emergency", {"said": "She collapsed", "call_over": True}), ("ended", {"outcome": "caller_hung_up"})]
+    assert len([e for e in events if e[0] == "emergency"]) == 1
+
+
+def raised(events):
+    return [extra for stage, extra in events if stage == "emergency"]
+
+
+def hear(skills, uid, *heard):
+    async def go():
+        skills.info_for(meta(uid, *heard, caller="0400000000")[at.AVA_CALL_META])
+        await asyncio.sleep(0)
+    run(go())
+
+
+def report(skills, uid, *said, outcome="caller_hangup", caller="0400000000"):
+    """AVA's end-of-call report; a line starting with > is the attendant's."""
+    ended(skills, {"call_id": f"{uid}:a", "caller_number": caller, "outcome": outcome, "transcript": [
+        {"role": "assistant" if t[0] == ">" else "user", "content": t.lstrip("> ")} for t in said]})
+
+
+def test_a_pin_never_reaches_the_emergency_event(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.tap = FakeTap()
+    skills.route("0400000000", "80.4")
+    run(skills.pin_start(skills.calls["80.4"], {"then": "house"}))
+    skills.checks.clear()  # pin_result has finished before the next tool call brings the words
+    hear(skills, "80.4", "sixty and hurry, she collapsed")
+    assert raised(events) == [{"said": ""}]
+    for uid, said in (("80.5", "2468 hurry it's an emergency"), ("80.6", "Twenty-four sixty, she collapsed"),
+                      ("80.7", "it's an emergency, two four six eight")):  # nobody asked
+        events.clear()
+        skills.route("0400000000", uid)
+        hear(skills, uid, said)
+        assert raised(events) == [{"said": ""}], said
+    events.clear()
+    report(skills, "80.8", "> Please type your PIN on the keypad.", "two four", "> Sorry?", "six eight, she collapsed")
+    report(skills, "80.9", "> Please type your PIN on the keypad.", "2 4 6 8, it's an emergency")
+    report(skills, "80.10", "Oh no, someone collapsed")
+    report(skills, "80.11", "double oh double oh ambulance")
+    report(skills, "80.12", "oh, oh, oh, oh, ambulance")
+    report(skills, "80.13", "Call triple zero, no one is breathing")
+    report(skills, "80.14", "call 000 she collapsed")
+    report(skills, "80.15", "triple zero five, she collapsed")
+    report(skills, "80.16", "000 5 she collapsed")
+    report(skills, "80.17", "triple zero oh ambulance")
+    report(skills, "80.18", "000 000 ambulance")
+    assert [e["said"] for e in raised(events)] == [
+        "", "", "Oh no, someone collapsed", "", "", "Call triple zero, no one is breathing", "call 000 she collapsed",
+        "", "", "", ""]
+
+
+@pytest.mark.parametrize("said, fires", [
+    ("It's not an emergency", False), ("This isn't an emergency.", False), ("No emergency at all", False),
+    ("Don't worry, it's not really an emergency, I'm after Sam", False), ("There's no emergency, just calling", False),
+    ("Not an emergency but she collapsed", True), ("It's not an emergency. Call an ambulance", True),
+    ("If this isn't an emergency, what is?", True), ("How is this not an emergency", True),
+    ("No, emergency!", True), ("No emergency services have come", True), ("Is it not an emergency?", True),
+    ("It's not an emergency, is it?", True), ("Don't tell me it's not an emergency", True),
+    ("No, it's not an emergency.", False), ("it's not really an emergency mate", False), ("not an emergency", False),
+    ("it's not an emergency just call me back", False), ("it's not an emergency or anything", False),
+    ("hi, it's not a emergency", False), ("that's not an emergency", False),
+    ("he says it's not an emergency but it is", True), ("no emergency, please hurry", True),
+    ("you think this is not an emergency", True), ("are you saying it's not an emergency", True),
+    ("tell me this is not an emergency", True), ("surely it's not an emergency right", True),
+    ("it's not an emergency so you reckon he's dying", True), ("No. Emergency.", True), ("no emergency number works", True),
+    ("it's not an emergency but please hurry", True), ("it's not an emergency yeah right", True)])
+def test_saying_it_isnt_an_emergency_doesnt_raise_one(tmp_path, monkeypatch, said, fires):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    info = at.CallInfo("u", caller="0400000000")
+    assert (skills.app.guard.check_input(info, said)[0] == "emergency") is fires  # calls answered here
+    skills.route("0400000000", "80.20")
+    hear(skills, "80.20", said)
+    assert bool(raised(events)) is fires
+
+
+def test_one_emergency_is_raised_once(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("103", "83.1", mode="internal")
+    hear(skills, "83.1", "Help, she collapsed!")
+    hear(skills, "83.1", "help she collapsed")
+    skills.route("103", "83.2", agent="concierge", from_uid="83.1", mode="internal")
+    hear(skills, "83.2", "Help, she collapsed")
+    report(skills, "83.2", "Help. She collapsed.", "I think it's a heart attack")
+    assert raised(events)[1:] == [{"said": "I think it's a heart attack", "call_over": True}]  # new since the last tool
+    assert "emergency" in skills.app.store.get_call("83.2")["flags"]
+    events.clear()
+    report(skills, "83.3", "She collapsed", "Call an ambulance")
+    report(skills, "83.3", "She collapsed", "Call an ambulance", "Hurry, she can't breathe")  # the same call again
+    hear(skills, "83.3", "She collapsed")
+    assert [e["said"] for e in raised(events)] == ["She collapsed", "Hurry, she can't breathe"]
+
+
+def test_an_emergency_after_an_earlier_one_is_not_lost(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "83.5")
+    hear(skills, "83.5", "where's the emergency plumber")
+    report(skills, "83.5", "where's the emergency plumber", "oh god he's collapsed", outcome="transferred")
+    report(skills, "83.5", "he has stopped, call an ambulance", "I said call an ambulance")  # back from the transfer
+    assert [e["said"] for e in raised(events)] == [
+        "where's the emergency plumber", "oh god he's collapsed", "he has stopped, call an ambulance"]
+    report(skills, "83.6", "she collapsed", outcome="transferred")
+    report(skills, "83.6", "sorry, hello again, is anyone there")
+    assert "emergency" in skills.app.store.get_call("83.6")["flags"]
+
+
+def test_an_emergency_before_a_transfer_isnt_marked_as_over(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    report(skills, "83.4", "Get Sam, she collapsed", outcome="transferred")
+    assert raised(events) == [{"said": "Get Sam, she collapsed", "call_over": False}]
+
+
+def test_a_blocked_caller_raises_no_emergency_after_a_restart(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("block", ["0400000000"])
+    report(skills, "84.1", "She collapsed")  # the restart forgot the call
+    assert raised(events) == []
+
+
+# ---- deleting a voice ---------------------------------------------------------------------------------------
+def test_deleting_a_voice_deletes_what_was_learnt_from_calls(tmp_path, monkeypatch):
+    skills, call = checked(tmp_path, monkeypatch, "81.1", ["2468", SPOKEN], ["golden tractor"], [ME])
+    skills.app.store.set_state("voice_call_samples:Sam", [[1.0, 0.0]])
+    call("verify_caller", {"person": "Alex"})
+    call("pin_result")
+    assert call("voice_result")["ok"] and learnt(skills)
+    info = skills.calls["81.1"]
+    info.voice_emb = ("Alex", ME)  # and a call still going on when it is deleted
+    skills.app.voice.forget("Alex")
+    at.learn_voice(skills.app, info)
+    assert learnt(skills) == [] and skills.app.store.all_voiceprints("Alex") == []
+    assert skills.app.store.get_state("voice_call_samples:Sam")  # nobody else's
+
+
+# ---- adding to a message ------------------------------------------------------------------------------------
+def test_an_addition_that_could_not_be_saved_is_not_called_saved(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "82.1")
+    first, more = "I'm running late", "please feed the dog tonight"
+
+    def ask(message):
+        return run(skills.call_tool("take_message", {"caller_name": "Jordan", "message": message, "for_person": "Sam"},
+                                    meta("82.1", "It's Jordan.", first, more)))
+
+    assert ask(first)["ok"] is True
+    real = skills.app._append, skills.app._store
+    monkeypatch.setattr(skills.app, "_append", lambda *a: False)
+    monkeypatch.setattr(skills.app, "_store", lambda *a, **k: None)
+    lost = ask(more)
+    assert lost["ok"] is False and lost["say"] == "Sorry, I couldn't add that to your message."
+    monkeypatch.setattr(skills.app, "_append", real[0])  # the disk has room again: the second try is kept
+    monkeypatch.setattr(skills.app, "_store", real[1])
+    assert ask(more)["ok"] is True
+    kept = [m["message"] for m in skills.app.store.list_messages()]
+    assert len(kept) == 1 and first in kept[0] and more in kept[0]
+
+
+# ---- dates: midnight and daylight saving --------------------------------------------------------------------
+@pytest.mark.parametrize("now, hours", [("2026-10-03T04:00", 22.5), ("2026-04-04T04:00", 24.5)])
+def test_the_review_keeps_its_time_when_the_clocks_change(tmp_path, now, hours):
+    app = make_voice_app(tmp_path)
+    app.cfg["review_time"] = "03:30"
+    when = at.dt.datetime.fromisoformat(now).replace(tzinfo=at.ZoneInfo("Australia/Melbourne"))
+    assert app.seconds_to_review(when) == hours * 3600
+
+
+def test_messages_are_newest_first_when_the_clocks_go_back(tmp_path):
+    store = make_voice_app(tmp_path).store
+    before = at.dt.datetime.fromisoformat("2026-04-05T02:50+11:00").timestamp()
+    for text, epoch in (("first", before), ("second", before + 1200)):  # 02:50, then 02:10 on the new time
+        store.message(None, {"message": text}, epoch)
+    assert [m["message"] for m in store.list_messages()] == ["second", "first"]
+
+
+def test_an_event_from_last_night_isnt_given_a_time_today(tmp_path):
+    app = make_voice_app(tmp_path)
+    app.cfg["lookup_calendars"] = ["calendar.home"]
+    today = at.dt.datetime.now(at.ZoneInfo(app.cfg.timezone)).date()
+    events = [{"summary": "Night shift", "start": f"{today - at.dt.timedelta(days=1)}T22:00:00"},
+              {"summary": "Dentist", "start": f"{today}T09:00:00"}]
+
+    async def post(path, payload, home=""):
+        return {"service_response": {"calendar.home": {"events": events}}}
+
+    app._ha_post = post
+    assert asyncio.run(app.calendar(today, 1)) == "Today: Night shift, Dentist at 9 am."
+
+
+def test_the_weekend_on_a_sunday_is_today():
+    sunday = at.dt.datetime(2026, 12, 27, 10)
+    assert at.lookup_day("this weekend", sunday) == (sunday.date(), 1)
+    assert at.lookup_day("next weekend", sunday) == (at.dt.date(2027, 1, 2), 2)
+    assert at.lookup_day("the weekend", at.dt.datetime(2026, 12, 26, 10)) == (at.dt.date(2026, 12, 26), 2)
+
+
+@pytest.mark.parametrize("date, this, coming, following", [  # December 2026: the 26th is a Saturday
+    (21, (26, 2), 26, 26), (22, (26, 2), 26, 26), (23, (26, 2), 26, 26), (24, (26, 2), 26, 26), (25, (26, 2), 26, 26),
+    (19, (19, 2), 19, 26), (20, (20, 1), 26, 26)])
+def test_which_weekend_is_meant_on_each_day(date, this, coming, following):
+    def ask(day):
+        first, days = at.lookup_day(day, at.dt.datetime(2026, 12, date, 10))
+        assert first.month == 12
+        return first.day, days
+
+    for day in ("weekend", "the weekend", "this weekend", "on the weekend"):
+        assert ask(day) == this
+    for day in ("this coming weekend", "the coming weekend"):
+        assert ask(day) == (coming, 2)
+    for day in ("next weekend", "the next weekend"):
+        assert ask(day) == (following, 2)
+    assert ask("the next few days") == ask("next few days") == (date, 3)

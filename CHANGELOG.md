@@ -6,6 +6,44 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23
+
+### Added
+
+- **An alert on your phone when a caller leaves a message** (`message_alerts`, off by default). It goes to the phone
+  `approval_notify` has for the person the message is for. A message for anyone, a room or someone without a phone
+  goes only to the person you name in `message_alerts`. It shows the name the caller gave, the last 3 digits of their
+  number and the first 100 characters of the message, with longer numbers taken out. A call with a voice check, or a
+  message put together after the call, is never quoted.
+- A message is marked urgent when the caller says it is, in their own words. Urgent alerts are time-sensitive, so they
+  can come through a Focus: at most 3 a day from one number and 10 from all strangers together, then ordinary ones.
+  Ordinary alerts from strangers stop at 30 a day, with one last alert that says new messages are only on the
+  dashboard.
+- **Block number** on the alert puts the caller on the dashboard's block list. It works for 12 hours, and isn't
+  offered for withheld or internal numbers, allowlisted ones, any number a household member was verified from, or a
+  number on a call with a voice check.
+
+### Fixed
+
+- The attendant starts when someone whose phone is in `approval_notify` has been removed from the directory. It stopped
+  with "isn't a person in the directory".
+- AVA calls: an emergency ("someone's collapsed") now raises the `emergency` event for Home Assistant and flags the call,
+  as on calls answered here. The attendant hears an AVA caller only when a tool is used, so the event comes with the next
+  tool call, or else as the call ends.
+- The `emergency` event leaves out what the caller said when a PIN could be in it: any digits, typed or spoken, apart
+  from "triple zero".
+- "It's not an emergency" no longer counts as one, on any call. "It's not an emergency, but she collapsed" still does.
+- Deleting a person's voice also deletes the samples learnt from their calls. They were left in the database, and came
+  back into use if the person enrolled again. To clear samples left by an earlier delete, delete the voice once more.
+- An old recording that couldn't be deleted is tried again at each daily clean-up. Its call was removed from the log, so
+  the file was never looked at again. The call now stays, without its transcript, until the recording is gone.
+- What a caller adds to a message is no longer called saved when neither the messages file nor the database could keep
+  it: the caller hears that it couldn't be added.
+- Dates: the nightly review keeps its time when the clocks change (it ran an hour out, and twice when they went back);
+  new messages stay in order when the clocks go back; a calendar event that began on an earlier day is read out without
+  its start time; "the weekend" asked on a Sunday means that day, and "next weekend" asked on a Saturday
+  means the one a week later.
+
 ## [0.14.2] - 2026-12-23
 
 ### Fixed
