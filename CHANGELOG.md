@@ -33,6 +33,15 @@ All notable changes to this project are documented here. The format follows
   who it is from, when, and their number; long or many messages come in parts ("Say next to hear more"). The
   `read_messages` result keeps its `messages` list, now with only the times.
 
+### Fixed
+
+- AVA calls: a message left after an unanswered transfer could be lost. The call comes back on the same channel as a new
+  conversation, and its end-of-call report was taken for a repeat of the first one, so nothing the caller said was kept.
+- AVA calls: more ways of leaving a message are recognised when the model saved none ("ask Sam to ring me", "give me a
+  call", "tell them the parcel is here"). What a caller tells the message Agent is now kept too, unless they only
+  wanted to hear messages, had a wrong number, or were turned down as a sales call. The report's `agent` field, if AVA
+  is set to send one, says which Agent had the call.
+
 ## [0.13.11] - 2026-12-22
 
 ### Changed

@@ -195,7 +195,8 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
 - `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.
   If the caller asked to leave a message that was never saved, the model fills one in from the transcript
   after the call (the same guards apply); failing that, the caller's own words are kept, marked
-  unconfirmed.
+  unconfirmed. Add `"agent": "{context_name}"` to its payload so that what a caller told the message Agent
+  is always kept too.
 
 With `ari_url` and `skills_rtp_host` set, voice ID and the keypad PIN listen to the AVA call through an
 ARI snoop channel and externalMedia RTP (`skills_rtp_ports`). Those ports only take audio from the host in

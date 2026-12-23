@@ -717,6 +717,7 @@ class CallInfo:
     parts: list[str] = field(default_factory=list)  # of their messages, still to be read out
     read_after: bool = False  # they asked for their messages, which started the check under way: read them if it passes
     fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
+    agent: str = ""  # the AVA Agent that has this call
     timings: list[dict[str, Any]] = field(default_factory=list)  # one entry per reply: what the caller waited for
 
 
@@ -2230,6 +2231,14 @@ class Guard:
 CALLER_LEAVES_MESSAGE = re.compile(
     r"\b(leave|take|give|pass on)\b[^.?!]{0,25}\bmessage\b|\bpass (it|that|this) on\b|\blet (?!me\b)\w+ know\b"
     r"|\btell (?!me\b)\w+ (that|i|i'm|to|we)\b|\b(call|ring) me back\b", re.I)
+# The same said another way: "ask Sam to ...", "give me a call", "tell them the parcel is here", "get back to me".
+CALLER_PASSES_ON = re.compile(
+    r"\bask (?!(me|you|if)\b)(\w+ ){1,3}?to\b|\btell (?!(me|us|you)\b)\w+ \w+"
+    r"|\b(get|have|want|need|like) (?!(me|you|i|to)\b)(\w+ ){1,3}?(to )?(call|ring|phone|text) (me|us|back)\b"
+    r"|\bgive me a (call|ring|bell|buzz)\b|\bget back to me\b|\breturn my call\b|\b(call|ring|phone) me back\b", re.I)
+# ... unless they rang to hear their messages, misdialled, or were selling something and were turned down.
+NOT_A_MESSAGE = re.compile(r"\bmessages\b|\bwrong number\b|\bmis-?dial", re.I)
+DECLINED = re.compile(r"\bnot interested\b|\bno,? thank(s| you)\b|\b(sales|marketing) calls?\b", re.I)
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
 
@@ -4906,7 +4915,8 @@ class Skills:
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
         self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
-        self.ended: dict[str, float] = {}  # call ids already logged: AVA's webhook can come twice
+        # call id -> (when, AVA's own id of that conversation, transferred): AVA's webhook can come twice
+        self.ended: dict[str, tuple[float, str, bool]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
 
@@ -4936,6 +4946,9 @@ class Skills:
                 not info.caller and self.cfg.withheld_policy == "message_only"):
             return agents["message_only"]
         return agents["screen"]
+
+    def _message_agent(self) -> str:
+        return str((self.cfg.get("ava_agents") or {}).get("message_only") or DEFAULTS["ava_agents"]["message_only"])
 
     def handoff_from(self, info: CallInfo, want: str, from_uid: str) -> CallInfo | None:
         """The earlier leg a handover to Agent want may continue, or None when it isn't allowed: house phones,
@@ -4987,6 +5000,7 @@ class Skills:
         if len(self.calls) > 200:
             cutoff = time.time() - 3600
             self.calls = {k: v for k, v in self.calls.items() if v.created > cutoff}
+        info.agent = agent
         self.calls[uid] = info
         self.app.call_started(info)
         if info.blocked:
@@ -5424,17 +5438,21 @@ class Skills:
             task.cancel()
         elif check and self.tap is not None:
             await self.tap.stop(check["listening"])
+        conversation, before = str(body.get("call_id")), self.ended.get(uid)
         if info is None:
-            if not uid or uid in self.ended or not body.get("transcript"):
+            if not uid or (before and before[1] == conversation) or not body.get("transcript"):
                 return
-            # A call that never came through /ava/route (the message Agent after an unanswered transfer runs as
-            # a new call): log it and keep its message like any other.
+            # A call that never came through /ava/route: log it and keep its message like any other. The message
+            # Agent after an unanswered transfer is one, on the same channel but as a new conversation.
             info = self.classify(body.get("caller_number"), uid)
+            if before and before[2]:
+                info.agent = self._message_agent()
             self.app.call_started(info)
-        self.ended[uid] = time.time()
+        info.agent = str(body.get("agent") or info.agent)
+        self.ended[uid] = (time.time(), conversation, body.get("outcome") == "transferred")
         if len(self.ended) > 500:
             cutoff = time.time() - 3600
-            self.ended = {k: v for k, v in self.ended.items() if v > cutoff}
+            self.ended = {k: v for k, v in self.ended.items() if v[0] > cutoff}
         outcome = str(body.get("outcome") or "")
         if outcome == "transferred":
             info.action = "transfer"
@@ -5452,10 +5470,19 @@ class Skills:
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
-        """The caller asked to leave a message but none was saved: keep their own words, marked as such."""
+        """The caller asked to leave a message, or told the message Agent something, but none was saved: keep their
+        own words, marked as such."""
         said = [t["text"] for t in history if t["role"] == "caller"]
-        if not any(CALLER_LEAVES_MESSAGE.search(t) for t in said) or len(" ".join(said).split()) < 4:
-            return  # the AI offering a message, or the caller asking to hear theirs, isn't a message to keep
+        text = " ".join(said)
+        if len(text.split()) < 4:
+            return
+        if not any(CALLER_LEAVES_MESSAGE.search(t) for t in said):
+            # The AI offering a message, or the caller asking to hear theirs, isn't a message to keep.
+            if NOT_A_MESSAGE.search(text) or any(DECLINED.search(t["text"]) for t in history if t["role"] != "caller"):
+                return
+            told = info.agent == self._message_agent() and len(text.split()) >= 8  # more than a greeting and a name
+            if not told and not CALLER_PASSES_ON.search(text):
+                return
         info.heard = said  # the attendant's own guards check the model's fields against these words
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
             if not self.app.busy():

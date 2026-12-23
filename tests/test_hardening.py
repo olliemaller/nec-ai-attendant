@@ -7,7 +7,7 @@ import pytest
 
 import attendant as at
 import voiceid as vid
-from test_skills import FakeTap, PairStt, asks, meta, run, skills_for, voice_ready
+from test_skills import FakeTap, PairStt, asks, ended, fake_llm, meta, run, skills_for, voice_ready
 from test_voice import ME, SOMEONE_ELSE, Script, enrol_alex, make_voice_app, session_for
 
 
@@ -390,3 +390,70 @@ def test_messages_on_a_call_answered_here_stay_out_of_the_models_history(tmp_pat
     s.listen = typed
     note = run(s.pin_check(info, "", "", "messages"))
     assert any("open the garage" in x for x in script.said) and "garage" not in note
+
+
+# ---- messages nobody saved --------------------------------------------------------------------------------------------
+BACK = [{"role": "assistant", "content": "Sorry, they're not answering. Can I take a message?"},
+        {"role": "user", "content": "It's Kim, on 0400 000 000."},
+        {"role": "user", "content": "Could you ask them to call me back about the fishing trip on Saturday?"}]
+
+
+def kept(tmp_path, monkeypatch, *said, uid="50.1", agent="", first=None, routed=False, reply=""):
+    """The messages kept after a call on which the model saved none. first: the outcome of an earlier leg."""
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    fake_llm(skills, monkeypatch, fail=True)
+    if first or routed:
+        skills.route("0400000000", uid)
+    if first:
+        ended(skills, {"call_id": f"{uid}:a", "caller_number": "0400000000", "outcome": first,
+                       "transcript": [{"role": "user", "content": "Can I speak to Sam please?"}]})
+    body = {"call_id": f"{uid}:b", "caller_number": "0400000000", "outcome": "caller_hangup", "transcript": [
+        *({"role": "user", "content": t} for t in said), *([{"role": "assistant", "content": reply}] if reply else [])]}
+    if agent:
+        body["agent"] = agent
+    ended(skills, body)
+    ended(skills, body)  # AVA's webhook can come twice
+    return [m["message"] for m in skills.app.store.list_messages()], skills
+
+
+@pytest.mark.parametrize("routed, first", [(False, None), (True, None), (True, "transferred")])
+def test_a_request_to_be_called_back_is_kept(tmp_path, monkeypatch, routed, first):
+    # After an unanswered transfer the call comes back on the same channel, as a new conversation without a route.
+    got, skills = kept(tmp_path, monkeypatch, *(t["content"] for t in BACK if t["role"] == "user"), first=first,
+                       routed=routed)
+    assert len(got) == 1 and "fishing trip on Saturday" in got[0]
+    assert skills.app.store.get_call("50.1")["outcome"] == "message"
+
+
+@pytest.mark.parametrize("said", [
+    "Could you get Sam to give me a call about the boat?", "Ask Alex to bring the ladder on Sunday please.",
+    "Please have him ring me when he's in.", "Tell them the parcel is at the shop.", "Can she get back to me today?",
+    "Could you ask them to. Call me back about the boat?"])
+def test_passing_something_on_counts_as_a_message(tmp_path, monkeypatch, said):
+    assert len(kept(tmp_path, monkeypatch, said)[0]) == 1
+
+
+NOT_MESSAGES = [
+    ("Hi, it's Sam here. Can you please read me any new messages that I have today?", ""),
+    ("Can I ask you to play my messages for me now please, I'm Alex.", ""),
+    ("Hello, I'm calling from Example Solar about a great offer on your power bill this month.",
+     "No thank you, we're not interested. Goodbye."),
+    ("Oh sorry, I think I've got the wrong number, I was after the bakery on the corner.", ""),
+    ("Hello? Hello, is anyone there?", ""),
+]
+
+
+@pytest.mark.parametrize("first", [None, "transferred"])
+@pytest.mark.parametrize("said, reply", NOT_MESSAGES)
+def test_other_calls_are_still_not_kept(tmp_path, monkeypatch, said, reply, first):
+    assert kept(tmp_path, monkeypatch, said, first=first, reply=reply, agent="messages_only")[0] == []
+
+
+SUBSTANCE = "It's Kim from next door, your sprinkler has been running all night and the garden is flooded."
+
+
+def test_what_someone_tells_the_message_agent_is_kept(tmp_path, monkeypatch):
+    assert len(kept(tmp_path / "a", monkeypatch, SUBSTANCE, agent="messages_only")[0]) == 1  # the webhook says so
+    assert len(kept(tmp_path / "b", monkeypatch, SUBSTANCE, first="transferred")[0]) == 1  # back from a transfer
+    assert kept(tmp_path / "c", monkeypatch, SUBSTANCE)[0] == []  # which Agent it was isn't known
+    assert kept(tmp_path / "d", monkeypatch, SUBSTANCE, agent="receptionist")[0] == []
