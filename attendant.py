@@ -4905,8 +4905,7 @@ class App:
         return msg_id
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
-        """The message saved earlier on this call, updated in place: no second message, nothing announced again
-        (only an alert that it's urgent, if it wasn't before)."""
+        """The message saved earlier on this call, updated in place: no second message, nothing announced again."""
         info.message_for = clean_arg(args.get("for_person")) or "anyone"
         if info.test:
             return
@@ -4916,7 +4915,7 @@ class App:
         if msg_id is not None:
             self._store("message update", "update_message", msg_id, record)
         LOG.info("[%s] message updated", info.uuid[:8])
-        self.alert_message(info, args)
+        self.alert_message(info, args)  # only if it has become urgent
 
     async def _notify(self, record: dict[str, Any]) -> None:
         import httpx
