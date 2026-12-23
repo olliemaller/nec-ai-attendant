@@ -242,7 +242,7 @@ and with the same administrator token:
 - **Block number** (press and hold) puts the caller on the dashboard's block list, and a short notification confirms
   it. No confirmation means the number wasn't blocked. The button works for 12 hours. It isn't there for withheld
   numbers, numbers of six digits or fewer, house phones, the directory, the allowlist, or a number a household member
-  was verified from (as far back as the call log goes), because caller ID can be faked; this is checked again at the
+  was verified from (as far back as the call log goes) or is on a call from with a voice check, because caller ID can be faked; this is checked again at the
   tap. It's also left out when Home Assistant can't tell the attendant about taps.
 - **After a restart of the attendant** the buttons on older alerts do nothing: use the dashboard. While Home Assistant
   restarts, taps are lost too; the attendant connects again within about 30 seconds and the buttons work again.

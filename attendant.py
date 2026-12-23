@@ -3883,6 +3883,7 @@ class App:
         # "Block number" buttons still out: action name -> (number, phones, when it stops working)
         self.block_buttons: dict[str, tuple[str, list[str], float]] = {}
         self.block_listener: asyncio.Task[Any] | None = None
+        self.taps_refused = -math.inf  # when Home Assistant last refused to tell this token about taps
         self.block_listening = asyncio.Event()  # set while Home Assistant would tell us about a tap
         self.stock_cache: dict[str, tuple[float, str]] = {}  # ticker -> (when, spoken price): kept five minutes
         if cfg.get("db_file"):
@@ -5006,12 +5007,16 @@ class App:
 
     def can_block(self, number: str) -> bool:
         """Whether a phone alert may block this number. Caller ID can be faked, so never a withheld or short
-        (internal) number, one in the directory or on the allowlist, or one a household member was verified from."""
+        (internal) number, one in the directory or on the allowlist, one a household member was verified from, or one
+        on a call with a voice check now (the database has that only once the call is over)."""
         digits = re.sub(r"\D", "", number)
         if self.store is None or len(digits) <= 6:
             return False
         try:
-            ours = [*self.cfg.directory, *self.store.numbers("allow")]
+            live = [*self.calls.values(), *(self.skills.calls.values() if self.skills else ())]
+            ended = self.skills.recent.values() if self.skills else ()
+            ours = [*self.cfg.directory, *self.store.numbers("allow"),
+                    *(i.caller for i in live if i.checked or i.voice_person), *(i.caller for i in ended if i.voice_person)]
             return not (self.store.verified_from(digits[-9:])
                         or any(re.sub(r"\D", "", n)[-9:] == digits[-9:] for n in ours))
         except Exception as exc:  # noqa: BLE001
@@ -5021,6 +5026,8 @@ class App:
     async def _block_button(self, number: str, phones: list[str]) -> str:
         """A new action name for a "Block number" button, or "" when a tap couldn't be heard (HA not answering, or
         its token isn't an administrator's). All of them share one listener, running while any is out."""
+        if time.monotonic() - self.taps_refused < 600:  # don't hold every alert up to be refused again
+            return ""
         action = f"ATT_BLOCK_{secrets.token_hex(16)}"
         self.block_buttons[action] = (number, phones, time.monotonic() + BLOCK_FOR)
         if self.block_listener is None or self.block_listener.done():
@@ -5055,6 +5062,8 @@ class App:
                     self.block_listening.clear()  # before closing, so a new button waits for the next connection
             except Exception as exc:  # noqa: BLE001 - HA restarting: try again
                 self.block_listening.clear()
+                if isinstance(exc, RuntimeError):  # from _phone_taps: refused, not just away
+                    self.taps_refused = time.monotonic()
                 if pause == 1:
                     LOG.warning("not listening for Block number taps, trying again: %s", type(exc).__name__)
                 await asyncio.sleep(pause)

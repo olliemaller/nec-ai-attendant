@@ -237,7 +237,8 @@ In 24 hours: 3 urgent alerts per number and 10 in all (then ordinary ones), and 
 While any button is out (12 hours each) the engine keeps one WebSocket subscription to
 `mobile_app_notification_action`, as above, and connects again when it drops. An event whose data.action is exactly
 that name adds the number to the "block" list of /api/lists/block, once, and the same phones get "Number blocked" or
-"Number not blocked". The buttons are kept in memory only: after an engine restart they are ignored.
+"Number not blocked". PUT /api/lists/block replaces the whole list, so a dashboard page that read it before the tap
+and saves it afterwards takes the number off again: read the list just before saving. The buttons are kept in memory only: after an engine restart they are ignored.
 
 ## Recording
 Asterisk MixMonitor writes /var/spool/asterisk/monitor/attendant/<call_id>.wav; the engine

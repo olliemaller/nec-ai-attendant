@@ -393,6 +393,33 @@ def test_allowlisted_and_household_numbers_cant_be_blocked(tmp_path):
     assert not app.can_block("0400000001")
 
 
+@pytest.mark.parametrize("over", [{"checked": True}, {"voice_person": "Alex"}])
+def test_a_number_on_a_live_call_with_a_voice_check_cant_be_blocked(tmp_path, monkeypatch, over):
+    app = ava(tmp_path, monkeypatch).app
+    live = caller(caller="+61400000000", **over)
+    for calls in (app.calls, app.skills.calls):
+        calls["u9"] = live
+        assert not app.can_block(CALLER) and app.can_block("0400000001")
+        del calls["u9"]
+        assert app.can_block(CALLER)
+    app.skills.recent["u9"] = live  # just ended: the database may not have it yet
+    assert app.can_block(CALLER) is ("voice_person" not in over)
+
+
+def test_a_number_being_checked_since_is_refused_at_the_tap(tmp_path):
+    app = alert_app(tmp_path)
+
+    async def scenario(ha):
+        await leave(app, caller())
+        await until(lambda: ha.sent)
+        app.calls["u9"] = caller(checked=True)  # from now on, someone on a call from it is being checked
+        await ha.tap(button_of(ha))
+        await until(lambda: len(ha.sent) == 2)
+
+    ha = with_ha(app, scenario)
+    assert app.store.numbers("block") == [] and ha.sent[1][1]["title"] == "Number not blocked"
+
+
 def test_a_number_allowlisted_since_is_refused_at_the_tap(tmp_path):
     app = alert_app(tmp_path)
 
@@ -443,6 +470,21 @@ def test_no_button_when_taps_cant_be_heard(tmp_path):
 
     ha = with_ha(app, scenario, FakeHA(admin=False))
     assert "data" not in ha.sent[0][1] and not app.block_buttons
+
+
+def test_a_refused_token_delays_only_the_first_alert(tmp_path):
+    app = alert_app(tmp_path, ha_timeout=0.5)
+
+    async def scenario(ha):
+        await leave(app, caller())
+        await until(lambda: ha.sent)
+        await until(app.block_listener.done)
+        connects = ha.connects
+        await leave(app, caller(caller="0400000001", call_id="c2"))
+        await asyncio.sleep(0.2)  # well inside ha_timeout
+        assert len(ha.sent) == 2 and ha.connects == connects
+
+    with_ha(app, scenario, FakeHA(admin=False))
 
 
 def test_home_assistant_down_loses_no_message_and_holds_nothing_up(tmp_path):
