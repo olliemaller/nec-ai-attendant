@@ -1090,6 +1090,65 @@ def test_route_refuses_parameters_smuggled_in_the_caller_id(tmp_path, monkeypatc
     assert not any(f.startswith("handoff:") for f in skills.calls["33.2"].flags)  # refused
 
 
+def test_the_answering_and_recording_switches_reach_the_dialplan(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    app, cfg = skills.app, skills.cfg
+    app.store.set_numbers("block", ["0491570199"])
+    cfg["record_calls"], cfg["answering_outside"] = True, True
+    n = iter(range(1, 50))
+
+    def ask(caller="0491570156", mode="outside", **kw):
+        uid = f"70.{next(n)}"
+        return uid, skills.route(caller, uid, mode=mode, switches=True, **kw)
+
+    first, got = ask()
+    assert got == "receptionist_screen:record" and skills.calls[first].recorded
+    assert ask("103", "internal")[1] == "household_internal"  # house phones are never recorded
+    assert ask(agent="concierge", from_uid=first)[1] == "receptionist_screen"  # a later leg: already recorded
+    assert ask("0491570199")[1] == "block"
+    assert skills.route("0491570156", "70.90", mode="outside") == "receptionist_screen"  # an older dialplan
+    cfg["record_calls"] = False
+    assert ask()[1] == "receptionist_screen"
+
+    cfg["answering_outside"], cfg["max_calls_per_hour"] = False, 1
+    busy = app.busy()
+    for _ in range(3):  # however often they ring, the house phones ring
+        uid, got = ask("0491570157")
+        assert got == "house" and uid not in skills.calls
+        assert app.store.get_call(uid)["outcome"] == "fallback"
+    assert app.busy() == busy
+    assert ask("0491570199")[1] == "block"
+    assert ask("103", "internal")[1] == "household_internal"
+    assert ask(agent="reception", from_uid=first)[1] != "house"  # already talking: no ringing mid-call
+    assert skills.route("0491570158", "70.91", mode="outside") == "receptionist_screen"  # an older dialplan
+
+
+def test_a_waiting_voice_setup_ignores_the_switches(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("allow", ["0491570100"])
+    monkeypatch.setattr(skills.app.voice, "waiting", lambda: True)
+    skills.cfg["record_calls"], skills.cfg["answering_outside"] = True, True
+    assert skills.route("0491570100", "72.1", mode="outside", switches=True) == "voice_setup"
+    skills.cfg["answering_outside"] = False
+    assert skills.route("0491570100", "72.2", mode="outside", switches=True) == "voice_setup"
+
+
+def test_route_takes_the_switches_parameter(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.cfg["answering_outside"] = False
+
+    async def go():
+        async with TestClient(TestServer(skills.web_app())) as client:
+            async def ask(qs):
+                return await (await client.get("/ava/route?" + qs, headers={"Authorization": f"Bearer {TOKEN}"})).text()
+
+            return [await ask("caller=0491570156&uid=71.1&mode=outside&switches=1"),
+                    await ask("caller=0491570156&uid=71.2&mode=outside"),
+                    await ask("caller=103&mode=internal&uid=71.3&mode=outside&switches=1")]
+
+    assert run(go()) == ["house", "receptionist_screen", "house"]
+
+
 def test_only_calls_ava_is_talking_to_count_as_busy(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     skills.app.store.set_numbers("block", ["0491570199"])

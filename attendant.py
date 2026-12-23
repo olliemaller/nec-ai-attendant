@@ -698,7 +698,7 @@ class CallInfo:
     saved: list[str] = field(default_factory=list)  # messages saved on this call (normalised text)
     messages: dict[str, dict[str, Any]] = field(default_factory=dict)  # who for -> {"id", "record"} on this call
     call_id: str = ""  # Asterisk UNIQUEID: one id for the whole call, across missed-transfer returns
-    recorded: bool = False  # the dialplan records this call (decided at FastAGI start)
+    recorded: bool = False  # the dialplan records this call (decided as it comes in)
     after_hours: bool = False  # an outside, not allowlisted call inside the after-hours window: messages only
     message_for: str = ""  # who the last message on this call was for (shown in the dashboard)
     blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "rate", "busy" or ""
@@ -5031,8 +5031,11 @@ class Skills:
             return None
         return prev
 
-    def route(self, caller_raw: Any, uid: str, agent: str = "", from_uid: str = "", mode: str = "") -> str:
+    def route(self, caller_raw: Any, uid: str, agent: str = "", from_uid: str = "", mode: str = "",
+              switches: bool = False) -> str:
         """Called by the dialplan before AVA answers: which Agent takes this call ('block' = hang up).
+        switches: this dialplan also follows the dashboard's switches: 'house' = ring the house phones (answering
+        outside is off), and ':record' after the Agent = record the call. An older dialplan never gets either.
         mode: the dialplan's route ('internal' only from the house phones' context; anything else is outside).
         agent/from_uid: a handover from the call from_uid to that Agent, given only when allowed."""
         uid = self._uid(uid)
@@ -5066,6 +5069,15 @@ class Skills:
                     and self.app.voice.waiting()):
                 agent = "voice_setup"
                 info.flags.append("voice_setup")
+            if (switches and not want and info.mode == "outside" and agent != "voice_setup"
+                    and info.blocked != "blocklist" and not self.cfg.answering_outside):
+                LOG.info("[ava %s] outside call while answering is off: ringing the house", uid)
+                self.app.call_started(info)
+                self.app._store("end", "call_ended", uid, "fallback")
+                return "house"  # not in self.calls: AVA never gets this call
+            # Only a call's first leg: its recording runs on through a handover.
+            info.recorded = (switches and not want and info.mode == "outside" and not info.blocked
+                             and agent != "voice_setup" and bool(self.cfg.get("record_calls")))
         if len(self.calls) > 200:
             cutoff = time.time() - 3600
             self.calls = {k: v for k, v in self.calls.items() if v.created > cutoff}
@@ -5075,7 +5087,7 @@ class Skills:
         if info.blocked:
             info.flags.append(f"blocked:{info.blocked}")
         LOG.info("[ava %s] call from %s: %s", uid, mask_number(info.caller) or "withheld", agent)
-        return agent
+        return f"{agent}:record" if info.recorded else agent
 
     @staticmethod
     def _uid(raw: Any) -> str:
@@ -5625,14 +5637,15 @@ class Skills:
 
         async def route(request: Any) -> Any:
             q = request.query
+            switches = "1" in q.getall("switches", [])
             # A dialplan that pastes caller ID into the URL raw lets "103&mode=internal" add a parameter: refuse
             # repeats and a caller that isn't a plain number, and treat the call as outside with no handover.
             if any(len(q.getall(k)) > 1 for k in q) or not re.fullmatch(r"\+?\d{0,15}", q.get("caller", "")):
                 LOG.warning("/ava/route with a repeated parameter or a caller ID that isn't a number: outside")
                 uid = q.get("uid") if len(q.getall("uid", [])) == 1 else ""
-                return web.Response(text=self.route(q.get("caller"), uid))
+                return web.Response(text=self.route(q.get("caller"), uid, switches=switches))
             return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", ""),
-                                                q.get("mode", "")))
+                                                q.get("mode", ""), switches))
 
         async def briefing(request: Any) -> Any:
             return web.json_response({"briefing": await self.briefing(request.query.get("uid"))})

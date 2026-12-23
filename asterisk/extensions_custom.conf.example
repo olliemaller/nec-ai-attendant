@@ -76,6 +76,12 @@ exten => s,1,NoOp(NEC AI attendant for a number ending in ${CALLERID(num):-3} mo
 ; Add &mode=${ATT_MODE} to the /ava/route URL you already call (keep its Authorization: Bearer header), e.g.
 ; Filter the caller ID to digits and URI-encode every value: a raw "103&mode=internal" would add a parameter.
 ;  same => n,Set(ROUTE=${CURL(http://192.0.2.10:8097/ava/route?caller=${URIENCODE(${FILTER(0-9+,${CALLERID(num)})})}&uid=${URIENCODE(${UNIQUEID})}&mode=${URIENCODE(${ATT_MODE})})})
+; With &switches=1 the answer also follows the dashboard's switches: "house" = ring the house phones, and
+; "<agent>:record" = record this call. Split it before you use it:
+;  same => n,Set(AVA_REC=${CUT(ROUTE,:,2)})
+;  same => n,Set(ROUTE=${CUT(ROUTE,:,1)})
+;  same => n,GotoIf($["${ROUTE}" = "house"]?house)
+;  same => n,ExecIf($["${AVA_REC}" = "record"]?MixMonitor(/var/spool/asterisk/monitor/attendant/${UNIQUEID}.wav))
 
 [from-sl2100]
 exten => 900,1,Set(ATT_MODE=internal)

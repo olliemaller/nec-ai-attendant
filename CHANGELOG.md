@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-23
+
 ### Security
 
 - Voice check: a colour or object that wasn't asked for, or more than a few other words, now fails the answer. A
@@ -45,6 +47,12 @@ All notable changes to this project are documented here. The format follows
 - Lines older than `retention_days` are now cleared from `calls.jsonl` and `messages.jsonl`. A message that isn't marked
   done stays in the database, as before.
 - The example dialplan logs only the last three digits of a caller's number. Update your own copy to match.
+
+### Added
+
+- AVA calls can follow the dashboard's **Answering outside** and **Record calls** switches, as the attendant's own calls
+  do: add `&switches=1` to the dialplan's `/ava/route` lookup and handle its two new answers (see the README and
+  `asterisk/extensions_custom.conf.example`). Dialplans that don't ask for it are unchanged.
 
 ### Fixed
 
