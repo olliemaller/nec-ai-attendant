@@ -772,12 +772,26 @@ def test_one_emergency_is_raised_once(tmp_path, monkeypatch):
     skills.route("103", "83.2", agent="concierge", from_uid="83.1", mode="internal")
     hear(skills, "83.2", "Help, she collapsed")
     report(skills, "83.2", "Help. She collapsed.", "I think it's a heart attack")
-    assert len(raised(events)) == 1 and "emergency" in skills.app.store.get_call("83.2")["flags"]
+    assert raised(events)[1:] == [{"said": "I think it's a heart attack", "call_over": True}]  # new since the last tool
+    assert "emergency" in skills.app.store.get_call("83.2")["flags"]
     events.clear()
     report(skills, "83.3", "She collapsed", "Call an ambulance")
     report(skills, "83.3", "She collapsed", "Call an ambulance", "Hurry, she can't breathe")  # the same call again
     hear(skills, "83.3", "She collapsed")
-    assert raised(events) == [{"said": "She collapsed", "call_over": True}]
+    assert [e["said"] for e in raised(events)] == ["She collapsed", "Hurry, she can't breathe"]
+
+
+def test_an_emergency_after_an_earlier_one_is_not_lost(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "83.5")
+    hear(skills, "83.5", "where's the emergency plumber")
+    report(skills, "83.5", "where's the emergency plumber", "oh god he's collapsed", outcome="transferred")
+    report(skills, "83.5", "he has stopped, call an ambulance", "I said call an ambulance")  # back from the transfer
+    assert [e["said"] for e in raised(events)] == [
+        "where's the emergency plumber", "oh god he's collapsed", "he has stopped, call an ambulance"]
+    report(skills, "83.6", "she collapsed", outcome="transferred")
+    report(skills, "83.6", "sorry, hello again, is anyone there")
+    assert "emergency" in skills.app.store.get_call("83.6")["flags"]
 
 
 def test_an_emergency_before_a_transfer_isnt_marked_as_over(tmp_path, monkeypatch):

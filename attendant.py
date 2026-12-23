@@ -5318,6 +5318,8 @@ class Skills:
         info.checked = earlier is not None and earlier.checked
         if uid in self.ended:  # the same call again
             info.emergencies = self.ended[uid][3]
+            if info.emergencies:
+                info.flags.append("emergency")
         return info
 
     def agent_for(self, info: CallInfo) -> str:
@@ -5442,7 +5444,7 @@ class Skills:
         yet: theirs, or "" when a PIN could be in them."""
         out = []
         for text in said:
-            key = re.sub(r"\W+", "", text.lower())
+            key = re.sub(r"\W+", "", text[:500].lower())  # as much as a tool call shows
             if info.blocked or key in info.emergencies or not is_emergency(text):
                 continue
             info.emergencies.add(key)
@@ -5910,11 +5912,11 @@ class Skills:
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
-        if not info.emergencies:  # said after the last tool call, or on a call without one: one event for them all
-            info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
-            for words in self._emergencies(info, [t for t in raw if is_emergency(t)][:1]):
-                # Waited for, so that it reaches Home Assistant before "ended".
-                await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
+        # Said after the last tool call, or on a call without one: one event for them all.
+        info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
+        for words in self._emergencies(info, raw)[:1]:
+            # Waited for, so that it reaches Home Assistant before "ended".
+            await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
         if outcome != "transferred" and not info.message_for:
             self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook
         info.heard = [t["text"] for t in history if t["role"] == "caller"] or info.heard  # up to the very end
