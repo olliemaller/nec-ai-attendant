@@ -148,10 +148,13 @@ def test_a_strangers_words_are_kept_short_and_plain(tmp_path):
     assert at.alert_words("it's four seven two nine") == "it's [number]"
     assert at.alert_words("a <b>bold</b> one") == "a b bold /b one"
     for code in ("fourteen ninety two", "twenty twenty", "four hundred seventy two", "four hundred and seventy two",
-                 "4/7/2/9", "4 and 7 and 2 and 9", "ten thirty", "two thousand and six", "double four nine one"):
+                 "4/7/2/9", "4 and 7 and 2 and 9", "ten thirty", "two thousand and six", "double four nine one",
+                 "one thousand", "four seven um two nine", "4 then 7 then 2 then 9", "4:7:2:9", "4\u20117\u20112\u20119",
+                 "4\u00b77\u00b72\u00b79", "4_7_2_9"):
         assert at.alert_words(f"my code is {code} thanks") == "my code is [number] thanks", code
-    for time_said in ("at ten thirty", "before twelve forty five", "at 10.30", "at six", "for twenty minutes"):
+    for time_said in ("at ten thirty", "before twelve forty five", "at 10.30", "10:30", "at six", "for twenty minutes"):
         assert at.alert_words(f"call me {time_said} please") == f"call me {time_said} please"
+    assert at.alert_words("the code's from twelve thirty four") == "the code's from [number]"
     assert at.alert_words("at ten thirty two nine") == "at [number]"
     assert at.alert_words("call 0400 000 000 before 6:30") == "call [number] before 6:30"
     assert len(at.alert_words("word " * 100)) <= at.ALERT_CHARS

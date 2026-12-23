@@ -2148,15 +2148,18 @@ def says_urgent(heard: list[str]) -> bool:
 TENS = r"(?:ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty)"
 DIGIT = rf"(?:\d|\b(?:{'|'.join(NUMBER_WORDS)})\b)"
 LONGER = rf"\b(?:{TENS}|hundred|thousand|double|triple)\b"  # worth two digits or more
-SPOKEN_NUMBER = re.compile(rf"(?:{DIGIT}|{LONGER})(?:(?:[\s,./\u2013\u2014-]|\band\b)*(?:{DIGIT}|{LONGER}))+", re.I)
-TIME_BEFORE = re.compile(r"\b(?:at|by|before|after|until|till|around|about|from)\s+$", re.I)
+SPOKEN_NUMBER = re.compile(rf"(?:{DIGIT}|{LONGER})(?:(?:[\W_]|\b(?:and|then|um|uh)\b)*(?:{DIGIT}|{LONGER}))+", re.I)
+TIME_BEFORE = re.compile(r"\b(?:at|by|before|after|until|till|around|about)\s+$", re.I)
 CLOCK_TIME = re.compile(rf"(?:ten|eleven|twelve)[\s-]+{TENS}(?:[\s-]+{DIGIT})?|1[0-2]\.[0-5]\d", re.I)
+DIGITAL_TIME = re.compile(r"[01]?\d:[0-5]\d|2[0-3]:[0-5]\d")
 
 
 def hide_number(m: re.Match[str]) -> str:
-    """[number] for four digits or more, said or written; "ten thirty" stays only where a time belongs ("at ...")."""
-    digits = len(re.findall(DIGIT, m[0], re.I)) + 2 * len(re.findall(LONGER, m[0], re.I))
-    is_time = CLOCK_TIME.fullmatch(m[0]) and TIME_BEFORE.search(m.string[:m.start()])
+    """[number] for four digits or more, said or written; "ten thirty" stays only where a time belongs ("at ...").
+    A best effort: there are always more ways to say a code."""
+    digits = (len(re.findall(DIGIT, m[0], re.I)) + 2 * len(re.findall(LONGER, m[0], re.I))
+              + len(re.findall("thousand", m[0], re.I)))
+    is_time = DIGITAL_TIME.fullmatch(m[0]) or (CLOCK_TIME.fullmatch(m[0]) and TIME_BEFORE.search(m.string[:m.start()]))
     return m[0] if digits < 4 or is_time else "[number]"
 
 
