@@ -195,7 +195,7 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "approval_notify": ("approval_notify", "approval"),
     "approval_required": ("approval_required", bool),
     "approval_timeout": ("approval_timeout", int),
-    "message_alerts": ("message_alerts", bool),
+    "message_alerts": ("message_alerts", "text0:40"),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),

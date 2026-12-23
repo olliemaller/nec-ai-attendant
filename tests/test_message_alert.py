@@ -57,7 +57,7 @@ async def until(check):
 
 
 def alert_app(tmp_path, **cfg):
-    app = make_voice_app(tmp_path, **{"approval_notify": PHONES, "message_alerts": True, "ha_timeout": 1, **cfg})
+    app = make_voice_app(tmp_path, **{"approval_notify": PHONES, "message_alerts": "Sam", "ha_timeout": 1, **cfg})
     app.ha_token = "tok"
 
     async def ha_event(info, stage, **extra):
@@ -121,15 +121,15 @@ def test_the_alert_goes_to_the_person_it_is_for(tmp_path):
 
 
 @pytest.mark.parametrize("for_person, title", [("anyone", "Phone message"), ("the study", "Phone message for the study")])
-def test_a_message_for_nobody_with_a_phone_goes_to_every_phone(tmp_path, for_person, title):
+def test_a_message_for_nobody_with_a_phone_goes_to_the_chosen_person(tmp_path, for_person, title):
     phones, body = one_alert(alert_app(tmp_path), caller(), for_person=for_person)
-    assert phones == ["mobile_app_alexs_phone", "mobile_app_sams_phone"] and body["title"] == title
+    assert phones == ["mobile_app_sams_phone"] and body["title"] == title
 
 
-@pytest.mark.parametrize("over, info", [({"message_alerts": False}, {}), ({"approval_notify": {}}, {}),
+@pytest.mark.parametrize("over, info", [({"message_alerts": ""}, {}), ({"approval_notify": {}}, {}),
                                         ({}, {"test": True})])
 def test_off_without_phones_or_on_a_test_call_nothing_is_sent(tmp_path, over, info):
-    assert at.DEFAULTS["message_alerts"] is False
+    assert at.DEFAULTS["message_alerts"] == ""
     app = alert_app(tmp_path, **over)
 
     async def scenario(ha):
@@ -254,24 +254,25 @@ def test_a_flood_of_messages_ends_in_one_last_alert(tmp_path, monkeypatch):
             app.call_started(info)
             await leave(app, info)
             await asyncio.sleep(0.05)
-        await until(lambda: len(ha.sent) == 4)  # two alerts, then the last one on both phones
+        await until(lambda: len(ha.sent) == 3)  # two alerts, then the last one
         info.heard.append("it's urgent")  # an urgent one still gets through
         await app.call_ended(info, hung_up=True)
-        await until(lambda: len(ha.sent) == 5)
+        await until(lambda: len(ha.sent) == 4)
         await asyncio.sleep(0.1)
         app.guard.alerts = (app.guard.alerts[0] - 86401, app.guard.alerts[1])  # a day later
         await leave(app, caller(caller="0400000200"))
-        await until(lambda: len(ha.sent) == 6)
+        await until(lambda: len(ha.sent) == 5)
 
-    titles = [b["title"] for _, b in with_ha(app, scenario).sent]
-    assert titles == ["Phone message for Alex"] * 2 + ["More phone messages"] * 2 + [
-        "Urgent phone message for Alex", "Phone message for Alex"]
+    sent = with_ha(app, scenario).sent
+    assert [b["title"] for _, b in sent] == ["Phone message for Alex"] * 2 + [
+        "More phone messages", "Urgent phone message for Alex", "Phone message for Alex"]
+    assert sent[2][0] == "mobile_app_sams_phone"  # the chosen person's, not Alex's
     assert len(app.store.list_messages()) == 5  # all saved (the sixth had no call on record)
 
 
 # ---- AVA calls -----------------------------------------------------------------------------------------------
 def ava(tmp_path, monkeypatch):
-    skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts=True, ha_timeout=1)
+    skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts="Sam", ha_timeout=1)
     skills.app.ha_token = "tok"
     return skills
 
@@ -509,11 +510,48 @@ def test_home_assistant_down_loses_no_message_and_holds_nothing_up(tmp_path):
     assert not app.block_buttons
 
 
-def test_the_setting_is_a_dashboard_setting(tmp_path):
+def test_the_setting_names_a_person_with_a_phone(tmp_path):
     from attendant_store import check_settings
 
-    app = alert_app(tmp_path, message_alerts=False)
-    app.apply_settings(check_settings({"message_alerts": True}))
-    assert app.settings()["message_alerts"] is True
-    with pytest.raises(ValueError):
-        check_settings({"message_alerts": "yes"})
+    def put(changes):
+        app.apply_settings(check_settings(changes))
+
+    app = alert_app(tmp_path, message_alerts="", approval_notify={"Alex": "mobile_app_alexs_phone"})
+    no_phone = 'message_alerts: Sam has no phone in approval_notify; add it there first, or use "" for off'
+    for refused in ({"message_alerts": "Sam"}, {"message_alerts": "Sam", "approval_notify": {}}):
+        with pytest.raises(ValueError) as err:
+            put(refused)
+        assert str(err.value) == no_phone and app.settings()["message_alerts"] == ""
+    put({"message_alerts": "Sam", "approval_notify": {"Sam": "mobile_app_sams_phone"}})  # both at once, in any order
+    assert app.settings()["message_alerts"] == "Sam"
+    put({"message_alerts": ""})
+    put({"message_alerts": "Sam"})  # the phone is there already
+    with pytest.raises(ValueError, match="message_alerts must be text of up to 40 characters"):
+        put({"message_alerts": True})
+
+    assert not at.config_problems(app.cfg)
+    assert no_phone in at.config_problems(at.Config({**app.cfg, "approval_notify": {}}))
+    for bad in (True, None):
+        problems = at.config_problems(at.Config({**app.cfg, "message_alerts": bad}))
+        assert problems == ['message_alerts must be the name of a person with a phone in approval_notify, or "" for off']
+    assert at.config_problems(at.Config({**app.cfg, "approval_notify": ["x"]}))  # reported, not a crash
+
+
+def test_when_their_phone_is_removed_nobody_else_gets_those_messages(tmp_path):
+    from attendant_store import check_settings
+
+    app = alert_app(tmp_path)
+    changes = check_settings({"approval_notify": {"Alex": "mobile_app_alexs_phone"}})
+    app.apply_settings(changes)
+    app.store.save_settings({"message_alerts": "Sam", **changes})
+
+    async def scenario(ha):
+        await leave(app, caller(), for_person="anyone")
+        await leave(app, caller())
+        await until(lambda: ha.sent)
+        await asyncio.sleep(0.1)
+
+    ha = with_ha(app, scenario)
+    assert [(p, b["title"]) for p, b in ha.sent] == [("mobile_app_alexs_phone", "Phone message for Alex")]
+    settings = make_voice_app(tmp_path).settings()  # a restart with it saved like that still starts, and shows it
+    assert settings["message_alerts"] == "Sam" and "Sam" not in settings["approval_notify"]

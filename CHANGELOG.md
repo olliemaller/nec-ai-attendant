@@ -9,8 +9,8 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - **An alert on your phone when a caller leaves a message** (`message_alerts`, off by default). It goes to the phone
-  `approval_notify` has for the person the message is for, or to every phone there when it's for anyone or for someone
-  without one. It shows the name the caller gave, the last 3 digits of their number and the first 100 characters of the
+  `approval_notify` has for the person the message is for. A message for anyone, a room or someone without a phone goes
+  only to the person you name in `message_alerts`. It shows the name the caller gave, the last 3 digits of their number and the first 100 characters of the
   message, with longer numbers taken out. A call with a voice check, or a message put
   together after the call, is never quoted.
 - A message is marked urgent when the caller says it is, in their own words. Urgent alerts are time-sensitive, so they

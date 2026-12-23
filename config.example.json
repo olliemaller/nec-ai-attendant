@@ -31,7 +31,7 @@
   "llm_model": "qwen3-30b-a3b",
   "notify_url": "",
   "approval_notify": {},
-  "message_alerts": false,
+  "message_alerts": "",
   "tts_engine": "kokoro",
   "kokoro_voice": "af_heart",
   "kokoro_lang": "en-us",

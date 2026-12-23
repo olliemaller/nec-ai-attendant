@@ -157,8 +157,8 @@ DEFAULTS: dict[str, Any] = {
     "approval_required": False,  # True: someone with no approval_notify entry can't do those things from outside
     "approval_timeout": 45,  # seconds to wait for Approve
     # A notification on the approval_notify phones when a caller leaves a message: the phone of the person it's for,
-    # or every phone in approval_notify when it's for anyone or for someone without one.
-    "message_alerts": False,
+    # or of the person named here when it's for anyone, a room or someone without a phone there. "" = off.
+    "message_alerts": "",
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -515,8 +515,19 @@ def config_problems(cfg: Config) -> list[str]:
     if not isinstance(targets, dict) or not all(
             isinstance(v, str) and re.fullmatch(r"(notify\.)?[a-z0-9_]+", v) for v in targets.values()):
         problems.append("approval_notify must map people to notify services such as mobile_app_sams_phone")
+    elif not isinstance(cfg.get("message_alerts"), str):
+        problems.append('message_alerts must be the name of a person with a phone in approval_notify, or "" for off')
+    elif problem := message_alerts_problem(cfg["message_alerts"], targets):
+        problems.append(problem)
     problems += other_home_problems(cfg.get("other_homes"))
     return problems
+
+
+def message_alerts_problem(person: str, targets: dict[str, str]) -> str:
+    """What is wrong with this choice for message_alerts, given approval_notify, or ""."""
+    if not person or approval_target({"approval_notify": targets}, person):
+        return ""
+    return f'message_alerts: {person} has no phone in approval_notify; add it there first, or use "" for off'
 
 
 def other_home_problems(homes: Any) -> list[str]:
@@ -4095,6 +4106,11 @@ class App:
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
         if voices is not None and changes["voice"] not in voices:
             raise ValueError(f"voice must be one of: {', '.join(sorted(voices))}")
+        # Not at start-up: a chosen person whose phone was removed since then mustn't keep the attendant from starting.
+        if hasattr(self, "homes") and "message_alerts" in changes:
+            if problem := message_alerts_problem(changes["message_alerts"],
+                                                 changes.get("approval_notify", self.cfg.approval_notify)):
+                raise ValueError(problem)
         if hasattr(self, "homes"):  # at start-up a home with a refused token file is only off (load_homes)
             for home in changes.get("other_homes") or []:
                 if self.home_token_path(home) is None:
@@ -4996,7 +5012,11 @@ class App:
     def alert_message(self, info: CallInfo, msg: dict[str, Any]) -> None:
         """Alerts a saved message in the background, once; again only when it has since become urgent. msg is the
         message's record on this call, which remembers that ("alerted")."""
-        if info.test or not self.cfg.get("message_alerts") or not self.cfg.get("approval_notify") or not self.ha_token:
+        if info.test or not self.cfg.get("message_alerts") or not self.ha_token:
+            return
+        phones = self.alert_phones(clean_arg(msg.get("for_person")))
+        if not phones:  # the chosen person's phone was removed: never someone else's instead
+            LOG.warning("no message alert: the person in message_alerts has no phone in approval_notify")
             return
         urgent = says_urgent(info.heard) and msg.get("alerted") != "urgent" and self.guard.admit_urgent(info)
         if msg.get("alerted") and not urgent:
@@ -5004,21 +5024,26 @@ class App:
         msg["alerted"] = "urgent" if urgent else "normal"
         admitted = "send" if urgent else self.guard.admit_alert()
         if admitted == "send":
-            self.spawn(self._message_alert(info, dict(msg), urgent))
+            self.spawn(self._message_alert(info, dict(msg), urgent, phones))
         elif admitted:
             LOG.warning("%d message alerts in a day: no more ordinary ones until it is over", ALERTS_PER_DAY)
-            phones = {str(service).removeprefix("notify.") for service in self.cfg.approval_notify.values()}
-            self.spawn(self._notify_phones(sorted(phones), {
+            self.spawn(self._notify_phones(self.alert_phones(""), {
                 "title": "More phone messages", "message": f"There have been {ALERTS_PER_DAY} message alerts in a day, "
                 "so only urgent ones come through for now. The other messages are on the dashboard."}))
 
-    async def _message_alert(self, info: CallInfo, msg: dict[str, Any], urgent: bool) -> None:
-        targets, for_person = self.cfg.approval_notify, clean_arg(msg.get("for_person"))
-        anyone = for_person.lower() in ANYONE | {"", str(self.cfg.household).lower()}
-        phones = list(dict.fromkeys(str(service).removeprefix("notify.") for service in (
-            [v for person, v in targets.items() if self.addressed_to(for_person, person)] or targets.values())))
+    def for_anyone(self, for_person: str) -> bool:
+        return for_person.lower() in ANYONE | {"", str(self.cfg.household).lower()}
+
+    def alert_phones(self, for_person: str) -> list[str]:
+        """The phones of the people a message is for, else only the one of the person chosen in message_alerts."""
+        theirs = [] if self.for_anyone(for_person) else [
+            approval_target(self.cfg, p) for p in self.cfg.approval_notify if self.addressed_to(for_person, p)]
+        return [p for p in dict.fromkeys(theirs or [approval_target(self.cfg, self.cfg.message_alerts)]) if p]
+
+    async def _message_alert(self, info: CallInfo, msg: dict[str, Any], urgent: bool, phones: list[str]) -> None:
+        for_person = clean_arg(msg.get("for_person"))
         # Names from the directory only, never the model's words for who it's for.
-        names = [] if anyone else [n for n in dict.fromkeys(self.cfg.directory.values())
+        names = [] if self.for_anyone(for_person) else [n for n in dict.fromkeys(self.cfg.directory.values())
                                    if self.addressed_to(for_person, n)]
         title = f"{'Urgent phone' if urgent else 'Phone'} message{' for ' if names else ''}{' and '.join(names)}"
         number = "house phone" if info.mode == "internal" else mask_number(info.caller) or "withheld number"
