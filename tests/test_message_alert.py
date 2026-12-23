@@ -146,6 +146,13 @@ def test_a_strangers_words_are_kept_short_and_plain(tmp_path):
     assert at.alert_words("hi\x1b[2J\u202e{{ states('x') }}\nthere") == "hi [2J states('x') there"
     assert at.alert_words("my pin is 4 7, 2 9 thanks") == "my pin is [number] thanks"
     assert at.alert_words("it's four seven two nine") == "it's [number]"
+    assert at.alert_words("a <b>bold</b> one") == "a b bold /b one"
+    for code in ("fourteen ninety two", "twenty twenty", "four hundred seventy two", "four hundred and seventy two",
+                 "4/7/2/9", "4 and 7 and 2 and 9", "ten thirty", "two thousand and six", "double four nine one"):
+        assert at.alert_words(f"my code is {code} thanks") == "my code is [number] thanks", code
+    for time_said in ("at ten thirty", "before twelve forty five", "at 10.30", "at six", "for twenty minutes"):
+        assert at.alert_words(f"call me {time_said} please") == f"call me {time_said} please"
+    assert at.alert_words("at ten thirty two nine") == "at [number]"
     assert at.alert_words("call 0400 000 000 before 6:30") == "call [number] before 6:30"
     assert len(at.alert_words("word " * 100)) <= at.ALERT_CHARS
 

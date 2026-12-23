@@ -2121,15 +2121,26 @@ def says_urgent(heard: list[str]) -> bool:
     return urgent
 
 
-SPOKEN_NUMBER = re.compile(rf"(?:(?:\d|\b(?:{'|'.join(NUMBER_WORDS)}|double|triple|(?:twen|thir|for|fif|six|seven|eigh"
-                           r"|nine)ty)\b)[\s,.-]*){4,}", re.I)
+TENS = r"(?:ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty)"
+DIGIT = rf"(?:\d|\b(?:{'|'.join(NUMBER_WORDS)})\b)"
+LONGER = rf"\b(?:{TENS}|hundred|thousand|double|triple)\b"  # worth two digits or more
+SPOKEN_NUMBER = re.compile(rf"(?:{DIGIT}|{LONGER})(?:(?:[\s,./\u2013\u2014-]|\band\b)*(?:{DIGIT}|{LONGER}))+", re.I)
+TIME_BEFORE = re.compile(r"\b(?:at|by|before|after|until|till|around|about|from)\s+$", re.I)
+CLOCK_TIME = re.compile(rf"(?:ten|eleven|twelve)[\s-]+{TENS}(?:[\s-]+{DIGIT})?|1[0-2]\.[0-5]\d", re.I)
+
+
+def hide_number(m: re.Match[str]) -> str:
+    """[number] for four digits or more, said or written; "ten thirty" stays only where a time belongs ("at ...")."""
+    digits = len(re.findall(DIGIT, m[0], re.I)) + 2 * len(re.findall(LONGER, m[0], re.I))
+    is_time = CLOCK_TIME.fullmatch(m[0]) and TIME_BEFORE.search(m.string[:m.start()])
+    return m[0] if digits < 4 or is_time else "[number]"
 
 
 def alert_words(text: str) -> str:
-    """A stranger's words for a lock screen: one short line, no control characters or template braces, and no run of
+    """A stranger's words for a lock screen: one short line, no control characters, braces or angle brackets, and no run of
     four or more digits, said or written (a PIN, a code, a phone number)."""
-    text = "".join(c if c.isprintable() and c not in "{}" else " " for c in text)
-    return textwrap.shorten(SPOKEN_NUMBER.sub("[number] ", text), ALERT_CHARS, placeholder="...")
+    text = "".join(c if c.isprintable() and c not in "{}<>" else " " for c in text)
+    return textwrap.shorten(SPOKEN_NUMBER.sub(hide_number, text), ALERT_CHARS, placeholder="...")
 
 
 def safe_name(raw: Any) -> str:

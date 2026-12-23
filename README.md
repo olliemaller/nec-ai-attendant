@@ -229,7 +229,7 @@ and with the same administrator token:
   also turns on phone approval for them.
 - **What it shows:** the name the caller gave, the last 3 digits of their number and the first 100 characters of the
   message. The words are a stranger's and pass through Apple's or Google's notification service, so runs of four or
-  more digits become "[number]". On a call where a voice check was started, or when the message was only pieced
+  more digits, said or written, become "[number]" (a time stays when it's said as one, "at ten thirty"). On a call where a voice check was started, or when the message was only pieced
   together after the call, it just says that someone left a message. To hide the text on a locked phone, turn off
   notification previews for the Home Assistant app.
 - **Urgent:** when the caller says it's urgent or an emergency (and not "it's not urgent"), the alert is
