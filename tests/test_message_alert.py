@@ -765,3 +765,14 @@ def test_the_summary_time_is_checked():
     cfg = at.load_config(None)
     cfg["blocked_summary"] = "6pm"
     assert any("blocked_summary" in p for p in at.config_problems(cfg))
+def test_a_call_cut_off_after_the_summary_is_in_the_next_and_none_is_there_twice(tmp_path, monkeypatch):
+    app, sent = refused_calls(tmp_path, monkeypatch)
+    app.store.call_started("93.1", "0400000300", "outside", False)
+    run(app.send_blocked_summary())
+    app.store.call_ended("93.1", "hangup", flags=["refused_strikes"])
+    app.store.call_ended("90.1", "hangup", flags=["blocked:blocklist"])  # its report came after all
+    run(app.send_blocked_summary())
+    run(app.send_blocked_summary())
+    assert [p["message"] for _, p in sent[1:]] == ["***300: ended for abuse"]
+
+

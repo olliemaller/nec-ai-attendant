@@ -5415,17 +5415,19 @@ class App:
         return not all(isinstance(r, BaseException) for r in sent)
 
     async def send_blocked_summary(self) -> None:
-        """The calls refused or cut off since the last summary (3 days at most), to the person in message_alerts.
+        """The calls refused, or over after being cut off, since the last summary (3 days at most), to message_alerts.
         Nothing when there were none; one that doesn't get through is part of the next."""
-        now, last = time.time(), self._store("summary", "get_state", "blocked_summary_epoch")
-        calls = self._store("summary", "refused_calls", max(float(last or now - 86400), now - 3 * 86400)) or []
+        now, last = time.time(), self._store("summary", "get_state", "blocked_summary") or {"at": 0, "calls": []}
+        # The end of a call is kept in whole seconds, and can be written again: hence the ids.
+        calls = [c for c in self._store("summary", "refused_calls", int(max(
+            last["at"] or now - 86400, now - 3 * 86400))) or [] if c[0] not in last["calls"]]
         if calls:
             phones = self.alert_phones("")
             if not phones or not self.ha_token:
                 LOG.warning("no summary of refused calls: message_alerts names nobody with a phone")
                 return
             per: dict[str, list[str]] = {}
-            for number, reason in calls:
+            for _, number, reason in calls:
                 per.setdefault(number, []).append(REFUSED.get(reason, reason))
             lines = [f"{mask_number(number) or 'withheld number'}: {f'{len(why)} calls, ' if len(why) > 1 else ''}"
                      f"{and_list(list(dict.fromkeys(why)))}" for number, why in per.items()]
@@ -5434,7 +5436,8 @@ class App:
             if not await self._notify_phones(phones, {
                     "title": f"{len(calls)} call{'s' * (len(calls) > 1)} refused", "message": "\n".join(lines)}):
                 return
-        self._store("summary", "set_state", "blocked_summary_epoch", now)
+        self._store("summary", "set_state", "blocked_summary", {
+            "at": now, "calls": (last["calls"] + [c[0] for c in calls])[-500:]})
 
     async def blocked_summaries(self) -> None:
         """Sends it at blocked_summary each day, looked at twice a minute so that a changed time counts at once."""

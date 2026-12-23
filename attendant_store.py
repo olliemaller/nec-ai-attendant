@@ -468,14 +468,14 @@ class Store:
              json.dumps(sorted(set(flags or []))), verified_by, verified_by, call_id))
         self.publish("call_ended", self.call_summary(call_id) or {})
 
-    def refused_calls(self, since: float) -> list[tuple[str, str]]:
-        """(caller, why) of each call refused or cut off since then, oldest first."""
+    def refused_calls(self, since: float) -> list[tuple[str, str, str]]:
+        """(id, caller, why) of each call that was refused or cut off and ended since then, oldest first."""
         out = []
-        for r in self.db.execute("SELECT caller, flags FROM calls WHERE started_epoch >= ? AND flags != '[]' "
-                                 "ORDER BY started_epoch", (since,)):
+        for r in self.db.execute("SELECT id, caller, flags, ended_at FROM calls WHERE started_epoch >= ? AND "
+                                 "ended_at IS NOT NULL AND flags != '[]' ORDER BY started_epoch", (since - 86400,)):
             why = [m[1] for f in json.loads(r["flags"]) if (m := re.match(r"(?:blocked:|refused_)(.+)", f))]
-            if why:
-                out.append((r["caller"], why[0]))
+            if why and dt.datetime.fromisoformat(r["ended_at"]).timestamp() >= since:
+                out.append((r["id"], r["caller"], why[0]))
         return out
 
     def message(self, call_id: str | None, rec: dict[str, Any], epoch: float | None = None) -> int:
