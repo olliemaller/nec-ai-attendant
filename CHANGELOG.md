@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-23
+
+### Fixed
+
+- AVA calls: when a message can't be saved yet, the model gets a question it can say as it is ("Can I grab your name
+  first?"), and never the names of the people in the household, which it could read out to any caller.
+- A message that neither the messages file nor the database could keep (a full disk) is no longer called saved: the
+  caller is told, and can try again.
+
 ## [0.14.1] - 2026-12-23
 
 ### Fixed
