@@ -5194,9 +5194,8 @@ class Skills:
         else:
             result, _say = await self.app.brain.tool(info, name, args)
             if name == "take_message" and isinstance(result, dict) and result.get("ok"):
-                # The model reads this just before it replies: callers must never be promised a callback.
-                result = {**result, "say": "Tell the caller their message has been saved. Don't say anyone will "
-                                           "call back, be told or get back to them."}
+                # Small models read this out word for word, so it must be fit to say. No promise of a callback.
+                result = {**result, "say": "Your message has been saved. Is there anything else I can help with?"}
             if info.pending == "verify":
                 result = await self.voice_start(info, str(info.pending_args.get("person", "")))
             elif info.pending == "pin":
