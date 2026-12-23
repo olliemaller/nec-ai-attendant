@@ -521,3 +521,10 @@ def test_changing_homes_the_model_or_the_directory_is_a_security_event(tmp_path)
 
     run_api(app, wrapped)
     assert [e["action"] for e in seen] == ["directory", "llm_url", "other_homes"]
+
+
+def test_a_listed_caller_is_routed_when_voice_id_is_off(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch, voice_id=False)
+    skills.app.store.set_numbers("allow", ["0400000000"])
+    assert skills.app.voice is None
+    assert skills.route("0400000000", "61.1") == "receptionist"

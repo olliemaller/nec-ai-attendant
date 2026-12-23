@@ -5016,7 +5016,8 @@ class Skills:
             agent = self.agent_for(info)
             # A voice set-up is waiting (dashboard, a few minutes) and a known number rings: straight to the set-up
             # line, which still asks for the code. No model in the way, so asking for "voice setup" can't go astray.
-            if not info.blocked and info.allowlisted and info.mode != "internal" and self.app.voice.waiting():
+            if (not info.blocked and info.allowlisted and info.mode != "internal" and self.app.voice is not None
+                    and self.app.voice.waiting()):
                 agent = "voice_setup"
                 info.flags.append("voice_setup")
         if len(self.calls) > 200:
