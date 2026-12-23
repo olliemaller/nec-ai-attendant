@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows
   back into use if the person enrolled again. To clear samples left by an earlier delete, delete the voice once more.
 - An old recording that couldn't be deleted is tried again at each daily clean-up. Its call was removed from the log, so
   the file was never looked at again. The call now stays, without its transcript, until the recording is gone.
+- What a caller adds to a message is no longer called saved when neither the messages file nor the database could keep it.
 
 ## [0.14.2] - 2026-12-23
 

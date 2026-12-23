@@ -735,3 +735,26 @@ def test_deleting_a_voice_deletes_what_was_learnt_from_calls(tmp_path, monkeypat
     at.learn_voice(skills.app, info)
     assert learnt(skills) == [] and skills.app.store.all_voiceprints("Alex") == []
     assert skills.app.store.get_state("voice_call_samples:Sam")  # nobody else's
+
+
+# ---- adding to a message ------------------------------------------------------------------------------------
+def test_an_addition_that_could_not_be_saved_is_not_called_saved(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "82.1")
+    first, more = "I'm running late", "please feed the dog tonight"
+
+    def ask(message):
+        return run(skills.call_tool("take_message", {"caller_name": "Jordan", "message": message, "for_person": "Sam"},
+                                    meta("82.1", "It's Jordan.", first, more)))
+
+    assert ask(first)["ok"] is True
+    real = skills.app._append, skills.app._store
+    monkeypatch.setattr(skills.app, "_append", lambda *a: False)
+    monkeypatch.setattr(skills.app, "_store", lambda *a, **k: None)
+    lost = ask(more)
+    assert lost["ok"] is False and lost["say"] == at.MESSAGE_LOST
+    monkeypatch.setattr(skills.app, "_append", real[0])  # the disk has room again: the second try is kept
+    monkeypatch.setattr(skills.app, "_store", real[1])
+    assert ask(more)["ok"] is True
+    kept = [m["message"] for m in skills.app.store.list_messages()]
+    assert len(kept) == 1 and first in kept[0] and more in kept[0]

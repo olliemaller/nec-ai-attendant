@@ -1747,11 +1747,15 @@ class Brain:
                 if clean_arg(args.get("callback_number")):
                     merged.pop("callback_number_unverified", None)
                     merged.update({k: v for k, v in record.items() if k.startswith("callback_number")})
+                try:
+                    self.app.update_message(info, prior["id"], merged)
+                except OSError as exc:
+                    LOG.error("[%s] %s", info.uuid[:8], exc)
+                    return {"ok": False, "error": MESSAGE_LOST}, None
                 for k, v in list(info.messages.items()):
                     if v is prior:
                         del info.messages[k]
                 info.messages[target] = {"id": prior["id"], "record": merged}
-                self.app.update_message(info, prior["id"], merged)
                 return {"ok": True, "saved": True, "note": "added to the message already saved on this call"}, None
             info.saved.append(key)
             try:
@@ -4840,15 +4844,20 @@ class App:
         return msg_id
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
-        """The message saved earlier on this call, updated in place: no second message, nothing announced again."""
-        info.message_for = clean_arg(args.get("for_person")) or "anyone"
+        """The message saved earlier on this call, updated in place: no second message, nothing announced again.
+        Raises OSError when neither the messages file nor the database took it, as save_message does."""
+        for_person = clean_arg(args.get("for_person")) or "anyone"
         if info.test:
+            info.message_for = for_person
             return
         record = {k: clean_arg(args.get(k)) for k in MESSAGE_FIELDS if clean_arg(args.get(k))}
-        self._append(self.cfg.messages_file, {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(
+        kept = self._append(self.cfg.messages_file, {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(
             timespec="seconds"), **record, "caller_id": info.caller, "updates_earlier": True})
         if msg_id is not None:
-            self._store("message update", "update_message", msg_id, record)
+            kept = self._store("message update", "update_message", msg_id, record) is not None or kept
+        if not kept and (self.cfg.messages_file or self.store):
+            raise OSError("message not updated: neither the messages file nor the database took it")
+        info.message_for = for_person
         LOG.info("[%s] message updated", info.uuid[:8])
 
     async def _notify(self, record: dict[str, Any]) -> None:
