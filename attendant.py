@@ -1238,17 +1238,18 @@ def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]
 def lookup_day(day: str, now: dt.datetime) -> tuple[dt.date, int] | None:
     """(first day, number of days) for look_up's day: today, tomorrow, a weekday, YYYY-MM-DD or week."""
     today = now.date()
-    day = day.strip().lower().removeprefix("on ").removeprefix("this ")
-    coming, day = day.startswith("next "), day.removeprefix("next ")
+    day = re.sub(r"^((on|this|the) )+", "", day.strip().lower())
+    which, day = re.match(r"(next |coming )?(.*)", day, re.S).groups()
     if day in ("", "today", "tonight"):
         return today, 1
     if day == "tomorrow":
         return today + dt.timedelta(days=1), 1
-    if day in ("week", "the week", "the next few days", "next few days", "weekend", "the weekend"):
-        if "weekend" in day:
-            if today.weekday() == 6 and not coming:
+    if day in ("week", "few days", "weekend"):
+        if day == "weekend":
+            if today.weekday() == 6 and not which:
                 return today, 1  # it's Sunday: what's left of this one
-            return today + dt.timedelta(days=(5 - today.weekday()) % 7), 2
+            ahead = 7 if today.weekday() == 5 and which == "next " else (5 - today.weekday()) % 7
+            return today + dt.timedelta(days=ahead), 2
         return today, 3
     names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
     if day in names:

@@ -889,3 +889,21 @@ def test_the_weekend_on_a_sunday_is_today():
     assert at.lookup_day("this weekend", sunday) == (sunday.date(), 1)
     assert at.lookup_day("next weekend", sunday) == (at.dt.date(2027, 1, 2), 2)
     assert at.lookup_day("the weekend", at.dt.datetime(2026, 12, 26, 10)) == (at.dt.date(2026, 12, 26), 2)
+
+
+@pytest.mark.parametrize("date, this, coming, following", [  # December 2026: the 26th is a Saturday
+    (21, (26, 2), 26, 26), (22, (26, 2), 26, 26), (23, (26, 2), 26, 26), (24, (26, 2), 26, 26), (25, (26, 2), 26, 26),
+    (19, (19, 2), 19, 26), (20, (20, 1), 26, 26)])
+def test_which_weekend_is_meant_on_each_day(date, this, coming, following):
+    def ask(day):
+        first, days = at.lookup_day(day, at.dt.datetime(2026, 12, date, 10))
+        assert first.month == 12
+        return first.day, days
+
+    for day in ("weekend", "the weekend", "this weekend", "on the weekend"):
+        assert ask(day) == this
+    for day in ("this coming weekend", "the coming weekend"):
+        assert ask(day) == (coming, 2)
+    for day in ("next weekend", "the next weekend"):
+        assert ask(day) == (following, 2)
+    assert ask("the next few days") == ask("next few days") == (date, 3)
