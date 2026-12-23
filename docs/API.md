@@ -100,7 +100,8 @@ All JSON. Times ISO 8601 with offset.
 - POST /api/v1/voice/enrol {"person"} -> the enrolment above: the person then dials the attendant from
         their own house phone (or any house phone, typing "code"); 400 for someone not in the directory or
         when the model isn't installed. DELETE /api/v1/voice/enrol cancels it.
-- DELETE /api/v1/voice/people/{person} -> {"ok"}: deletes the voiceprint and the PIN.
+- DELETE /api/v1/voice/people/{person} -> {"ok"}: deletes every voiceprint (house, outside and calls), the
+        samples learnt from their calls, and the PIN.
 - PUT  /api/v1/voice/people/{person}/pin {"pin": "4 to 6 digits" | null} -> {"ok"}; stored as
         PBKDF2-SHA256, never returned.
         Voiceprints are 512 numbers from a CAM++ speaker-embedding model (sherpa-onnx, CPU); audio is
