@@ -481,17 +481,22 @@ class Store:
 
     def purge(self, days: int) -> int:
         """Removes calls (with their turns and recordings) older than `days`, and voice checks and security events
-        as old; messages stay until marked done and old."""
+        as old; messages stay until marked done and old. A call whose recording can't be deleted stays, without its
+        turns, so the next purge tries again."""
         cutoff = time.time() - days * 86400
         old = [r[0] for r in self.db.execute("SELECT id FROM calls WHERE started_epoch < ? AND status = 'done'",
                                              (cutoff,))]
+        stuck = []
         for call_id in old:
             if (path := self.recording_path(call_id)) is not None:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as exc:  # one stuck file mustn't stop the rest of the clean-up
                     LOG.warning("couldn't delete the old recording %s: %s", path, exc)
-        cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done'", (cutoff,))
+                    stuck.append(call_id)
+        self.db.executemany("DELETE FROM turns WHERE call_id = ?", [(call_id,) for call_id in stuck])
+        cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done' "
+                              "AND id NOT IN (SELECT value FROM json_each(?))", (cutoff, json.dumps(stuck)))
         self.db.execute("DELETE FROM messages WHERE status = 'done' AND created_at < ?", (self.now(cutoff),))
         self.db.execute("DELETE FROM security_events WHERE epoch < ?", (cutoff,))
         self.db.execute("DELETE FROM voice_checks WHERE epoch < ? OR (epoch IS NULL AND time < ?)",

@@ -2360,10 +2360,15 @@ def test_one_stuck_recording_doesnt_stop_the_purge(tmp_path, monkeypatch, caplog
             raise PermissionError("read-only")
         return real(self, missing_ok=missing_ok)
 
+    store.turn("1764300000.1", "caller", "Hello")
     monkeypatch.setattr(Path, "unlink", unlink)
-    assert store.purge(90) == 2
+    assert store.purge(90) == 1
     assert not (tmp_path / "rec" / "1764300000.2.wav").exists()
     assert "1764300000.1.wav" in caplog.text
+    assert store.get_call("1764300000.1")["turns"] == []  # what was said still goes on time
+    monkeypatch.setattr(Path, "unlink", real)
+    assert store.purge(90) == 1  # the next clean-up tries the recording again
+    assert not (tmp_path / "rec" / "1764300000.1.wav").exists() and store.list_calls() == []
 
 
 def test_warm_up_always_ends_with_a_user_turn():
