@@ -3144,12 +3144,14 @@ class CallSession:
         self._fresh_input()
         self.digits.clear()
         pin, before, loop = "", "", asyncio.get_running_loop()
-        deadline = last = loop.time() + 15
-        while loop.time() < deadline:
+        last = loop.time()
+        deadline = last + PIN_WAIT_S
+        while True:
             typed = "".join(self.digits)
             if typed != before:
                 before, last = typed, loop.time()
-            if "#" in typed or (len(re.sub(r"\D", "", typed)) >= 6 and loop.time() - last > PIN_PAUSE_S):
+            paused = not typed or loop.time() - last > PIN_PAUSE_S  # never cut one off mid-entry, even when time is up
+            if "#" in typed or (paused and (loop.time() >= deadline or len(re.sub(r"\D", "", typed)) >= 6)):
                 pin = re.sub(r"\D", "", typed.split("#")[0])
                 break
             utt = await self.listen(1.0)
@@ -3359,6 +3361,7 @@ class CallSession:
 # at the first gap, as an ordinary turn would.
 CHALLENGE_PAUSE_S = 1.5
 PIN_PAUSE_S = 2.0  # six or more digits without the hash key: this long after the last one, that's the whole entry
+PIN_WAIT_S = 15.0  # and how long they have to type it
 CHALLENGE_SPEED = 0.75  # the challenge words, slower than normal speech (the dashboard's lowest speed is 0.7)
 VOICE_BROKEN = "the voice check isn't working right now. Offer to take a message instead."
 
@@ -5402,9 +5405,9 @@ class Skills:
             line = "I didn't get all of that. Please type your PIN again, then the hash key."
             return {"ok": True, "speak": line, "say": line, "next": "Say exactly that to the caller, then call pin_result."}
         check["done"] = True
-        await self.tap.stop(check["listening"])
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
-                              ("no PIN given" if not pin else "wrong PIN"))
+                              ("no PIN given" if not pin else "wrong PIN"))  # before any wait: another call counts it
+        await self.tap.stop(check["listening"])
         LOG.info("[ava %s] PIN check %s: %s (digits %s, hash %s)", info.call_id, person, "pass" if passed else "fail",
                  "none" if not n else "4 to 6" if 4 <= n <= 6 else "too few" if n < 4 else "too many", "#" in typed)
         if not passed:
@@ -5428,7 +5431,6 @@ class Skills:
                 return {**started, "speak": line, "say": line}
             return started
         pin_given(info, person)
-        learn_voice(self.app, info)
         if verify:
             self.tries.pop((info.call_id, person), None)  # a fresh voice check if they need one for house/messages
             self.passes.pop((info.call_id, person), None)
@@ -5436,6 +5438,7 @@ class Skills:
             security_alert(self.app, info, "pin_fallback", person, "verify")
             # never learn here: this voice failed the check, and learning it would let a PIN holder retrain it
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
+        learn_voice(self.app, info)
         args = {**then, "then": str(then.get("then") or "house")}
         step = approval_step(self.cfg, info, args["then"])
         if step == "ask":
@@ -5772,19 +5775,19 @@ class Listening:
             await asyncio.sleep(0.1)
 
     async def pin(self, since: float) -> str:
-        """Digits typed after the prompt up to # (or, from the longest PIN's six on, a pause), '' for none within
-        15 s, 'not_said' when AVA hasn't asked. Never cut: a longer entry must stay wrong."""
+        """Digits typed after the prompt up to #, or without it once they pause: from the longest PIN's six on, or
+        when the 15 s are up. '' for none, 'not_said' when AVA hasn't asked. Never cut: a longer entry stays wrong."""
         prompt_end = await self._after_prompt(since)
         if prompt_end is None:
             return "not_said"
-        deadline = prompt_end + 15
-        while time.monotonic() < deadline:
+        while True:
             keys = [(t, d) for t, d in self.digits if t >= since]
             typed = "".join(d for _, d in keys)
-            if "#" in typed or (len(re.sub(r"\D", "", typed)) >= 6 and time.monotonic() - keys[-1][0] > PIN_PAUSE_S):
+            now = time.monotonic()
+            paused = not keys or now - keys[-1][0] > PIN_PAUSE_S
+            if "#" in typed or (paused and (now >= prompt_end + PIN_WAIT_S or len(re.sub(r"\D", "", typed)) >= 6)):
                 return re.sub(r"\D", "", typed.split("#")[0])
             await asyncio.sleep(0.1)
-        return ""
 
 
 class AriTap:

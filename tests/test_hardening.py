@@ -196,13 +196,14 @@ def test_an_approval_is_asked_for_once_when_two_pin_results_come_at_once(tmp_pat
     assert a == b and a["speak"] == at.APPROVAL_PROMPT and sent == ["messages"]
 
 
-def typed_pin(*keys, gap=0.0, later=(), wait=0.0):
-    """What Listening.pin makes of these keys: keys at once, then `later` after `wait` seconds."""
+def typed_pin(*keys, later=(), wait=0.0, ago=0.0):
+    """What Listening.pin makes of these keys: keys at once, then `later` after `wait` seconds. The prompt ended `ago`
+    seconds before."""
     async def go():
         got = at.Listening("1", 500)
 
         async def asked(since, wait=3.0):
-            return since
+            return since - ago
 
         got._after_prompt = asked
         since = at.time.monotonic()
@@ -220,6 +221,48 @@ def test_a_long_wrong_pin_is_never_cut_to_a_valid_length():
     assert typed_pin(*"2468135") == "2468135"  # no hash key: taken whole after a pause
     assert typed_pin(*"246813") == "246813"
     assert typed_pin(*"2468#") == "2468"
+
+
+def test_a_short_pin_without_the_hash_key_is_taken_when_the_time_is_up():
+    assert typed_pin(*"2468", ago=14.9) == "2468" and typed_pin(*"24681", ago=14.9) == "24681"
+    assert typed_pin(*"2468", later="13", wait=0.4, ago=14.9) == "246813"  # still typing: not cut
+    assert typed_pin(ago=14.9) == ""
+
+
+@pytest.mark.parametrize("typed, detail", [("2468", "ok"), ("24681", "wrong PIN"), ("", "no PIN given")])
+def test_a_short_pin_without_the_hash_key_on_a_call_answered_here(tmp_path, monkeypatch, typed, detail):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="2468")
+    info = at.CallInfo("u1", caller="0400000000", mode="outside", call_id="c1", voice_person="Alex")
+    s = session_for(app, info)
+    Script(s, [])
+    s._fresh_input = lambda: None
+    monkeypatch.setattr(at, "PIN_WAIT_S", 0.2)
+    monkeypatch.setattr(at, "PIN_PAUSE_S", 0.1)
+    keys = [typed]
+
+    async def listen(timeout):
+        s.digits.extend(keys.pop() if keys else "")
+        await asyncio.sleep(0.02)
+
+    s.listen = listen
+    run(s.pin_check(info, "", "", "messages"))
+    assert [c["detail"] for c in app.store.voice_checks()] == [detail]
+    assert len(app.store.voice_checks()) == 1 and info.pin_ok == (detail == "ok")
+
+
+def test_a_short_wrong_pin_without_the_hash_key_counts_as_a_guess(tmp_path, monkeypatch):
+    skills, call = checked(tmp_path, monkeypatch, "43.4", ["1357"], [], [], voice_max_fails=1)
+    stopped = []
+
+    async def stop(listening):
+        stopped.append(len(skills.app.store.voice_checks()))
+
+    skills.tap.stop = stop
+    call("verify_caller", {"person": "Alex"})
+    assert call("pin_result")["speak"] == at.WRONG_PIN
+    assert skills.app.voice.locked("Alex", "pin", skills.calls["43.4"])
+    assert stopped == [1]  # already counted while the line is let go
 
 
 def test_a_long_wrong_pin_on_a_call_answered_here_is_never_cut(tmp_path):
