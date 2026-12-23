@@ -5298,7 +5298,8 @@ HAS_DIGITS = re.compile(r"\d|\b(zero|nought|one|two|three|four|five|six|seven|ei
 
 def has_digits(text: str) -> bool:
     """Whether a PIN could be in these words. "Call triple zero" and "no one" alone don't count."""
-    return bool(HAS_DIGITS.search(re.sub(r"\b(triple zero|000|no one)\b", " ", text, flags=re.I)))
+    text = re.sub(r"\b(triple zero|000)\b", "oh", text, flags=re.I)  # one "oh" is fine, two are digits
+    return bool(HAS_DIGITS.search(re.sub(r"\bno one\b", " ", text, flags=re.I)))
 
 
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
