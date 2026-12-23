@@ -6331,7 +6331,10 @@ class Skills:
 
         async def briefing(request: Any) -> Any:
             uid = request.query.get("uid")
-            return web.json_response({"briefing": await self.briefing(uid), "note": self.caller_note(uid)})
+            info = self.calls.get(self._uid(uid))
+            notice = str(self.cfg.get("recording_notice") or "") if info is not None and info.recorded else ""
+            return web.json_response({"briefing": await self.briefing(uid), "note": self.caller_note(uid),
+                                      "recording_notice": notice})
 
         async def ended(request: Any) -> Any:
             try:

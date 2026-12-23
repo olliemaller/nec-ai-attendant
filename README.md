@@ -198,10 +198,12 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   Add `&switches=1` to make AVA calls follow the dashboard's switches. Your dialplan must then handle two more
   answers: `house` (answering outside calls is off: ring the house phones) and `:record` after the Agent's name
   (recording is on: start MixMonitor). Without it, AVA answers whatever the switches say.
-- `GET /ava/briefing?uid=`: `{"briefing": "...", "note": "..."}`. `briefing` is today's weather, calendar and
+- `GET /ava/briefing?uid=`: `{"briefing": "...", "note": "...", "recording_notice": "..."}`. `briefing` is today's weather, calendar and
   new-message count for a house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a
   greeting. `note` is what earlier calls from an outside number suggest about the caller (empty without one): only for
-  the prompt, at its end, never for a greeting, because caller ID can be faked.
+  the prompt, at its end, never for a greeting, because caller ID can be faked. `recording_notice` is that setting's
+  sentence on a call that is recorded (`:record` above) and empty on any other. AVA speaks its own Agent's greeting, not
+  this one's: put `{recording_notice}` there instead of a fixed sentence. If the lookup fails, no notice is said.
 - `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,
   `shopping_list`, voice and PIN checks, `approval_result` when `approval_notify` is set), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
