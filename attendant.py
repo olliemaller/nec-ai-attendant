@@ -3712,6 +3712,8 @@ def action_note(args: dict[str, Any], result: dict[str, Any]) -> str:
 def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
     """by: "voice", or "pin" when their PIN stood in for a near-miss voice."""
     keep_pin_for(info, person)
+    if info.voice_person != person:  # what was left of someone else's messages isn't theirs to hear
+        info.parts, info.part_ids, info.parts_left, info.last_message = [], [], {}, None
     info.voice_person = person
     info.said_at_check = info.heard[-1] if info.heard else ""
     info.verified_by = "voice+pin" if by == "voice" and info.pin_ok else by
@@ -4664,13 +4666,13 @@ class App:
             if len(chosen) > 1 and not (which["ones"] or which["theirs"]):
                 chosen = [m for m in chosen if m["id"] == last]
         elif which["many"]:
-            chosen = [] if "both" in which[0].lower() and len(read) != 2 else read
+            chosen = read
         else:
             chosen = [m for m in read if m["id"] == last]
-            if not chosen:
-                info.parts = []  # so that asking again starts at its beginning
-                return "I haven't read that one right through, so it isn't marked. Ask me to read it again first."
-        if not chosen:
+        if not chosen and not named:
+            info.parts = []  # so that asking again starts at its beginning
+            return "I haven't read that one right through, so it isn't marked. Ask me to read it again first."
+        if not chosen or ("both" in which[0].lower() and len(read) != 2):
             return UNSURE_WHICH
         if not info.test and not all([self._store("message", "set_message_status", m["id"], "done") for m in chosen]):
             return "Sorry, I couldn't mark that. Please use the dashboard."

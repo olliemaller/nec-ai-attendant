@@ -160,6 +160,19 @@ def test_a_strangers_name_cant_look_like_a_tool_call(phone):
     assert not set("<>{}[]") & set(say("mark that as heard")) and done(skills) == {"hello"}
 
 
+def test_nobody_hears_what_was_left_of_someone_elses_messages(phone):
+    skills, say = phone
+    leave(skills, "Kim", "private " * 60)
+    assert say("read my messages").endswith(at.MORE_MESSAGES)
+    assert "right through" in say("mark them all as heard")
+    say("read my messages")
+    info = skills.calls["50.1"]
+    at.voice_passed(info, "Sam")
+    at.pin_given(info, "Sam")
+    assert say("next") == "You have no new messages."
+    assert "haven't read you a message" in say("mark that as heard")
+
+
 def test_marking_one_by_who_left_it(phone):
     skills, say = phone
     leave(skills, "Jordan", "one")
