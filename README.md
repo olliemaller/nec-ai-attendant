@@ -186,6 +186,9 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   phones, and to a caller verified (voice, PIN) on that earlier leg from the same number, whose
   verification carries over; anyone else gets their usual Agent. `agent=reception` goes back to the
   usual Agent, keeping the verification.
+  Add `&switches=1` to make AVA calls follow the dashboard's switches. Your dialplan must then handle two more
+  answers: `house` (answering outside calls is off: ring the house phones) and `:record` after the Agent's name
+  (recording is on: start MixMonitor). Without it, AVA answers whatever the switches say.
 - `GET /ava/briefing?uid=`: `{"briefing": "..."}`, today's weather, calendar and new-message count for a
   house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a greeting.
 - `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,

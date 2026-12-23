@@ -46,6 +46,12 @@ All notable changes to this project are documented here. The format follows
   done stays in the database, as before.
 - The example dialplan logs only the last three digits of a caller's number. Update your own copy to match.
 
+### Added
+
+- AVA calls can follow the dashboard's **Answering outside** and **Record calls** switches, as the attendant's own calls
+  do: add `&switches=1` to the dialplan's `/ava/route` lookup and handle its two new answers (see the README and
+  `asterisk/extensions_custom.conf.example`). Dialplans that don't ask for it are unchanged.
+
 ### Fixed
 
 - AVA calls: a message left after an unanswered transfer could be lost. The call comes back under the same call id, and
