@@ -107,7 +107,9 @@ All JSON. Times ISO 8601 with offset.
         never kept. A check on an outside call needs random challenge words AND a voice score at or
         over voice_threshold; house control also needs the PIN; voice_max_fails failures an hour lock
         that person's checks for the hour, and voice_daily_max_fails (6, 0.13.0+) in a day lock them until
-        the dashboard unlocks them or the day passes. voice_two_factor (default ["house","messages","who_is_home"]) lists
+        the dashboard unlocks them or the day passes. Allowlisted numbers and all other callers are counted
+        apart, so a person can be locked for one and not the other ("locked" and "locks" are true for either).
+        voice_two_factor (default ["house","messages","who_is_home"]) lists
         what needs a real voice match AND the PIN on the same call: a PIN standing in for a near-miss voice
         isn't enough for those, and messages need the PIN even from an allowlisted number. who_is_home
         (0.11.1+) covers look_up's who_is_home topic only: a PIN-only caller is asked to try the voice

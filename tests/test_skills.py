@@ -245,7 +245,7 @@ class FakeTap:
 def voice_ready(skills, monkeypatch, verdicts, pin=True):
     """Alex enrolled (with a PIN unless pin=False); judge_voice returns the given (passed, words_ok) in turn."""
     monkeypatch.setattr(skills.app, "voice", type("V", (), {
-        "enrolled_people": lambda self: ["Alex"], "locked": lambda self, p, k: False,
+        "enrolled_people": lambda self: ["Alex"], "locked": lambda self, p, k, info=None: False,
         "has_pin": lambda self, p: pin})())
     monkeypatch.setattr(skills.app.store, "voiceprint", lambda person: [1.0])
     seen = []
@@ -1052,7 +1052,7 @@ def test_a_lockout_reached_during_the_pin_stops_the_check(tmp_path, monkeypatch)
     run(skills.call_tool("voice_result", {}, m))
     assert run(skills.call_tool("read_messages", {}, m))["ok"]  # the PIN is asked for
     # Meanwhile other calls used up Alex's PIN tries.
-    monkeypatch.setattr(type(skills.app.voice), "locked", lambda self, p, k: k == "pin")
+    monkeypatch.setattr(type(skills.app.voice), "locked", lambda self, p, k, info=None: k == "pin")
     result = run(skills.call_tool("pin_result", {}, m))
     assert result["ok"] is False and "too many" in result["error"] and compared == []
     assert "31.1" not in skills.checks and skills.tap.stopped == 2  # the voice check's listener, then the PIN's

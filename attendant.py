@@ -1610,7 +1610,7 @@ class Brain:
                 match = info.voice_person  # confirmed by PIN only: check that same person's voice again
             if not match:
                 return {"ok": False, "error": "that person has no voice ID: offer to take a message"}, None
-            if voice.locked(match, "voice"):
+            if voice.locked(match, "voice", info):
                 return {"ok": False, "error": "too many failed voice checks for them this hour: offer to take a "
                                               "message"}, None
             info.pending, info.pending_args = "verify", {"person": match}
@@ -1627,7 +1627,7 @@ class Brain:
                 if voice is None or not voice.has_pin(info.voice_person):
                     return {"ok": False, "error": f"{info.voice_person} has no PIN set, so messages can't be read "
                                                   "on this call"}, None
-                if voice.locked(info.voice_person, "pin"):
+                if voice.locked(info.voice_person, "pin", info):
                     return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
                 info.pending, info.pending_args = "pin", {"then": "messages"}
                 return {"ok": True, "status": "the phone system is asking for their PIN"}, None
@@ -1653,7 +1653,7 @@ class Brain:
                 if voice is None or not voice.has_pin(info.voice_person):
                     return {"ok": False, "error": f"{info.voice_person} has no PIN set, so the house can't be "
                                                   "controlled from this phone"}, None
-                if voice.locked(info.voice_person, "pin"):
+                if voice.locked(info.voice_person, "pin", info):
                     return {"ok": False, "error": "too many wrong PINs this hour: try again later"}, None
                 info.pending, info.pending_args = "pin", {"request": request, "home": home_arg}
                 return {"ok": True, "status": "the phone system is asking for their PIN"}, None
@@ -3131,7 +3131,7 @@ class CallSession:
                 pin = spoken_digits(text)
                 break
         self.digits.clear()
-        if voice.locked(person, "pin"):  # tries used up (on another call) while this one was typing
+        if voice.locked(person, "pin", info):  # tries used up (on another call) while this one was typing
             return "there have been too many PIN tries: don't check it now. Don't control anything. They can try later."
         passed = bool(pin) and check_pin(pin, stored)
         store.log_voice_check(info.call_id, person, "pin", None, passed, "ok" if passed else
@@ -3139,7 +3139,7 @@ class CallSession:
         LOG.info("[%s] PIN check %s: %s", info.uuid[:8], person, "pass" if passed else "fail")
         if not passed:
             pin_failed(self.app, info, person, pin, then)
-            locked = voice.locked(person, "pin")
+            locked = voice.locked(person, "pin", info)
             return ("the PIN was wrong" + (", and there have been too many tries this hour" if locked else "") +
                     ". Don't control anything. They can try again" + (" later." if locked else " if they like."))
         pin_given(info, person)
@@ -3576,8 +3576,9 @@ def check_failed(app: Any, info: CallInfo, person: str, kind: str, action: str =
     if kind == "pin":
         security_alert(app, info, "pin_failed", person, action)
     now, store = time.time(), app.store
-    if (store.failed_checks_since(person, kind, now - 3600, confirmed=False) == int(app.cfg.voice_max_fails)
-            or store.failed_checks_since(person, kind, now - 86400) == int(app.cfg.voice_daily_max_fails)):
+    listed = info.allowlisted
+    if (store.failed_checks_since(person, kind, now - 3600, listed, confirmed=False) == int(app.cfg.voice_max_fails)
+            or store.failed_checks_since(person, kind, now - 86400, listed) == int(app.cfg.voice_daily_max_fails)):
         security_alert(app, info, "lockout", person, kind)
 
 
@@ -3614,10 +3615,19 @@ class VoiceControl:
     def has_pin(self, person: str) -> bool:
         return bool(self.store.pin_hash(person))
 
-    def locked(self, person: str, kind: str) -> bool:
-        now, store = time.time(), self.store
-        return (store.failed_checks_since(person, kind, now - 3600, confirmed=False) >= int(self.cfg.voice_max_fails)
-                or store.failed_checks_since(person, kind, now - 86400) >= int(self.cfg.voice_daily_max_fails))
+    def locked(self, person: str, kind: str, info: CallInfo | None = None) -> bool:
+        """Whether this person's checks are used up for this call (for any call without info). Allowlisted numbers
+        have one count between them and everyone else another, so a stranger can't lock out the person calling from
+        their own phone. Caller ID can be spoofed: someone who knows a listed number can use up that count too, but
+        guessing stays limited to the two counts together."""
+        if info is None:
+            return any(self._used_up(person, kind, listed) for listed in (True, False))
+        return self._used_up(person, kind, info.allowlisted)
+
+    def _used_up(self, person: str, kind: str, listed: bool) -> bool:
+        now, store, cfg = time.time(), self.store, self.cfg
+        return (store.failed_checks_since(person, kind, now - 3600, listed, confirmed=False) >= int(cfg.voice_max_fails)
+                or store.failed_checks_since(person, kind, now - 86400, listed) >= int(cfg.voice_daily_max_fails))
 
     async def embed(self, pcm: bytes) -> Any:
         return await asyncio.get_running_loop().run_in_executor(None, self.model.embed, pcm)
@@ -5051,7 +5061,7 @@ class Skills:
         voice = self.app.voice
         keep_pin_for(info, person)
         if (info.allowlisted and not info.pin_ok and voice is not None and voice.has_pin(person)
-                and not voice.locked(person, "pin")):
+                and not voice.locked(person, "pin", info)):
             # From an allowlisted number the PIN comes first; the voice check still follows (pin_result starts it).
             pin = await self.pin_start(info, {"then": "voice", "person": person})
             if pin.get("ok"):
@@ -5185,7 +5195,7 @@ class Skills:
             security_alert(self.app, info, "pin_fallback", person, "verify")
             return {"ok": True, "status": voice_passed(info, person, by="pin") + " (confirmed by their PIN)"}
         if (words_ok and not late and info.verified_by != "pin" and voice is not None and voice.has_pin(person)
-                and not voice.locked(person, "pin")):
+                and not voice.locked(person, "pin", info)):
             # The right words but the voice was a near miss (a bad line, a cold): their PIN can confirm it's them.
             LOG.info("[ava %s] voice didn't match %s: asking for the PIN instead", info.call_id, person)
             pin = await self.pin_start(info, {"then": "verify", "person": person})
@@ -5234,7 +5244,7 @@ class Skills:
         verify = then.get("then") == "verify"  # a PIN instead of a near-miss voice: the person being checked
         first = then.get("then") == "voice"  # an allowlisted number: the PIN first, then the voice check
         person = str(then.get("person") or "") if verify or first else info.voice_person
-        if person and self.app.voice.locked(person, "pin"):  # tries used up (on another call) since pin_start
+        if person and self.app.voice.locked(person, "pin", info):  # tries used up (on another call) since pin_start
             check["done"] = True
             await self.tap.stop(check["listening"])
             return {"ok": False, "error": "there have been too many PIN tries: don't check it now. "
@@ -5265,7 +5275,7 @@ class Skills:
                         ". Don't read messages or control anything; offer to take a message or put them through."}
             if verify:
                 return {"ok": False, "status": voice_failed(self.app, info, person)}
-            locked = self.app.voice.locked(person, "pin")
+            locked = self.app.voice.locked(person, "pin", info)
             return {"ok": False, "error": "the PIN was wrong" + (
                 ", and there have been too many tries this hour" if locked else "") +
                 ". Don't read messages or control anything."}

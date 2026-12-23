@@ -272,3 +272,35 @@ def test_a_near_miss_voice_the_pin_confirmed_doesnt_lock_them_out(tmp_path, monk
     assert not skills.app.voice.locked("Alex", "voice")
     skills.cfg["voice_daily_max_fails"] = 1  # a day's worth still stops: a stolen PIN mustn't buy endless voice tries
     assert skills.app.voice.locked("Alex", "voice")
+
+
+# ---- lockouts -----------------------------------------------------------------------------------------------------
+def test_a_strangers_failures_dont_lock_out_a_listed_number(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="2468")
+    app.store.call_started("s1", "", "outside", False)  # withheld
+    stranger = at.CallInfo("s1", call_id="s1")
+    listed = at.CallInfo("l1", caller="0400000000", call_id="l1", allowlisted=True)
+    app.store.call_started("l1", "0400000000", "outside", True)
+    for kind in ("voice", "pin"):
+        for _ in range(6):
+            app.store.log_voice_check("s1", "Alex", kind, 0.1, False, "wrong")
+        assert app.voice.locked("Alex", kind, stranger) and not app.voice.locked("Alex", kind, listed)
+        assert app.voice.locked("Alex", kind)  # the dashboard shows it and can clear it
+        for _ in range(3):  # guessing from the listed number (caller ID can be spoofed) is limited as well
+            app.store.log_voice_check("l1", "Alex", kind, 0.1, False, "wrong")
+        assert app.voice.locked("Alex", kind, listed)
+    app.voice.unlock("Alex")
+    assert not any(app.voice.locked("Alex", k, i) for k in ("voice", "pin") for i in (stranger, listed, None))
+
+
+def test_the_listed_number_can_still_verify_after_a_strangers_failures(tmp_path):
+    app = make_voice_app(tmp_path)
+    enrol_alex(app, pin="2468")
+    app.store.call_started("s1", "0491570156", "outside", False)
+    for _ in range(3):
+        app.store.log_voice_check("s1", "Alex", "voice", 0.1, False, "voice didn't match")
+    listed = at.CallInfo("l1", caller="0400000000", call_id="l1", allowlisted=True)
+    assert run(app.brain.tool(listed, "verify_caller", {"person": "Alex"}))[0]["ok"]
+    other = at.CallInfo("s2", caller="0491570157", call_id="s2")
+    assert not run(app.brain.tool(other, "verify_caller", {"person": "Alex"}))[0]["ok"]

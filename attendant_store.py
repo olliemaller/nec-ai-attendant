@@ -631,8 +631,10 @@ class Store:
                         "voice_checks WHERE call_id = ? AND person = ? AND kind = 'voice' AND passed = 0)",
                         (call_id, person))
 
-    def failed_checks_since(self, person: str, kind: str, since_epoch: float, confirmed: bool = True) -> int:
-        """confirmed: also count near misses the PIN confirmed. The daily limit does, so that a stolen PIN can't buy
+    def failed_checks_since(self, person: str, kind: str, since_epoch: float, listed: bool,
+                            confirmed: bool = True) -> int:
+        """listed: failures on calls from allowlisted numbers, or on every other call (also one with no record).
+        confirmed: also count near misses the PIN confirmed. The daily limit does, so that a stolen PIN can't buy
         endless tries at the voice."""
         # An unlock from the dashboard starts the count again after the last check it saw (0.12.1).
         after = int((self.get_state("unlocked") or {}).get(f"{person}/{kind}", 0))
@@ -640,8 +642,9 @@ class Store:
         return self.db.execute("SELECT COUNT(*) FROM voice_checks WHERE person = ? AND kind = ? AND passed = 0 "
                                "AND COALESCE(detail, '') NOT IN ('nothing heard', 'no PIN given') "
                                + ("" if confirmed else "AND COALESCE(detail, '') NOT LIKE '%, PIN ok' ") +
-                               "AND (epoch >= ? OR (epoch IS NULL AND time >= ?)) AND id > ?",
-                               (person, kind, since_epoch, self.now(since_epoch), after)).fetchone()[0]
+                               "AND (epoch >= ? OR (epoch IS NULL AND time >= ?)) AND id > ? AND EXISTS "
+                               "(SELECT 1 FROM calls c WHERE c.id = voice_checks.call_id AND c.allowlisted) = ?",
+                               (person, kind, since_epoch, self.now(since_epoch), after, int(listed))).fetchone()[0]
 
     def unlock(self, person: str, kinds: tuple[str, ...] = ("voice", "pin")) -> None:
         last = self.db.execute("SELECT COALESCE(MAX(id), 0) FROM voice_checks").fetchone()[0]

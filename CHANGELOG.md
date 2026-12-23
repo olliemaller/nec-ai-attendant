@@ -22,6 +22,10 @@ All notable changes to this project are documented here. The format follows
   wrong entry stays wrong.
 - Hanging up during PIN entry, or typing nothing, no longer counts towards the lockout. A near-miss voice that the
   person's PIN then confirmed counts towards the daily limit only, not the hourly one.
+- Failed checks from allowlisted numbers and from all other callers are now counted apart, each with the same limits. A
+  stranger claiming to be you can no longer lock you out of your own phone. Caller ID can be spoofed, so someone who
+  knows an allowlisted number can still use up that count; at most twice as many guesses are possible as before (12 a
+  day for each person, for PIN and voice each). Unlocking in the dashboard clears both.
 
 ## [0.13.11] - 2026-12-22
 
