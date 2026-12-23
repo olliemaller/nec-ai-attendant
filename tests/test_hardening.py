@@ -705,21 +705,76 @@ def test_an_emergency_no_tool_call_showed_is_raised_from_the_transcript(tmp_path
     for uid in ("80.2", "80.3"):  # a blocked caller can't set it off
         ended(skills, {"call_id": f"{uid}:a", "outcome": "caller_hangup", "transcript": [
             {"role": "assistant", "content": "Is this an emergency?"}, {"role": "user", "content": "She collapsed"}]})
-    assert [e for e in events if e[0] == "emergency"] == [("emergency", {"said": "She collapsed"})]
+    assert [e for e in events if e[0] in ("emergency", "ended")][:2] == [
+        ("emergency", {"said": "She collapsed", "call_over": True}), ("ended", {"outcome": "caller_hung_up"})]
+    assert len([e for e in events if e[0] == "emergency"]) == 1
 
 
-def test_an_emergency_during_the_pin_never_sends_the_pin(tmp_path, monkeypatch):
-    skills, events = skills_for(tmp_path, monkeypatch)
-    skills.route("0400000000", "80.4")
-    skills.checks["80.4"] = {"kind": "pin"}
-    said = "two four six eight, hurry, it's an emergency"
+def raised(events):
+    return [extra for stage, extra in events if stage == "emergency"]
 
+
+def hear(skills, uid, *heard):
     async def go():
-        skills.info_for(meta("80.4", said, caller="0400000000")[at.AVA_CALL_META])
+        skills.info_for(meta(uid, *heard, caller="0400000000")[at.AVA_CALL_META])
         await asyncio.sleep(0)
-
     run(go())
-    assert [e[0] for e in events] == ["emergency"] and "two four" not in str(events)
+
+
+def report(skills, uid, *said, outcome="caller_hangup", caller="0400000000"):
+    """AVA's end-of-call report; a line starting with > is the attendant's."""
+    ended(skills, {"call_id": f"{uid}:a", "caller_number": caller, "outcome": outcome, "transcript": [
+        {"role": "assistant" if t[0] == ">" else "user", "content": t.lstrip("> ")} for t in said]})
+
+
+def test_a_pin_never_reaches_the_emergency_event(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.tap = FakeTap()
+    skills.route("0400000000", "80.4")
+    run(skills.pin_start(skills.calls["80.4"], {"then": "house"}))
+    skills.checks.clear()  # pin_result has finished before the next tool call brings the words
+    hear(skills, "80.4", "sixty and hurry, she collapsed")
+    assert raised(events) == [{"said": ""}]
+    for uid, said in (("80.5", "2468 hurry it's an emergency"), ("80.6", "Twenty-four sixty, she collapsed"),
+                      ("80.7", "it's an emergency, two four six eight")):  # nobody asked
+        events.clear()
+        skills.route("0400000000", uid)
+        hear(skills, uid, said)
+        assert raised(events) == [{"said": ""}], said
+    events.clear()
+    report(skills, "80.8", "> Please type your PIN on the keypad.", "two four", "> Sorry?", "six eight, she collapsed")
+    report(skills, "80.9", "> Please type your PIN on the keypad.", "2 4 6 8, it's an emergency")
+    report(skills, "80.10", "Oh no, someone collapsed")
+    assert [e["said"] for e in raised(events)] == ["", "", "Oh no, someone collapsed"]
+
+
+def test_one_emergency_is_raised_once(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("103", "83.1", mode="internal")
+    hear(skills, "83.1", "Help, she collapsed!")
+    hear(skills, "83.1", "help she collapsed")
+    skills.route("103", "83.2", agent="concierge", from_uid="83.1", mode="internal")
+    hear(skills, "83.2", "Help, she collapsed")
+    report(skills, "83.2", "Help. She collapsed.", "I think it's a heart attack")
+    assert len(raised(events)) == 1 and "emergency" in skills.app.store.get_call("83.2")["flags"]
+    events.clear()
+    report(skills, "83.3", "She collapsed", "Call an ambulance")
+    report(skills, "83.3", "She collapsed", "Call an ambulance", "Hurry, she can't breathe")  # the same call again
+    hear(skills, "83.3", "She collapsed")
+    assert raised(events) == [{"said": "She collapsed", "call_over": True}]
+
+
+def test_an_emergency_before_a_transfer_isnt_marked_as_over(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    report(skills, "83.4", "Get Sam, she collapsed", outcome="transferred")
+    assert raised(events) == [{"said": "Get Sam, she collapsed", "call_over": False}]
+
+
+def test_a_blocked_caller_raises_no_emergency_after_a_restart(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("block", ["0400000000"])
+    report(skills, "84.1", "She collapsed")  # the restart forgot the call
+    assert raised(events) == []
 
 
 # ---- deleting a voice ---------------------------------------------------------------------------------------

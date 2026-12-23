@@ -705,6 +705,7 @@ class CallInfo:
     message_for: str = ""  # who the last message on this call was for (shown in the dashboard)
     blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "rate", "busy" or ""
     strikes: int = 0
+    emergencies: set[str] = field(default_factory=set)  # AVA calls: what raised the emergency event so far
     flags: list[str] = field(default_factory=list)
     ended: bool = False  # the caller has hung up (only take_message still works)
     session: bool = False  # an AudioSocket session has started for this call
@@ -713,6 +714,7 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
+    pin_asked: bool = False  # on an AVA call: from here on their words may hold a PIN
     pin_person: str = ""  # whose PIN that was: a check of anyone else clears pin_ok
     voice_emb: Any = None  # (person, embedding) of the last round passed, for learn_voice
     # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"; "+app" once their
@@ -2157,8 +2159,7 @@ class Guard:
         if info.mode == "internal":
             return ""
         number = info.caller or "withheld"
-        blocked = {phone_number(n) for n in self.cfg.get("blocklist") or []} | (extra_block or set())
-        if info.caller and info.caller in blocked:
+        if self.blocklisted(info.caller, extra_block or set()):
             return "blocklist"
         if info.note.startswith("transfer_failed"):  # the same call coming back from a missed transfer
             return ""
@@ -2172,6 +2173,9 @@ class Guard:
             return "rate"
         q.append(now)
         return ""
+
+    def blocklisted(self, number: str, extra: set[str]) -> bool:
+        return bool(number) and number in {phone_number(n) for n in self.cfg.get("blocklist") or []} | extra
 
     def check_input(self, info: CallInfo, text: str) -> tuple[str, str]:
         """('ok', '') or (verdict, fixed reply) for what the caller just said, before the LLM sees it."""
@@ -4985,7 +4989,9 @@ APPROVAL_RESULT_TOOL = {"type": "function", "function": {
     "description": "After telling the caller a request went to their phone, wait for them to approve it there and "
                    "get the result (and, if approved, the result of what they asked for).",
     "parameters": {"type": "object", "properties": {}}}}
-PIN_SAID = "(said their PIN aloud: not kept)"
+# Digits a caller typed or said: "2468", "two four", "twenty-four". Not "oh" alone, or "Oh no, he collapsed" would count.
+HAS_DIGITS = re.compile(r"\d|\b(zero|nought|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+                        r"|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty)\b", re.I)
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
@@ -5012,8 +5018,8 @@ class Skills:
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
         self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
-        # call id -> (when, a hash of its report, transferred): AVA's webhook can come twice
-        self.ended: dict[str, tuple[float, int, bool]] = {}
+        # call id -> (when, a hash of its report, transferred, emergencies raised): AVA's webhook can come twice
+        self.ended: dict[str, tuple[float, int, bool, set[str]]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
 
@@ -5027,6 +5033,8 @@ class Skills:
         info = CallInfo(uid, caller=caller, allowlisted=allowlisted, mode="internal" if internal else "outside",
                         call_id=uid)
         info.after_hours = not internal and not allowlisted and after_hours_now(self.cfg)
+        if uid in self.ended:  # the same call again
+            info.emergencies = self.ended[uid][3]
         return info
 
     def agent_for(self, info: CallInfo) -> str:
@@ -5078,6 +5086,9 @@ class Skills:
             info.voice_person, info.pin_ok, info.caller_name = prev.voice_person, prev.pin_ok, prev.caller_name
             info.pin_person, info.verified_by, info.approvals = prev.pin_person, prev.verified_by, prev.approvals
             info.voice_emb, prev.voice_emb = prev.voice_emb, None
+            info.pin_asked, info.emergencies = prev.pin_asked, prev.emergencies
+            if info.emergencies:
+                info.flags.append("emergency")
             if "voice_failed" in prev.flags:  # a failed check stays final across a handover
                 info.flags.append("voice_failed")
             info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
@@ -5136,22 +5147,25 @@ class Skills:
         heard = ctx.get("heard")
         if isinstance(heard, list):
             said = [str(h)[:500] for h in heard if str(h).strip()][-30:]
-            self._emergencies(info, [text for text in said if text not in info.heard])
+            for words in self._emergencies(info, said):
+                self.app.spawn(self.app.ha_event(info, "emergency", said=words))
             info.heard = said
         return info
 
-    def _emergencies(self, info: CallInfo, said: list[str]) -> None:
-        """Raises the event a call answered here raises for each thing the caller said that sounds like an emergency."""
-        from voiceid import spoken_digits
-
+    @staticmethod
+    def _emergencies(info: CallInfo, said: list[str]) -> list[str]:
+        """The words for an emergency event for each thing the caller said that sounds like one and hasn't raised it
+        yet: theirs, or "" when a PIN could be in them."""
+        out = []
         for text in said:
-            if info.blocked or not EMERGENCY.search(text):
+            key = re.sub(r"\W+", "", text.lower())
+            if info.blocked or key in info.emergencies or not EMERGENCY.search(text):
                 continue
-            if self.checks.get(info.call_id, {}).get("kind") == "pin" and len(spoken_digits(text)) >= 4:
-                text = PIN_SAID
-            LOG.warning("[ava %s] emergency: %s", info.call_id, private(text))
+            info.emergencies.add(key)
             info.flags.append("emergency")
-            self.app.spawn(self.app.ha_event(info, "emergency", said=text))
+            out.append("" if info.pin_asked or HAS_DIGITS.search(text) else text)
+            LOG.warning("[ava %s] emergency: %s", info.call_id, private(out[-1]))
+        return out
 
     async def briefing(self, uid: Any) -> str:
         """The concierge's opening lines (AVA pre-call lookup): today's weather and calendar and new messages,
@@ -5428,6 +5442,7 @@ class Skills:
         except Exception as exc:  # noqa: BLE001
             LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
             return {"ok": False, "error": "PIN entry isn't working right now: try again later"}
+        info.pin_asked = True
         self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening,
                                      "lock": asyncio.Lock()}
         return {"ok": True, "speak": "Please type your PIN on the keypad, then the hash key.",
@@ -5583,11 +5598,13 @@ class Skills:
             # A call that never came through /ava/route: log it and keep its message like any other. The message
             # Agent after an unanswered transfer is one, on the same channel but as a new conversation.
             info = self.classify(body.get("caller_number"), uid)
+            if self.app.guard.blocklisted(info.caller, self.app.numbers("block")):
+                info.blocked = "blocklist"
             self.app.call_started(info)
         if before and before[2] and not info.agent:
             info.agent = self._message_agent()
         info.agent = str(body.get("agent") or info.agent)
-        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred")
+        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred", info.emergencies)
         if len(self.ended) > 500:
             cutoff = time.time() - 3600
             self.ended = {k: v for k, v in self.ended.items() if v[0] > cutoff}
@@ -5595,20 +5612,25 @@ class Skills:
         if outcome == "transferred":
             info.action = "transfer"
             info.name = str(body.get("transfer_target") or "")[:80]
-        history, asked = [], ""
+        history, raw, asked = [], [], ""
         for msg in body.get("transcript") or []:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
                 role, text = "caller" if msg["role"] == "user" else "attendant", str(msg["content"])[:2000]
+                if role == "caller":
+                    raw.append(text)
                 if role == "attendant":
                     asked = text
                 elif "type your PIN" in asked and len(spoken_digits(text)) >= 4:
-                    text = PIN_SAID
+                    text = "(said their PIN aloud: not kept)"
                 history.append({"role": role, "text": text})
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
-        if "emergency" not in info.flags:  # said after the last tool call, or on a call without one
-            self._emergencies(info, [t["text"] for t in history if t["role"] == "caller"])
         self.app.log_call(info, history)
+        if not info.emergencies:  # said after the last tool call, or on a call without one: one event for them all
+            info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
+            for words in self._emergencies(info, [t for t in raw if EMERGENCY.search(t)][:1]):
+                # Waited for, so that it reaches Home Assistant before "ended".
+                await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
         if outcome != "transferred" and not info.message_for:
             self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
