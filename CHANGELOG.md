@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-23
+
 ### Security
 
 - Voice check: a colour or object that wasn't asked for, or more than a few other words, now fails the answer. A
