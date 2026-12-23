@@ -153,7 +153,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `llm_url`, `llm_model` | Your OpenAI-compatible server and model name. |
 | `tts_engine`, `kokoro_voice` | `kokoro` (voices such as `af_heart`) or `piper`. |
 | `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. |
-| `record_calls`, `retention_days` | Recording on or off, and how long recordings are kept. |
+| `record_calls`, `retention_days` | Recording on or off, and how long recordings, transcripts and the `.jsonl` copies are kept. The system log never holds what was said, unless the service runs with `--debug`. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
 | `lookup_weather_entity`, `lookup_calendars`, `lookup_entities`, `lookup_stocks` | What `look_up` reads: the weather entity (default: the first `weather.*`), calendars (default: all), other entities read out by name and state (such as a bin day sensor), and a share watchlist (empty by default; ASX unless a ticker has its own suffix, about 15 minutes delayed, cached 5 minutes). |
 | `shopping_list_entity` | The `todo.*` list `shopping_list` uses (default: the first one named "shopping", else `todo.shopping_list`). `announce` fires the Home Assistant event with stage `announce` (`message`, `where`); an automation speaks it. |

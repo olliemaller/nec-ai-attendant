@@ -528,3 +528,79 @@ def test_a_listed_caller_is_routed_when_voice_id_is_off(tmp_path, monkeypatch):
     skills.app.store.set_numbers("allow", ["0400000000"])
     assert skills.app.voice is None
     assert skills.route("0400000000", "61.1") == "receptionist"
+
+
+# ---- what is kept, and where ----------------------------------------------------------------------------------------------
+def test_the_log_never_holds_what_was_said(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    app = make_voice_app(tmp_path, llm_stream=False)
+    app.ha_token = "tok"
+    replies = [{"content": "", "tool_calls": [{"id": "1", "function": {
+        "name": "take_message", "arguments": '{"caller_name": "Kim", "message": "the secretword is 4321"}'}}]},
+        {"content": "I've saved the secretword."}]
+
+    async def chat(messages, tools, **kw):
+        return replies.pop(0)
+
+    async def post(path, payload, home=""):
+        return {"response": {"response_type": "action_done", "speech": {"plain": {"speech": "secretword is on"}}}}
+
+    app.brain._chat, app._ha_post = chat, post
+    info = at.CallInfo("u1", caller="0400000000", heard=["It's Kim, the secretword is 4321"], voice_person="Alex")
+    run(app.brain.respond(info, [{"role": "user", "content": "hello"}]))
+    run(app.brain.tool(at.CallInfo("u2", caller="103", mode="internal"), "house_control",
+                       {"request": "turn on the secretword"}))
+
+    async def alert():
+        at.security_alert(app, info, "house_control", "Alex", "turn on the secretword")
+
+    run(alert())
+    assert "tool take_message" in caplog.text and "house_control" in caplog.text  # still says what happened
+    assert "secretword" not in caplog.text and "4321" not in caplog.text and "0400000000" not in caplog.text
+
+
+def test_a_failed_voice_check_doesnt_log_the_words(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    _, call = checked(tmp_path, monkeypatch, "60.1", [SPOKEN] * 3, ["my PIN is 2468"] * 3, [ME] * 3, allow=False)
+    call("verify_caller", {"person": "Alex"})
+    for _ in range(3):
+        call("voice_result")
+    assert "voice check Alex" in caplog.text and "2468" not in caplog.text
+
+
+def test_a_pin_said_aloud_isnt_kept_in_the_transcript(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "60.2")
+    ended(skills, {"call_id": "60.2:a", "outcome": "caller_hangup", "transcript": [
+        {"role": "user", "content": "Read my messages, my number is 0400 000 000."},
+        {"role": "assistant", "content": "Please type your PIN on the keypad, then the hash key."},
+        {"role": "user", "content": "It's two four six eight."},
+        {"role": "assistant", "content": "I didn't get all of that. Please type your PIN again, then the hash key."},
+        {"role": "user", "content": "2468, I said."},
+        {"role": "user", "content": "Oh, on the keypad?"}]})
+    kept_text = (tmp_path / "c.jsonl").read_text() + str(skills.app.store.get_call("60.2"))
+    assert "2468" not in kept_text and "two four six eight" not in kept_text
+    assert "0400 000 000" in kept_text and "on the keypad?" in kept_text
+
+
+def test_old_lines_leave_the_jsonl_files(tmp_path):
+    app = make_voice_app(tmp_path)
+    calls, messages = tmp_path / "calls.jsonl", tmp_path / "messages.jsonl"
+    old, new = app.store.now(at.time.time() - 91 * 86400), app.store.now()
+    for path in (calls, messages):
+        path.write_text(f'{{"time": "{old}", "n": "old"}}\n{{"time": "{new}", "n": "new"}}\nnot json\n')
+        path.chmod(0o600)
+    app.purge_files(90)
+    for path in (calls, messages):
+        assert path.read_text() == f'{{"time": "{new}", "n": "new"}}\nnot json\n'
+        assert path.stat().st_mode & 0o777 == 0o600
+    app.cfg["calls_file"] = str(tmp_path / "missing.jsonl")
+    app.purge_files(90)  # nothing there yet: fine
+
+
+def test_the_example_dialplan_logs_no_whole_number():
+    text = (at.Path(at.__file__).parent / "asterisk/extensions_custom.conf.example").read_text()
+    for line in text.splitlines():
+        if "Log(" in line or "NoOp(" in line:
+            line = line.replace('${IF($["${ATT_PAI}" != ""]?yes:no)}', "")  # only whether there was one
+            assert "${CALLERID(num)}" not in line and "${ATT_PAI}" not in line and "PJSIP_HEADER" not in line, line

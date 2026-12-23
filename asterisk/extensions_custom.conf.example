@@ -17,14 +17,14 @@ exten => 900,1,Set(ATT_MODE=enrol)
 
 [sl2100-cid]
 exten => s,1,Set(ATT_PAI=${PJSIP_HEADER(read,P-Asserted-Identity)})
- same => n,Log(NOTICE,SL2100 caller: From=${PJSIP_HEADER(read,From)} PAI=${ATT_PAI} RPID=${PJSIP_HEADER(read,Remote-Party-ID)})
+ same => n,Log(NOTICE,SL2100 caller ID in P-Asserted-Identity: ${IF($["${ATT_PAI}" != ""]?yes:no)})
  same => n,ExecIf($["${ATT_PAI}" != ""]?Set(CALLERID(num)=${FILTER(0-9+,${CUT(CUT(ATT_PAI,@,1),:,2)})}))
  same => n,ExecIf($["${ATT_PAI}" = "" & ${REGEX("^[+]?[0-9]{3,15}$" ${CALLERID(name)})}]?Set(CALLERID(num)=${CALLERID(name)}))
- same => n,Log(NOTICE,SL2100 caller number used: ${CALLERID(num)})
+ same => n,Log(NOTICE,SL2100 caller number used: ends in ${CALLERID(num):-3})
  same => n,Return()
 
 [nec-ai-attendant]
-exten => s,1,NoOp(NEC AI attendant for ${CALLERID(num)} mode ${ATT_MODE})
+exten => s,1,NoOp(NEC AI attendant for a number ending in ${CALLERID(num):-3} mode ${ATT_MODE})
  ; Digits only from here on: nothing in the caller ID can reach the AGI arguments.
  same => n,Set(CALLERID(num)=${FILTER(0-9+,${CALLERID(num)})})
  same => n,Answer()

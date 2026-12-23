@@ -36,6 +36,12 @@ All notable changes to this project are documented here. The format follows
   first). It could name any file the engine can read, which was then sent to that home's address, overwritten or
   deleted. A path in the config file still works, but its token can only be changed there.
 - Changing `other_homes`, `llm_url` or `directory` in the dashboard is now a `settings_changed` security event.
+- What callers say, what they ask for and the replies no longer go to the system log, only their length. They are in the
+  call's transcript on the dashboard. `--debug` still logs them.
+- AVA calls: a PIN said aloud after "Please type your PIN" is left out of the transcript.
+- Lines older than `retention_days` are now cleared from `calls.jsonl` and `messages.jsonl`. A message that isn't marked
+  done stays in the database, as before.
+- The example dialplan logs only the last three digits of a caller's number. Update your own copy to match.
 
 ### Fixed
 

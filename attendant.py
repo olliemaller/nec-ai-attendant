@@ -565,6 +565,12 @@ PET_NAMES = re.compile(r",?\s*\b(?:love|darl(?:ing)?|sweetie|sweetheart|hun|hone
 LAUGHS = re.compile(r"\b(?:ha(?:ha)+|he(?:he)+|hah|lol)\b[,.!]*\s*", re.I)
 
 
+def private(text: Any) -> str:
+    """What the log gets instead of what someone said or asked for: the words are in the call's transcript, which
+    retention_days clears; the system log has no such limit. --debug logs them."""
+    return repr(text) if LOG.isEnabledFor(logging.DEBUG) else f"({len(str(text).split())} words)"
+
+
 def clean_for_speech(text: str) -> str:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     text = re.sub(r"\s*[\u2014\u2013]\s*|\s+-\s+", ", ", text)
@@ -862,8 +868,8 @@ class Stt:
             if seg.no_speech_prob <= self.no_speech_max and seg.avg_logprob < self.logprob_min and seg.text.strip():
                 unclear = True  # someone spoke, Whisper just wasn't sure what they said
             if seg.no_speech_prob > self.no_speech_max or seg.avg_logprob < self.logprob_min:
-                LOG.info("dropped unclear speech %r (no_speech %.2f, logprob %.2f)",
-                         seg.text.strip(), seg.no_speech_prob, seg.avg_logprob)
+                LOG.info("dropped unclear speech %s (no_speech %.2f, logprob %.2f)",
+                         private(seg.text.strip()), seg.no_speech_prob, seg.avg_logprob)
                 continue
             kept.append(seg.text.strip())
         text = " ".join(kept).strip()
@@ -1647,7 +1653,7 @@ class Brain:
             request = clean_arg(args.get("request"))[:300]
             refusal = self.app.guard.house_refusal(request)
             if refusal:
-                LOG.warning("[%s] house_control refused: %r", info.uuid[:8], request)
+                LOG.warning("[%s] house_control refused: %s", info.uuid[:8], private(request))
                 info.flags.append("house_refused")
                 return {"ok": False, "error": refusal}, None
             home_arg = clean_arg(args.get("home")).lower()
@@ -1838,12 +1844,12 @@ class Brain:
                     stop = True
                     if "output_blocked" not in info.flags:
                         info.flags.append("output_blocked")
-                    LOG.warning("[%s] blocked reply %r", info.uuid[:8], text)
+                    LOG.warning("[%s] blocked reply %s", info.uuid[:8], private(text))
                     text = safe
                 elif PROMISE.search(text) and self._needs_name_first(info):
                     # Don't tell an unknown caller they're being put through before the transfer is allowed:
                     # it's said once transfer_call succeeds, and dropped if it's refused.
-                    LOG.info("[%s] held back %r until the transfer goes ahead", info.uuid[:8], text)
+                    LOG.info("[%s] held back %s until the transfer goes ahead", info.uuid[:8], private(text))
                     held.append(text)
                     return
             said.append(text)
@@ -1911,7 +1917,7 @@ class Brain:
                     args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args)
                 except (json.JSONDecodeError, TypeError):
                     args = None
-                LOG.info("[%s] tool %s %s", info.uuid[:8], name, args if args is not None else raw_args)
+                LOG.info("[%s] tool %s %s", info.uuid[:8], name, private(args if args is not None else raw_args))
                 if not isinstance(args, dict):
                     result: dict[str, Any] = {"ok": False, "error": (
                         "The arguments were cut off or not valid JSON. Call the tool again with complete, "
@@ -2221,7 +2227,7 @@ class Guard:
             if safe != part:
                 if "output_blocked" not in info.flags:
                     info.flags.append("output_blocked")
-                LOG.warning("[%s] blocked reply %r", info.uuid[:8], part)
+                LOG.warning("[%s] blocked reply %s", info.uuid[:8], private(part))
                 break
         return " ".join(out)
 
@@ -2535,7 +2541,7 @@ class CallSession:
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - one bad sentence must not end the call
-            LOG.exception("speech synthesis failed for %r", text)
+            LOG.exception("speech synthesis failed for %s", private(text))
             return b""
 
     def _synth_task(self, part: str, speed: float | None = None) -> asyncio.Task[bytes]:
@@ -2639,7 +2645,7 @@ class CallSession:
         if extend and text and unfinished(text) and seg.silence < seg.end_frames + extend:
             if not self.extended:
                 self.extended = True
-                LOG.info("caller sounds unfinished (%r): waiting a little longer", text[-40:])
+                LOG.info("caller sounds unfinished %s: waiting a little longer", private(text[-40:]))
             seg.hold = True
         else:
             seg.hold = False
@@ -2655,7 +2661,7 @@ class CallSession:
             LOG.exception("speech recognition failed")
             return "", True
         if text and self.cfg.get("tone_filter", True) and tone_words_only(text):
-            LOG.info("dropped a tone heard as words: %r", text)
+            LOG.info("dropped a tone heard as words: %s", private(text))
             return "", False
         return text, unclear
 
@@ -2731,7 +2737,7 @@ class CallSession:
             info.fast_target = ext
             self.history.append({"role": "assistant", "content": reply})
             self.app.log_turn(info, "attendant", reply)
-            LOG.info("[%s] attendant: %s (fast path: asked for their name)", info.uuid[:8], reply)
+            LOG.info("[%s] attendant: %s (fast path: asked for their name)", info.uuid[:8], private(reply))
             self.first_audio = 0.0
             await self.say(reply)
             self._record_timing(info, timing, reply, "fast: asked name", 0.0)
@@ -2747,7 +2753,7 @@ class CallSession:
                          {"role": "tool", "tool_call_id": "fast0", "content": json.dumps(result)},
                          {"role": "assistant", "content": say}]
         self.app.log_turn(info, "tool", say, tool="transfer_call", args=args, result=result)
-        LOG.info("[%s] attendant: %s (fast path: put through, %.2f s after the words)", info.uuid[:8], say,
+        LOG.info("[%s] attendant: %s (fast path: put through, %.2f s after the words)", info.uuid[:8], private(say),
                  loop.time() - timing.get("t_end", loop.time()))
         self.first_audio = 0.0
         await self.say(say, barge=False)
@@ -2812,7 +2818,7 @@ class CallSession:
             await queue.put(reply)
         await queue.put(None)
         first = (first_at[0] - t1) if first_at else loop.time() - t1
-        LOG.info("[%s] attendant: %s (first words after %.2f s, llm %.2f s)", info.uuid[:8], reply, first,
+        LOG.info("[%s] attendant: %s (first words after %.2f s, llm %.2f s)", info.uuid[:8], private(reply), first,
                  loop.time() - t1)
         try:
             await speaking
@@ -2937,7 +2943,7 @@ class CallSession:
                 continue
             unclear = 0
             self.caller_level = max(self.caller_level, level)
-            LOG.info("[%s] caller: %r (stt %.2f s)", info.uuid[:8], text, t1 - t0)
+            LOG.info("[%s] caller: %s (stt %.2f s)", info.uuid[:8], private(text), t1 - t0)
             # Square brackets are how system notes look: a caller's words never contain them.
             text = text.replace("[", "(").replace("]", ")")
             turns += 1
@@ -2947,7 +2953,7 @@ class CallSession:
                 return
             verdict, canned = self.app.guard.check_input(info, text)
             if verdict != "ok":
-                LOG.warning("[%s] %s: %r", info.uuid[:8], verdict, text)
+                LOG.warning("[%s] %s: %s", info.uuid[:8], verdict, private(text))
                 info.flags.append(verdict)
                 self.app.log_turn(info, "caller", text, stt_ms=round((t1 - t0) * 1000))
                 self.app.log_turn(info, "system", f"safeguard: {verdict}")
@@ -3215,7 +3221,7 @@ class CallSession:
         if not texts:
             return
         for text in texts:
-            LOG.info("[%s] caller (as they hung up): %s", info.uuid[:8], text)
+            LOG.info("[%s] caller (as they hung up): %s", info.uuid[:8], private(text))
             self.history.append({"role": "user", "content": text})
             info.heard.append(text)
         self.history.append({"role": "system", "content": (
@@ -3392,7 +3398,7 @@ async def judge_voice(app: Any, info: CallInfo, person: str, phrase: str, text: 
     LOG.info("[%s] voice check %s: words %s, started %.1f s, score %.3f (needs %.3f, nearest other %s) -> %s%s",
              info.uuid[:8], person, words_ok, started, score, needed,
              "-" if rival_score is None else f"{rival_score:.3f}", "pass" if passed else detail,
-             "" if words_ok else f" (asked {phrase!r}, heard {text!r})")
+             "" if words_ok else f" (asked {phrase!r}, heard {private(text)})")
     store.log_voice_check(info.call_id, person, "voice", score, passed, detail, round_no)
     if not passed and detail != NOTHING_HEARD:
         check_failed(app, info, person, "voice")
@@ -3588,7 +3594,8 @@ def security_alert(app: Any, info: CallInfo, kind: str, person: str, action: str
         return
     data = {"kind": kind, "person": person, "call_id": info.call_id, "caller": mask_number(info.caller),
             "action": action[:120], "time": app.store.now()}
-    LOG.warning("[%s] security: %s %s %s", (info.call_id or info.uuid)[:8], kind, person, data["action"])
+    LOG.warning("[%s] security: %s %s %s", (info.call_id or info.uuid)[:8], kind, person,
+                "" if kind == "house_control" else data["action"])  # there the action is the request itself
     app.store.security_event(data)
     app.spawn(app.ha_event(info, "security", **data))
 
@@ -4232,6 +4239,31 @@ class App:
         path = Path(self.cfg.get("api_token_file") or "")
         return path.read_text().strip() if path.is_file() else ""
 
+    def purge_files(self, days: int) -> None:
+        """Drops lines older than `days` from calls.jsonl and messages.jsonl, copies for other programs to read. A
+        message nobody has marked done stays in the database."""
+        cutoff = time.time() - days * 86400
+        for path in (Path(p) for p in (self.cfg.calls_file, self.cfg.messages_file) if p):
+            def keep(line: str) -> bool:
+                try:
+                    return dt.datetime.fromisoformat(json.loads(line)["time"]).timestamp() >= cutoff
+                except (ValueError, KeyError, TypeError):
+                    return True  # not one of ours: leave it
+
+            try:
+                if not path.is_file():
+                    continue
+                lines = path.read_text().splitlines(keepends=True)
+                kept = [line for line in lines if keep(line)]
+                if len(kept) < len(lines):
+                    tmp = path.with_name(path.name + ".tmp")
+                    tmp.touch(0o600)
+                    tmp.write_text("".join(kept))
+                    tmp.chmod(path.stat().st_mode & 0o777)
+                    tmp.replace(path)
+            except (OSError, UnicodeDecodeError) as exc:
+                LOG.warning("couldn't clear old lines from %s: %s", path, exc)
+
     def log_call(self, info: CallInfo, history: list[dict[str, Any]]) -> None:
         self._append(self.cfg.calls_file, {
             "time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(timespec="seconds"),
@@ -4449,7 +4481,7 @@ class App:
     async def ha_converse(self, info: CallInfo, request: str, home: str = "") -> dict[str, Any]:
         """Send an internal caller's request to HA Assist (this home's, or another home's) and return its answer."""
         if info.test:
-            LOG.info("[%s] test call: house_control %r not sent", info.uuid[:8], request)
+            LOG.info("[%s] test call: house_control %s not sent", info.uuid[:8], private(request))
             return {"ok": True, "result": "This is a test call, so nothing in the house was changed."}
         if home:
             agent = self.homes[home].get("agent_id") or "conversation.home_assistant"
@@ -4485,8 +4517,8 @@ class App:
         if before is not None:
             await asyncio.sleep(2)  # let the devices report back
             if await self._acted_states() == before:
-                LOG.warning("[%s] house_control (%s) %r: the agent answered but nothing changed", info.uuid[:8],
-                            where, request)
+                LOG.warning("[%s] house_control (%s) %s: the agent answered but nothing changed", info.uuid[:8],
+                            where, private(request))
                 return {"ok": False, "home": where, "error": "the house system didn't actually change anything, "
                         "so ask the caller which room or device, then call house_control again with its name "
                         "(for example: turn off the Kitchen Lights)"}
@@ -4497,7 +4529,7 @@ class App:
             info.ha_conversation_id = result.get("conversation_id") or info.ha_conversation_id
         response = result.get("response", {})
         speech = response.get("speech", {}).get("plain", {}).get("speech", "")
-        LOG.info("[%s] house_control (%s) %r -> %r", info.uuid[:8], where, request, speech)
+        LOG.info("[%s] house_control (%s) %s -> %s", info.uuid[:8], where, private(request), private(speech))
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
     async def ask_approval(self, info: CallInfo, action: str, request: str = "", test: bool = False) -> str:
@@ -4609,7 +4641,7 @@ class App:
 
     async def announce(self, info: CallInfo, message: str, where: str = "") -> dict[str, Any]:
         """An announcement on this home's speakers: the HA event (stage announce); an HA automation speaks it."""
-        LOG.info("[%s] announce (%s): %r", info.uuid[:8], where or "default", message)
+        LOG.info("[%s] announce (%s): %s", info.uuid[:8], where or "default", private(message))
         if info.test:
             return {"ok": True, "result": "This is a test call, so nothing was announced."}
         if not self.ha_token:
@@ -5239,8 +5271,8 @@ class Skills:
         if check["swaps"] >= 2:
             check["wrong"] = text  # judged alone: a later answer can't make up for this pair
             return ""
-        LOG.info("[ava %s] voice check %s: asked %r, heard %r: asking for two other words", info.call_id,
-                 check["person"], " ".join(said[at:at + 2]), text)
+        LOG.info("[ava %s] voice check %s: asked %r, heard %s: asking for two other words", info.call_id,
+                 check["person"], " ".join(said[at:at + 2]), private(text))
         said[at:at + 2] = other_pair(check["used"])
         check["used"] += said[at:at + 2]
         check["phrase"], check["swaps"] = " ".join(said), check["swaps"] + 1
@@ -5444,6 +5476,8 @@ class Skills:
 
     # ---- end of call ---------------------------------------------------------------------------------------
     async def call_ended(self, body: dict[str, Any]) -> None:
+        from voiceid import spoken_digits
+
         uid = self._uid(body.get("call_id"))
         info = self.calls.pop(uid, None) if uid else None
         if info is not None:
@@ -5480,11 +5514,15 @@ class Skills:
         if outcome == "transferred":
             info.action = "transfer"
             info.name = str(body.get("transfer_target") or "")[:80]
-        history = []
+        history, asked = [], ""
         for msg in body.get("transcript") or []:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
-                role = "caller" if msg["role"] == "user" else "attendant"
-                history.append({"role": role, "text": str(msg["content"])[:2000]})
+                role, text = "caller" if msg["role"] == "user" else "attendant", str(msg["content"])[:2000]
+                if role == "attendant":
+                    asked = text
+                elif "type your PIN" in asked and len(spoken_digits(text)) >= 4:
+                    text = "(said their PIN aloud: not kept)"
+                history.append({"role": role, "text": text})
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
@@ -5952,6 +5990,7 @@ async def serve(cfg: Config) -> None:
         while app.store is not None:
             removed = app._store("purge", "purge", int(cfg.retention_days))
             LOG.info("call log: removed %s calls older than %s days", removed, cfg.retention_days)
+            app.purge_files(int(cfg.retention_days))
             if app.learning is not None:
                 try:
                     app.learning.purge()
