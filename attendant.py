@@ -1138,8 +1138,9 @@ READ_MESSAGES_TOOL = {
     "function": {
         "name": "read_messages",
         "description": "Read the messages left for the verified caller out to them. The phone system says them "
-                       "itself. Call it again when they ask for the next one, for older messages, for messages from "
-                       "a day or a person, or to mark or delete a message.",
+                       "itself. This tool also marks messages as heard. Call it every time they ask for the next "
+                       "one, for older messages, for messages from a day or a person, or say mark that as heard, "
+                       "mark them all as heard, or delete that.",
         "parameters": {"type": "object", "properties": {}},
     },
 }
