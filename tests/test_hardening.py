@@ -925,13 +925,27 @@ def test_which_weekend_is_meant_on_each_day(date, this, coming, following):
     ("could you turn off the kitchen light please", {"light.kitchen": "off", "media_player.lounge": "idle"}, "Done."),
     ("turn off the lights", {"light.bench": "off"}, "Done."),
     ("dim the kitchen lights to 40 percent", {"light.kitchen": "on"}, "Done."),  # only its brightness changed
-    ("turn off the Kitchen Lights", {"media_player.lounge": "idle"}, "What changed: Lounge Speaker is now idle."),
-    ("turn off the Kitchen Lights", {"media_player.kitchen": "idle"}, "What changed: Kitchen is now idle."),
+    ("turn off the Kitchen Lights", {"media_player.lounge": "idle"}, at.CANT_CONFIRM),  # not a light
+    ("turn off the Kitchen Lights", {"media_player.kitchen": "idle"}, at.CANT_CONFIRM),
+    ("switch the kitchen speaker off", {"media_player.lounge": "idle"}, "What changed: Lounge Speaker is now idle."),
     # The right one under another name: never "nothing changed". One that only reported in isn't named.
     ("turn off the kitchen lamps", {"light.bench": "off", "climate.hall": "heat"}, "What changed: Bench is now off."),
-    ("turn everything off", {"light.bench": "off", "light.kitchen": "off", "media_player.kitchen": "idle",
-                             "media_player.lounge": "idle"},
-     "What changed: Bench is now off, Kitchen Lights is now off, Kitchen is now idle and 1 more."),
+    ("turn all the lights off", {"light.bench": "off", "light.kitchen": "off", "light.porch": "off",
+                                 "light.study": "off", "alarm_control_panel.house": "armed_away"},
+     "What changed: Bench is now off, Kitchen Lights is now off, Front Light is now off and 1 more."),
+    ("turn everything off", {"light.bench": "off", "alarm_control_panel.house": "armed_away"}, at.CANT_CONFIRM),
+    ("turn it off", {"media_player.lounge": "idle"}, at.CANT_CONFIRM),
+    ("turn on the lounge lights", {"light.study": "off", "alarm_control_panel.house": "armed_away",
+                                   "input_boolean.away": "on", "lock.front": "locked"},
+     "What changed: Study is now off."),
+    ("turn off the porch lamp", {"light.porch": "unavailable"}, at.CANT_CONFIRM),
+    ("turn off the front light", {"light.porch": "unknown"}, at.CANT_CONFIRM),  # its very name, but not off either
+    ("turn off the porch lamp", {"light.porch": "on"}, at.CANT_CONFIRM),  # only reported in
+    ("switch the burglar alarm on", {"alarm_control_panel.house": "armed_away"}, "What changed: House is now armed away."),
+    ("turn off the TV room lights", {"media_player.lounge": "idle"}, at.CANT_CONFIRM),  # a room, not a TV
+    ("set the aircon to cool mode", {"input_boolean.away": "on"}, at.CANT_CONFIRM),
+    ("lock the back door", {"lock.front": "locked"}, "What changed: Front is now locked."),
+    ("set the heating to 21 degrees", {"climate.hall": "heat"}, at.CANT_CONFIRM),
     ("activate movie time", {"scene.film": "2026-12-23T10:00:00+00:00"}, "What changed: Film."),
     ("turn off the Kitchen Lights", {}, None)])
 def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_path, monkeypatch, request_, changed,
@@ -940,7 +954,10 @@ def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_p
     app.ha_token = "fake-token"
     before = {"light.bench": ("Bench", "on"), "light.kitchen": ("Kitchen Lights", "on"),
               "climate.hall": ("Hall Heater", "heat"), "media_player.kitchen": ("Kitchen", "playing"),
-              "media_player.lounge": ("Lounge Speaker", "playing"), "scene.film": ("Film", "unknown")}
+              "media_player.lounge": ("Lounge Speaker", "playing"), "scene.film": ("Film", "unknown"),
+              "light.porch": ("Front Light", "on"), "light.study": ("Study", "on"),
+              "alarm_control_panel.house": ("House", "disarmed"), "input_boolean.away": ("Away Mode", "off"),
+              "lock.front": ("Front", "unlocked")}
     acted = []
 
     async def post(path, payload, home=""):
@@ -960,7 +977,8 @@ def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_p
     app._ha_post, app._ha_get = post, get
     monkeypatch.setattr(at.asyncio, "sleep", no_wait)
     info = at.CallInfo("u1", caller="103", mode="internal")
-    for answer in ("Done.", "Which one do you mean?"):  # a question of its own is always passed on
+    for answer in ("Done.", "Which one do you mean?", "Sorry, I couldn't find a spare room light.",
+                   "I can’t do that.", "I was unable to turn that off.", "Device not found."):  # always passed on
         acted.clear()
         got = asyncio.run(app.ha_converse(info, request_))
         assert got["ok"] is (said is not None)

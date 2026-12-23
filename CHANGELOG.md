@@ -24,7 +24,8 @@ All notable changes to this project are documented here. The format follows
   sentence as `recording_notice`, for `{recording_notice}` in the Agent's greeting in place of a fixed sentence there.
 - A blocked AVA call no longer stays "live" in the call log, and shows why it was refused.
 - House control by phone no longer says "done" when only something else may have changed. If none of the devices that
-  changed has the name that was asked for, it says what did change ("What changed: Bench is now off").
+  changed has the name that was asked for, it says what did change ("What changed: Bench is now off"). It names only
+  devices of the kind asked for, or else says that it can't confirm what changed.
 
 ### Changed
 
