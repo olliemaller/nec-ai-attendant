@@ -3986,8 +3986,7 @@ class App:
                     self.cfg[cfg_key] = value
         if "other_homes" in changes and hasattr(self, "homes"):
             for home in self.cfg.get("other_homes") or []:
-                if str(home.get("ha_token_file", "")).startswith("/var/lib/nec-ai-attendant/homes/"):
-                    home["ha_token_file"] = str(self.home_token_dir() / f"{home['key']}.token")
+                home["ha_token_file"] = str(self.home_token_path(home))
             self.load_homes()
         if "directory" in changes and self.fixed and self.tts is not None and hasattr(self.tts, "warm"):
             self.fixed = fixed_phrases(self.cfg)  # new names: pre-speak "Putting you through to ..." again
@@ -4307,10 +4306,12 @@ class App:
         """Where another home's token is, or None when it may not be read: a path from the dashboard must be in the
         tokens folder, or the API could have any file the engine can read sent to an address it chose."""
         given = str(home.get("ha_token_file") or "")
+        if given and given == self.config_tokens.get(str(home["key"])):
+            return Path(given)
         if not given or given.startswith("/var/lib/nec-ai-attendant/homes/"):
             given = str(self.home_token_dir() / f"{home['key']}.token")
         path = Path(given)
-        return path if self.in_token_dir(path) or given == self.config_tokens.get(str(home["key"])) else None
+        return path if self.in_token_dir(path) else None
 
     def set_home_token(self, key: str, token: str | None) -> None:
         """Stores (or with None removes) another home's Home Assistant token, readable by the engine only."""

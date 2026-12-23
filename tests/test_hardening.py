@@ -568,6 +568,15 @@ def test_a_token_file_named_in_the_config_file_still_works(tmp_path):
     assert chosen.read_text() == "x" * 40
 
 
+def test_a_token_file_named_in_the_config_file_may_be_in_the_default_folder(tmp_path):
+    custom = "/var/lib/nec-ai-attendant/homes/custom.token"
+    app = make_voice_app(tmp_path, other_homes=[beach(custom)])
+    assert app.home_token_path(beach(custom)) == at.Path(custom)
+    app.apply_settings(check_settings({"other_homes": [beach(custom)]}))
+    assert app.cfg["other_homes"][0]["ha_token_file"] == custom
+    assert app.home_token_path(beach("/var/lib/nec-ai-attendant/homes/x.token")) == app.home_token_dir() / "beach.token"
+
+
 def test_changing_homes_the_model_or_the_directory_is_a_security_event(tmp_path):
     app = make_voice_app(tmp_path)
 
