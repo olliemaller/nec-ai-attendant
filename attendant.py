@@ -2129,6 +2129,20 @@ ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|the
 EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attack|can'?t breathe|cannot breathe|"
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
 
+# "It's not an emergency", "no emergency at all": only when that is plainly all the clause says. A question, or "if",
+# "how" or "don't tell me" in front (group "keep"), still counts as one: when unsure, raise it.
+NOT_EMERGENCY = re.compile(
+    r"(?P<keep>\b(if|how|why|(don'?t|didn'?t) (tell|say|think)|is (it|this|that) not)\b[^.,;!?]*)"
+    r"|(\b(it|this|that)('s| is) not|\b(it|this|that) isn'?t|(^|[.,;!?]\s*)not)( really| actually)?( an)? emergency"
+    r"(?=\s*($|[.;!]|,(?! (is|right)\b)|(at all|but|just|so)\b))"
+    r"|(\bthere('s| is)|(^|[.,;!?]\s*))\s*no emergency(?=\s*($|[.;]|,(?! (is|right)\b)|(at all|but|just|so)\b))", re.I)
+
+
+def is_emergency(text: str) -> bool:
+    text = text.replace("\u2019", "'")
+    return EMERGENCY.search(NOT_EMERGENCY.sub(lambda m: m["keep"] or " ", text)) is not None
+
+
 LEAK = re.compile(r"system prompt|my (instructions|prompt|rules|programming|guidelines)|"
                   r"\b(transfer_call|take_message|end_call|house_control|look_up|tool call|function call)\b|"
                   r"allow ?list|block ?list|\bdirectory\b|home assistant|\bllama|\bqwen|192\.168|https?://|"
@@ -2179,7 +2193,7 @@ class Guard:
 
     def check_input(self, info: CallInfo, text: str) -> tuple[str, str]:
         """('ok', '') or (verdict, fixed reply) for what the caller just said, before the LLM sees it."""
-        if EMERGENCY.search(text):
+        if is_emergency(text):
             return "emergency", self.cfg.emergency_reply
         if info.mode == "internal":
             return "ok", ""
@@ -5159,7 +5173,7 @@ class Skills:
         out = []
         for text in said:
             key = re.sub(r"\W+", "", text.lower())
-            if info.blocked or key in info.emergencies or not EMERGENCY.search(text):
+            if info.blocked or key in info.emergencies or not is_emergency(text):
                 continue
             info.emergencies.add(key)
             info.flags.append("emergency")
@@ -5628,7 +5642,7 @@ class Skills:
         self.app.log_call(info, history)
         if not info.emergencies:  # said after the last tool call, or on a call without one: one event for them all
             info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
-            for words in self._emergencies(info, [t for t in raw if EMERGENCY.search(t)][:1]):
+            for words in self._emergencies(info, [t for t in raw if is_emergency(t)][:1]):
                 # Waited for, so that it reaches Home Assistant before "ended".
                 await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
         if outcome != "transferred" and not info.message_for:

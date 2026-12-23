@@ -748,6 +748,22 @@ def test_a_pin_never_reaches_the_emergency_event(tmp_path, monkeypatch):
     assert [e["said"] for e in raised(events)] == ["", "", "Oh no, someone collapsed"]
 
 
+@pytest.mark.parametrize("said, fires", [
+    ("It's not an emergency", False), ("This isn't an emergency.", False), ("No emergency at all", False),
+    ("Don't worry, it's not really an emergency, I'm after Sam", False), ("There's no emergency, just calling", False),
+    ("Not an emergency but she collapsed", True), ("It's not an emergency. Call an ambulance", True),
+    ("If this isn't an emergency, what is?", True), ("How is this not an emergency", True),
+    ("No, emergency!", True), ("No emergency services have come", True), ("Is it not an emergency?", True),
+    ("It's not an emergency, is it?", True), ("Don't tell me it's not an emergency", True)])
+def test_saying_it_isnt_an_emergency_doesnt_raise_one(tmp_path, monkeypatch, said, fires):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    info = at.CallInfo("u", caller="0400000000")
+    assert (skills.app.guard.check_input(info, said)[0] == "emergency") is fires  # calls answered here
+    skills.route("0400000000", "80.20")
+    hear(skills, "80.20", said)
+    assert bool(raised(events)) is fires
+
+
 def test_one_emergency_is_raised_once(tmp_path, monkeypatch):
     skills, events = skills_for(tmp_path, monkeypatch)
     skills.route("103", "83.1", mode="internal")

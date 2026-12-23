@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows
 - AVA calls: an emergency ("someone's collapsed") now raises the `emergency` event for Home Assistant and flags the call,
   as on calls answered here. The attendant hears an AVA caller only when a tool is used, so the event comes with the next
   tool call, or else as the call ends.
+- "It's not an emergency" no longer counts as one, on any call. "It's not an emergency, but she collapsed" still does.
 - Deleting a person's voice also deletes the samples learnt from their calls. They were left in the database, and came
   back into use if the person enrolled again. To clear samples left by an earlier delete, delete the voice once more.
 - An old recording that couldn't be deleted is tried again at each daily clean-up. Its call was removed from the log, so
