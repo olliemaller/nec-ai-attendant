@@ -28,6 +28,10 @@ All notable changes to this project are documented here. The format follows
   day for each person, for PIN and voice each). Unlocking in the dashboard clears both.
 - Messages are matched to a person by whole name: Sam no longer hears messages for Samantha. A message for the household
   by its own name (the `household` setting) is now read to everyone in it; it used to be read to no one.
+- Messages are now said to the caller word for word instead of being given to the model to read out. Anyone can leave a
+  message, and its text could be taken for an instruction while the model held the house tools. Each one is read with
+  who it is from, when, and their number; long or many messages come in parts ("Say next to hear more"). The
+  `read_messages` result keeps its `messages` list, now with only the times.
 
 ## [0.13.11] - 2026-12-22
 

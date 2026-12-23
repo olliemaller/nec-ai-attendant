@@ -271,7 +271,7 @@ def test_the_pin_then_approval_then_the_messages(tmp_path):
     res, _ = tool(app, info, "read_messages", {})
     assert info.pending == "pin"  # the PIN first, so a PIN guesser can't make the phone buzz
     s = session_for(app, info)
-    Script(s, [])
+    script = Script(s, [])
 
     async def typed(timeout):
         s.digits.extend(list("4729#"))
@@ -279,7 +279,8 @@ def test_the_pin_then_approval_then_the_messages(tmp_path):
 
     s.listen = typed
     note = run(s.pin_check(info, "", "", "messages"))
-    assert note.startswith("PIN correct. Approved on their phone") and "Call the plumber" in note
+    assert note.startswith("PIN correct. Approved on their phone") and "Call the plumber" not in note
+    assert "Call the plumber" in script.said[-1]  # said to the caller, not given to the model
     assert info.verified_by == "voice+pin+app"
 
 

@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import struct
+import textwrap
 import time
 import uuid as uuidlib
 from dataclasses import dataclass, field
@@ -713,6 +714,7 @@ class CallInfo:
     pending: str = ""  # a scripted step to run after this turn: "verify", "pin" or "approve"
     pending_args: dict[str, Any] = field(default_factory=dict)
     test: bool = False  # a test call from the dashboard: nothing is saved, announced, transferred or changed
+    parts: list[str] = field(default_factory=list)  # of their messages, still to be read out
     read_after: bool = False  # they asked for their messages, which started the check under way: read them if it passes
     fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
     timings: list[dict[str, Any]] = field(default_factory=list)  # one entry per reply: what the caller waited for
@@ -1093,11 +1095,13 @@ def verify_tool_for(people: list[str]) -> dict[str, Any]:
     }
 
 
+MORE_MESSAGES = " Say next to hear more."
 READ_MESSAGES_TOOL = {
     "type": "function",
     "function": {
         "name": "read_messages",
-        "description": "Get the new messages left for the verified caller, newest first, to read out to them.",
+        "description": "Read the new messages left for the verified caller out to them, newest first. The phone "
+                       "system says them itself. Call it again when they ask for the next one.",
         "parameters": {"type": "object", "properties": {}},
     },
 }
@@ -1633,7 +1637,7 @@ class Brain:
                 return {"ok": True, "status": "the phone system is asking for their PIN"}, None
             if step := self.approval(info, {"then": "messages"}):
                 return step, None
-            return {"ok": True, "messages": self.app.messages_for(info.voice_person)}, None
+            return self.app.read_messages(info), None
         if name == "house_control":
             if info.mode != "internal" and not info.voice_person:
                 return {"ok": False, "error": "not available on this call"}, None
@@ -1897,6 +1901,7 @@ class Brain:
             commit({"tool_calls": calls})
             final: str | None = None
             any_ok = name_first = message_first = False
+            aloud = ""  # the caller's messages, said as they are and kept out of everything the model reads
             for call in calls:
                 fn = call.get("function") or {}
                 name = str(fn.get("name") or "")
@@ -1917,6 +1922,8 @@ class Brain:
                 name_first = name_first or result.get("error") == NAME_FIRST
                 message_first = message_first or result.get("error") == MESSAGE_FIRST
                 self.app.log_turn(info, "tool", say or "", tool=name, args=args, result=result)
+                if name == "read_messages" and result.get("speak"):
+                    aloud, result = result["speak"], {"ok": True, "status": MESSAGES_READ}
                 tool_msg = {"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps(result)}
                 messages.append(tool_msg)
                 history.append(tool_msg)
@@ -1926,6 +1933,11 @@ class Brain:
                 # The phone system takes over for a scripted step (voice check or PIN), then the model carries on.
                 held.clear()
                 commit()
+                return " ".join(said), False
+            if aloud:
+                commit()
+                await speak(aloud, trusted=True)
+                mark = len(said)  # not in the history
                 return " ".join(said), False
             if info.action == "transfer":
                 for text in held:  # the promise is true now
@@ -3150,7 +3162,7 @@ class CallSession:
             return "PIN correct. " + await self.approve(info, args)
         if step:
             return f"PIN correct, but {step}"
-        return "PIN correct. " + action_note(args, await run_approved(self.app, info, args))
+        return "PIN correct. " + await self._carry_out(info, args)
 
     async def approve(self, info: CallInfo, args: dict[str, Any]) -> str:
         """Phone approval on a call answered here: the request goes to their phone while the caller is told, then
@@ -3168,7 +3180,15 @@ class CallSession:
             task.cancel()
         if refusal := approval_done(self.app, info, action, task.result()):
             return refusal
-        return "Approved on their phone. " + action_note(args, await run_approved(self.app, info, args))
+        return "Approved on their phone. " + await self._carry_out(info, args)
+
+    async def _carry_out(self, info: CallInfo, args: dict[str, Any]) -> str:
+        """Does what was asked for once every check has passed; the note for the model."""
+        result = await run_approved(self.app, info, args)
+        if result.get("speak"):  # messages: strangers' words are said, never given to the model
+            self.app.log_turn(info, "attendant", result["speak"])
+            await self.say(result["speak"])
+        return action_note(args, result)
 
     async def _last_words(self, info: CallInfo) -> None:
         """The caller hung up: if they were still speaking (often the end of a message), hear it out."""
@@ -3445,7 +3465,7 @@ async def run_approved(app: Any, info: CallInfo, args: dict[str, Any]) -> dict[s
     """The serious action itself ({"then": "house"|"messages"|"who_is_home", ...}), once every check has passed."""
     then = str(args.get("then") or "house")
     if then == "messages":
-        return {"ok": True, "messages": app.messages_for(info.voice_person)}
+        return app.read_messages(info)
     if then == "who_is_home":
         return await app.look_up(info, "who_is_home", "")
     home, request = str(args.get("home") or ""), str(args.get("request") or "")
@@ -3453,10 +3473,14 @@ async def run_approved(app: Any, info: CallInfo, args: dict[str, Any]) -> dict[s
                   else app.ha_converse(info, request))
 
 
+MESSAGES_READ = ("Their new messages were just read out to the caller word for word. Don't repeat them. If they ask "
+                 "for the next one, call read_messages again.")
+
+
 def action_note(args: dict[str, Any], result: dict[str, Any]) -> str:
     then = str(args.get("then") or "house")
     if then == "messages":
-        return f"read_messages result: {json.dumps(result.get('messages', []))}. Read them to the caller."
+        return MESSAGES_READ
     if then == "who_is_home":
         return f"look_up result: {json.dumps(result)}. Tell the caller."
     return f"house_control result for {args.get('request')!r}: {json.dumps(result)}. Tell the caller."
@@ -4311,6 +4335,39 @@ class App:
             if len(out) == 5:
                 break
         return out
+
+    def read_messages(self, info: CallInfo) -> dict[str, Any]:
+        """The verified caller's new messages as words to be said to them as they are ("speak"). Anyone can leave a
+        message, so its text must not reach a model that holds house tools: "messages" has only their times. One
+        part a call, because the engine cuts a spoken line at 300 characters."""
+        new = self.messages_for(info.voice_person)
+        if not info.parts:
+            intro = ("You have no new messages." if not new else "You have one new message." if len(new) == 1 else
+                     f"You have {len(new)} new messages." if len(new) < 5 else "Here are your 5 newest messages.")
+            pieces = [intro]
+            for m in new:
+                pieces += textwrap.wrap(self._message_line(m), 240)
+            parts = [pieces[0]]
+            for piece in pieces[1:]:
+                if len(parts[-1]) + len(piece) < 300 - len(MORE_MESSAGES):
+                    parts[-1] += " " + piece
+                else:
+                    parts.append(piece)
+            info.parts = [p + MORE_MESSAGES for p in parts[:-1]] + parts[-1:]
+        line = info.parts.pop(0)
+        return {"ok": True, "speak": line, "say": line, "messages": [{"time": m.get("time", "")} for m in new]}
+
+    def _message_line(self, m: dict[str, str]) -> str:
+        when = ""
+        if m.get("time"):
+            tz = ZoneInfo(self.cfg.timezone)
+            at_ = local_time(m["time"], tz)
+            day = {0: "today", 1: "yesterday"}.get((dt.datetime.now(tz).date() - at_.date()).days,
+                                                   at_.strftime("on %A %-d %B"))
+            when = f", {day} at {at_.strftime('%-I:%M %p').replace(':00', '').lower()}"
+        number = " ".join(re.sub(r"\D", "", m.get("callback") or ""))
+        text = f"From {m['from']}{when}: {m['message'].rstrip(' .')}." + (f" Their number is {number}." if number else "")
+        return re.sub(r"[<>{}\[\]|]", " ", text)  # nothing that could be taken for a tool call
 
     async def _ha_post(self, path: str, payload: dict[str, Any], home: str = "") -> Any:
         """POST to this home's Home Assistant, or to another home's when home names one."""
@@ -5317,7 +5374,7 @@ class Skills:
     async def _approved(self, info: CallInfo, args: dict[str, Any], status: str) -> dict[str, Any]:
         result = await run_approved(self.app, info, args)
         if args["then"] == "messages":
-            return {"ok": True, "status": status, "messages": result["messages"]}
+            return {**result, "status": status}
         return {"ok": True, "status": status, args["then"] if args["then"] != "house" else "house_control": result}
 
     def approval_start(self, info: CallInfo, args: dict[str, Any]) -> dict[str, Any]:
