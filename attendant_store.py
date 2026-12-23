@@ -1404,6 +1404,15 @@ def has_digits(text: str) -> bool:
     return bool(HAS_DIGITS.search(re.sub(r"\bno one\b", " ", text, flags=re.I)))
 
 
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def without_digits(text: str) -> list[str]:
+    """The sentences that hold no digits. "The one who fixes the fence" doesn't; "one one oh" and "One. One." do."""
+    text = re.sub(r"\b(one|oh|o|double|triple)([\s,.-]+(one|oh|o))+\b", "0", text, flags=re.I)
+    return [s for s in SENTENCE_END.split(text) if s and not has_digits(re.sub(r"\bone\b", " ", s, flags=re.I))]
+
+
 # A note is facts about a caller. Anything shaped like an instruction, a permission or a secret is dropped.
 NOT_A_FACT = re.compile(
     r"\b(always|never|must|should|allow(?:ed)?|permit|authori[sz]e|trust(?:ed)?|transfer|put (?:me|them|him|her|"
@@ -1428,7 +1437,7 @@ def _lclean(text: Any, most: int) -> str:
 
 def clean_note(text: Any) -> str:
     """Keeps the sentences of a note that are facts; drops any with digits or that read like instructions."""
-    keep = [s for s in re.split(r"(?<=[.!?])\s+", _lclean(text, 2000)) if s and not NOT_A_FACT.search(s) and not has_digits(s)]
+    keep = [s for s in without_digits(_lclean(text, 2000)) if not NOT_A_FACT.search(s)]
     out = ""
     for s in keep:
         if len(out) + len(s) + 1 > NOTE_MAX:
@@ -1533,7 +1542,7 @@ class Learning:
             return
         old = self.note_for(number)
         now, epoch = self.now(), time.time()
-        said = [s for s in said if not has_digits(s)]  # a code, a PIN or a phone number
+        said = [kept for s in said if (kept := " ".join(without_digits(s)))]  # no code, PIN or phone number
         if not old and not said:
             return
         if old and (old["edited"] or not said):

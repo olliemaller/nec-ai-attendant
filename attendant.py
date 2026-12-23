@@ -5526,6 +5526,7 @@ class Skills:
         self.tap: AriTap | None = None
         self.saving = 0  # messages being put together after a call: a caller note waits for them
         self.note_lock = asyncio.Lock()
+        self.writing = asyncio.Lock()  # held while the model writes a caller note
 
     # ---- who is calling ------------------------------------------------------------------------------------
     def classify(self, caller_raw: Any, uid: str, mode: str = "") -> CallInfo:
@@ -5691,7 +5692,8 @@ class Skills:
         async with self.note_lock:
             for _ in range(120):  # up to 10 minutes
                 if not self.app.busy() and not self.saving:
-                    return await self.app.learning.learn_caller(info.caller, said, [], info.action)
+                    async with self.writing:
+                        return await self.app.learning.learn_caller(info.caller, said, [], info.action)
                 await asyncio.sleep(5)
         LOG.info("[ava %s] no caller note: the line was never quiet", info.call_id)
 
@@ -5699,9 +5701,12 @@ class Skills:
         """What needs the model once a call has ended, one after the other: the message nobody saved, then the note."""
         said = [t["text"] for t in history if t["role"] == "caller"]
         if save:
-            self.saving += 1
+            ended = time.time()
+            self.saving += 1  # no new note starts from here on
             try:
-                await self.save_unconfirmed(info, history, time.time())
+                async with self.writing:  # let the one being written finish
+                    pass
+                await self.save_unconfirmed(info, history, ended)
             finally:
                 self.saving -= 1
         await self._learn(info, said)

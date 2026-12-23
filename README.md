@@ -104,10 +104,10 @@ and none of it can change what a caller is allowed to do:
 - **Caller notes.** After an outside call, a short note against the caller's number from what they
   said (who they are, what they called about). The next call from that number gets it as
   background only: caller ID can be faked, so the allowlist, voice ID and PINs still decide.
-  Anything with digits in it, or that reads like an instruction, is dropped, and the attendant is told never to tell
+  Any sentence with digits in it, or that reads like an instruction, is dropped, and the attendant is told never to tell
   a caller what the note says. Edit or forget notes in the dashboard. AVA calls get a note too, but not a call with a
   voice check or a PIN, since the words could hold either, and not when other calls keep the line busy for 10 minutes
-  afterwards. For AVA to know the note on the next call, look up `/ava/briefing` before the call and put its `note` in the Agent's prompt (see below).
+  afterwards: a note never starts during a call, though a call can come in while one is being written. For AVA to know the note on the next call, look up `/ava/briefing` before the call and put its `note` in the Agent's prompt (see below).
 - **How each number sounds.** Its speaking level, the echo of the attendant's own voice and its
   delay, the line noise and how long the caller pauses mid-sentence, so barge-in and
   end-of-speech start already tuned.
