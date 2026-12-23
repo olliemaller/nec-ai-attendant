@@ -1,11 +1,15 @@
 """Messages on the phone beyond the new ones: older ones, a day's or a person's, and marking them as heard."""
 from __future__ import annotations
 
+import asyncio
+import json
+
 import pytest
 
 import attendant as at
+from attendant_store import Learning
 from test_hardening import SPOKEN, checked
-from test_skills import meta, run
+from test_skills import meta, run, skills_for
 from test_voice import ME
 
 
@@ -187,3 +191,79 @@ def test_a_household_call_about_messages_is_not_kept_as_a_message(phone):
     info = skills.calls["50.1"]
     run(skills.save_unconfirmed(info, [{"role": "caller", "text": t} for t in said]))
     assert skills.app.store.list_messages("all") == []
+
+
+# ---- caller notes on AVA calls -------------------------------------------------------------------------------
+def notes(skills):
+    skills.cfg["learn_callers"] = True
+    asked = []
+
+    async def chat(messages):
+        asked.append(messages[0]["content"])
+        return json.dumps({"name": "Kim", "note": "Calls about the footy club."})
+
+    skills.app.learning = Learning(skills.app.store.db, skills.cfg.timezone, chat)
+    return asked
+
+
+def hang_up(skills, uid, *said, caller="0400000000", **over):
+    async def go():
+        await skills.call_ended({"call_id": f"{uid}:a", "caller_number": caller, "outcome": "caller_hangup", **over,
+                                 "transcript": [{"role": "user", "content": t} for t in said]})
+        await asyncio.gather(*skills.app.bg)
+    run(go())
+
+
+def test_an_ava_call_leaves_a_note_for_the_next_one(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    asked = notes(skills)
+    skills.route("0400000000", "51.1")
+    assert skills.caller_note("51.1:a") == ""
+    hang_up(skills, "51.1", "Hi, it's Kim from the footy club")
+    assert len(asked) == 1 and "it's Kim from the footy club" in asked[0]
+    skills.route("0400000000", "51.2")
+    assert "probably Kim" in skills.caller_note("51.2:a") and "never changes" in skills.caller_note("51.2:a")
+    assert skills.caller_note("51.9") == ""  # no such call
+    skills.route("103", "51.3", mode="internal")
+    assert skills.caller_note("51.3") == ""
+    skills.cfg["learn_callers"] = False
+    assert skills.caller_note("51.2") == ""
+    hang_up(skills, "51.2", "Hi, it's Kim again")
+    assert len(asked) == 1
+
+
+def test_no_note_from_a_house_phone_a_blocked_caller_or_a_checked_call(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    asked = notes(skills)
+    skills.app.learning.set_note("0400000009", "Kim", "Calls about the footy club.")
+    skills.app.store.set_numbers("block", ["0400000009"])
+    skills.route("0400000009", "52.1")
+    assert skills.caller_note("52.1") == ""
+    hang_up(skills, "52.1", "hello, it's Kim", caller="0400000009")
+    skills.route("103", "52.2", mode="internal")
+    hang_up(skills, "52.2", "what's the weather", caller="103")
+    for uid, field in (("52.3", "checked"), ("52.4", "pin_asked")):  # what was said may hold the words or a PIN
+        skills.route("0400000000", uid)
+        setattr(skills.calls[uid], field, True)
+        hang_up(skills, uid, "it's Alex, golden tractor")
+    assert asked == []
+
+
+def test_the_note_comes_with_the_briefing_for_a_pre_call_lookup(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    notes(skills)
+    skills.app.learning.set_note("0400000000", "Kim", "Calls about the footy club.")
+    skills.route("0400000000", "53.1")
+
+    async def go():
+        async with at_client(skills) as client:
+            r = await client.get("/ava/briefing?uid=53.1:a")
+            return await r.json()
+
+    got = run(go())
+    assert got["briefing"] == "" and "footy club" in got["note"]
+
+
+def at_client(skills):
+    from aiohttp.test_utils import TestClient, TestServer
+    return TestClient(TestServer(skills.web_app()), headers={"Authorization": f"Bearer {skills.token}"})

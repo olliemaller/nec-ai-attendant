@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Caller notes on AVA calls.** After an outside call that AVA answered, the caller gets the same short note as after
+  a call answered here, unless the call had a voice check or a PIN. `/ava/briefing` now also returns it as `note`, for
+  the Agent's prompt. `learn_callers` turns both off.
 - **More of your messages by phone**, after the same checks as before: "older messages", "messages from yesterday" (or
   a weekday), "messages from Jordan". They are still said word for word, and still only yours and the household's.
 - "Mark that as heard" (or "mark them all as heard") does what Done does in the dashboard, for messages that were read

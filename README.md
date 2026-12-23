@@ -103,7 +103,9 @@ and none of it can change what a caller is allowed to do:
 - **Caller notes.** After an outside call, a short note against the caller's number from what they
   said (who they are, what they called about). The next call from that number gets it as
   background only: caller ID can be faked, so the allowlist, voice ID and PINs still decide.
-  Anything that reads like an instruction is dropped. Edit or forget notes in the dashboard.
+  Anything that reads like an instruction is dropped. Edit or forget notes in the dashboard. AVA calls get a note
+  too, but not a call with a voice check or a PIN, since the words could hold either. For AVA to know the note on the
+  next call, look up `/ava/briefing` before the call and put its `note` in the Agent's prompt (see below).
 - **How each number sounds.** Its speaking level, the echo of the attendant's own voice and its
   delay, the line noise and how long the caller pauses mid-sentence, so barge-in and
   end-of-speech start already tuned.
@@ -194,8 +196,10 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   Add `&switches=1` to make AVA calls follow the dashboard's switches. Your dialplan must then handle two more
   answers: `house` (answering outside calls is off: ring the house phones) and `:record` after the Agent's name
   (recording is on: start MixMonitor). Without it, AVA answers whatever the switches say.
-- `GET /ava/briefing?uid=`: `{"briefing": "..."}`, today's weather, calendar and new-message count for a
-  house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a greeting.
+- `GET /ava/briefing?uid=`: `{"briefing": "...", "note": "..."}`. `briefing` is today's weather, calendar and
+  new-message count for a house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a
+  greeting. `note` is what earlier calls from an outside number suggest about the caller (empty without one): only for
+  the prompt, at its end, never for a greeting, because caller ID can be faked.
 - `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,
   `shopping_list`, voice and PIN checks, `approval_result` when `approval_notify` is set), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up

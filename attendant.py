@@ -1456,12 +1456,16 @@ class Brain:
         """This call's policy and caller details. Fixed when the call starts (the time too), so the whole prompt
         stays identical, and cached, for the length of the call."""
         policy, caller = self._call_details(info)
-        learning = self.app.learning
-        if learning is not None and info.mode != "internal" and info.caller and self.cfg.get("learn_callers", True):
-            note = learning.prompt_note(info.caller)
-            if note:
-                caller = f"{caller}\n{note}"
+        if note := self.caller_note(info):
+            caller = f"{caller}\n{note}"
         return f"{policy}\n{caller}"
+
+    def caller_note(self, info: CallInfo) -> str:
+        """What earlier calls from this number suggest, for the prompt; "" without a note or for a house phone."""
+        learning = self.app.learning
+        if learning is None or info.mode == "internal" or not info.caller or not self.cfg.get("learn_callers", True):
+            return ""
+        return learning.prompt_note(info.caller)
 
     async def learn_chat(self, messages: list[dict[str, Any]]) -> str:
         """A plain completion for notes and reviews, on its own llama slot so the attendant's cache stays."""
@@ -5606,6 +5610,26 @@ class Skills:
             LOG.warning("[ava %s] emergency: %s", info.call_id, private(out[-1]))
         return out
 
+    def caller_note(self, uid: Any) -> str:
+        """The note about this call's number, for the Agent's prompt (AVA pre-call lookup)."""
+        info = self.calls.get(self._uid(uid))
+        return "" if info is None or info.blocked else self.app.brain.caller_note(info)
+
+    async def _learn(self, info: CallInfo, said: list[str]) -> None:
+        """The note about an outside caller, as after a call answered here. None when a check ran: what they said may
+        hold its words or a PIN, and it's a member of the household."""
+        if (self.app.learning is None or not self.cfg.get("learn_callers", True) or info.mode == "internal"
+                or info.blocked or info.checked or info.pin_asked or info.voice_person):
+            return
+        await self._quiet()
+        await self.app.learning.learn_caller(info.caller, said, [], info.action)
+
+    async def _quiet(self) -> None:
+        for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
+            if not self.app.busy():
+                break
+            await asyncio.sleep(5)
+
     async def briefing(self, uid: Any) -> str:
         """The concierge's opening lines (AVA pre-call lookup): today's weather and calendar and new messages,
         only for a house phone or a verified caller on this call; empty for anyone else or when nothing answers."""
@@ -6074,6 +6098,7 @@ class Skills:
             self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook
         info.heard = [t["text"] for t in history if t["role"] == "caller"] or info.heard  # up to the very end
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
+        self.app.spawn(self._learn(info, [t["text"] for t in history if t["role"] == "caller"]))
 
     async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
         """The caller asked to leave a message, or told the message Agent something, but none was saved: keep their
@@ -6091,10 +6116,7 @@ class Skills:
                 return
         info.heard = said  # the attendant's own guards check the model's fields against these words
         info.after_call = True
-        for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
-            if not self.app.busy():
-                break
-            await asyncio.sleep(5)
+        await self._quiet()
         try:
             # No caller is waiting now: the model fills in the message from the transcript, then the usual guards run.
             lines = "\n".join(f"{t['role'].title()}: {t['text']}" for t in history)
@@ -6170,7 +6192,8 @@ class Skills:
                                                 q.get("mode", ""), switches))
 
         async def briefing(request: Any) -> Any:
-            return web.json_response({"briefing": await self.briefing(request.query.get("uid"))})
+            uid = request.query.get("uid")
+            return web.json_response({"briefing": await self.briefing(uid), "note": self.caller_note(uid)})
 
         async def ended(request: Any) -> Any:
             try:
