@@ -579,7 +579,8 @@ class Store:
         return out
 
     def forget_voice(self, person: str) -> bool:
-        """Deletes the voiceprint and the PIN: the person is back to not enrolled."""
+        """Deletes the voiceprint, what was learnt from calls and the PIN: the person is back to not enrolled."""
+        self.db.execute("DELETE FROM state WHERE key = ?", (f"voice_call_samples:{person}",))
         self.db.execute("DELETE FROM voiceprints_extra WHERE person = ?", (person,))
         cur = self.db.execute("DELETE FROM voiceprints WHERE person = ?", (person,))
         self.publish("voice", {"person": person, "enrolled": False})

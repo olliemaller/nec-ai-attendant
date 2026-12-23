@@ -720,3 +720,18 @@ def test_an_emergency_during_the_pin_never_sends_the_pin(tmp_path, monkeypatch):
 
     run(go())
     assert [e[0] for e in events] == ["emergency"] and "two four" not in str(events)
+
+
+# ---- deleting a voice ---------------------------------------------------------------------------------------
+def test_deleting_a_voice_deletes_what_was_learnt_from_calls(tmp_path, monkeypatch):
+    skills, call = checked(tmp_path, monkeypatch, "81.1", ["2468", SPOKEN], ["golden tractor"], [ME])
+    skills.app.store.set_state("voice_call_samples:Sam", [[1.0, 0.0]])
+    call("verify_caller", {"person": "Alex"})
+    call("pin_result")
+    assert call("voice_result")["ok"] and learnt(skills)
+    info = skills.calls["81.1"]
+    info.voice_emb = ("Alex", ME)  # and a call still going on when it is deleted
+    skills.app.voice.forget("Alex")
+    at.learn_voice(skills.app, info)
+    assert learnt(skills) == [] and skills.app.store.all_voiceprints("Alex") == []
+    assert skills.app.store.get_state("voice_call_samples:Sam")  # nobody else's

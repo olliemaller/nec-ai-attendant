@@ -3564,6 +3564,8 @@ def learn_voice(app: Any, info: CallInfo) -> None:
     person, got = info.voice_person, info.voice_emb
     if not got or got[0] != person or not info.verified_by.startswith("voice") or app.store is None or app.voice is None:
         return
+    if app.store.voiceprint(person) is None:  # deleted while they were on the phone
+        return
     if app.voice.has_pin(person) and not info.pin_ok:
         return
     if (approval_target(app.cfg, person) and app.cfg.get("voice_two_factor")
