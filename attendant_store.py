@@ -734,8 +734,8 @@ class Store:
 
     def list_messages(self, status: str = "new") -> list[dict[str, Any]]:
         where, params = ("", ()) if status == "all" else ("WHERE status = ?", (status,))
-        ids = [r[0] for r in self.db.execute(f"SELECT id FROM messages {where} ORDER BY created_at DESC LIMIT 500",
-                                             params)]
+        # By id: local-time text sorts wrongly when the clocks go back.
+        ids = [r[0] for r in self.db.execute(f"SELECT id FROM messages {where} ORDER BY id DESC LIMIT 500", params)]
         return [m for m in (self.get_message(i) for i in ids) if m]
 
     def set_message_status(self, msg_id: int, status: str) -> dict[str, Any] | None:

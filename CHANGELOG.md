@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
 - An old recording that couldn't be deleted is tried again at each daily clean-up. Its call was removed from the log, so
   the file was never looked at again. The call now stays, without its transcript, until the recording is gone.
 - What a caller adds to a message is no longer called saved when neither the messages file nor the database could keep it.
+- Dates: the nightly review keeps its time when the clocks change (it ran an hour out, and twice when they went back);
+  new messages stay in order when the clocks go back; a calendar event that began on an earlier day is read out without
+  its start time; "the weekend" asked on a Sunday means that day, not the next weekend.
 
 ## [0.14.2] - 2026-12-23
 

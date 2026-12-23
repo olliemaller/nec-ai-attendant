@@ -758,3 +758,40 @@ def test_an_addition_that_could_not_be_saved_is_not_called_saved(tmp_path, monke
     assert ask(more)["ok"] is True
     kept = [m["message"] for m in skills.app.store.list_messages()]
     assert len(kept) == 1 and first in kept[0] and more in kept[0]
+
+
+# ---- dates: midnight and daylight saving --------------------------------------------------------------------
+@pytest.mark.parametrize("now, hours", [("2026-10-03T04:00", 22.5), ("2026-04-04T04:00", 24.5)])
+def test_the_review_keeps_its_time_when_the_clocks_change(tmp_path, now, hours):
+    app = make_voice_app(tmp_path)
+    app.cfg["review_time"] = "03:30"
+    when = at.dt.datetime.fromisoformat(now).replace(tzinfo=at.ZoneInfo("Australia/Melbourne"))
+    assert app.seconds_to_review(when) == hours * 3600
+
+
+def test_messages_are_newest_first_when_the_clocks_go_back(tmp_path):
+    store = make_voice_app(tmp_path).store
+    before = at.dt.datetime.fromisoformat("2026-04-05T02:50+11:00").timestamp()
+    for text, epoch in (("first", before), ("second", before + 1200)):  # 02:50, then 02:10 on the new time
+        store.message(None, {"message": text}, epoch)
+    assert [m["message"] for m in store.list_messages()] == ["second", "first"]
+
+
+def test_an_event_from_last_night_isnt_given_a_time_today(tmp_path):
+    app = make_voice_app(tmp_path)
+    app.cfg["lookup_calendars"] = ["calendar.home"]
+    today = at.dt.datetime.now(at.ZoneInfo(app.cfg.timezone)).date()
+    events = [{"summary": "Night shift", "start": f"{today - at.dt.timedelta(days=1)}T22:00:00"},
+              {"summary": "Dentist", "start": f"{today}T09:00:00"}]
+
+    async def post(path, payload, home=""):
+        return {"service_response": {"calendar.home": {"events": events}}}
+
+    app._ha_post = post
+    assert asyncio.run(app.calendar(today, 1)) == "Today: Night shift, Dentist at 9 am."
+
+
+def test_the_weekend_on_a_sunday_is_today():
+    sunday = at.dt.datetime(2026, 12, 27, 10)
+    assert at.lookup_day("this weekend", sunday) == (sunday.date(), 1)
+    assert at.lookup_day("the weekend", at.dt.datetime(2026, 12, 26, 10)) == (at.dt.date(2026, 12, 26), 2)

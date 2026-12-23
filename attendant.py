@@ -1225,6 +1225,8 @@ def lookup_day(day: str, now: dt.datetime) -> tuple[dt.date, int] | None:
         return today + dt.timedelta(days=1), 1
     if day in ("week", "the week", "the next few days", "next few days", "weekend", "the weekend"):
         if "weekend" in day:
+            if today.weekday() == 6:
+                return today, 1  # it's Sunday: what's left of this one
             return today + dt.timedelta(days=(5 - today.weekday()) % 7), 2
         return today, 3
     names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -3865,7 +3867,7 @@ class App:
         nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         if nxt <= now:
             nxt += dt.timedelta(days=1)
-        return (nxt - now).total_seconds()
+        return nxt.timestamp() - now.timestamp()  # nxt - now is an hour out when the clocks change in between
 
     async def review_now(self) -> list[dict[str, Any]]:
         """Reads the calls since the last review (at most the last 3 days) and stores suggested rules."""
@@ -4773,7 +4775,7 @@ class App:
         events.sort()
         said = []
         for _, summary, at_ in events[:6]:
-            if at_ is None:
+            if at_ is None or at_ < start:  # all day, or still on from an earlier day: its start time isn't today's
                 said.append(summary)
             else:
                 prefix = "" if days == 1 else at_.strftime("%A ")
