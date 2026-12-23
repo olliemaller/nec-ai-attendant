@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-23
+
 ### Fixed
 
 - AVA calls: when a message can't be saved yet, the model gets a question it can say as it is ("Can I grab your name
