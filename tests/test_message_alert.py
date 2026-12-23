@@ -227,7 +227,7 @@ def test_one_number_can_only_cause_so_many_urgent_alerts(tmp_path):
     guard = alert_app(tmp_path).guard
     assert [guard.admit_urgent(caller()) for _ in range(5)] == [True] * at.URGENT_PER_DAY + [False] * 2
     assert guard.admit_urgent(caller(caller="0400000001"))
-    guard.urgent[CALLER] = [t - 86401 for t in guard.urgent[CALLER]]
+    guard.urgent = {k: [t - 86401 for t in times] for k, times in guard.urgent.items()}
     assert guard.admit_urgent(caller())
 
 
@@ -242,6 +242,21 @@ def test_faked_numbers_share_a_daily_total_of_urgent_alerts(tmp_path):
     guard = alert_app(tmp_path).guard
     admitted = [guard.admit_urgent(caller(caller=f"04000001{n:02}")) for n in range(at.URGENT_PER_DAY_ALL + 5)]
     assert admitted == [True] * at.URGENT_PER_DAY_ALL + [False] * 5
+
+
+@pytest.mark.parametrize("known", [{"allowlisted": True}, {"caller": "103", "mode": "internal"}])
+def test_known_callers_dont_use_up_the_totals_and_arent_stopped_by_them(tmp_path, monkeypatch, known):
+    monkeypatch.setattr(at, "URGENT_PER_DAY_ALL", 1)
+    monkeypatch.setattr(at, "ALERTS_PER_DAY", 1)
+    guard = alert_app(tmp_path).guard
+    assert [guard.admit_urgent(caller(**known)) for _ in range(4)] == [True] * 3 + [False]  # still 3 per number
+    assert [guard.admit_alert(caller(**known)) for _ in range(3)] == ["send"] * 3
+    stranger = caller(caller="0400000001")
+    assert guard.admit_urgent(stranger) and not guard.admit_urgent(stranger)
+    assert [guard.admit_alert(stranger) for _ in range(3)] == ["send", "last", ""]
+    assert guard.admit_alert(caller(**known)) == "send"
+    guard.urgent = {k: v for k, v in guard.urgent.items() if k[0] == "0400000001"}  # the total is still used up
+    assert guard.admit_urgent(caller(**known))
 
 
 def test_a_flood_of_messages_ends_in_one_last_alert(tmp_path, monkeypatch):
@@ -266,6 +281,9 @@ def test_a_flood_of_messages_ends_in_one_last_alert(tmp_path, monkeypatch):
     sent = with_ha(app, scenario).sent
     assert [b["title"] for _, b in sent] == ["Phone message for Alex"] * 2 + [
         "More phone messages", "Urgent phone message for Alex", "Phone message for Alex"]
+    assert sent[2][1]["message"] == (
+        "There have been 2 message alerts in a day, so new messages are only on the dashboard for now. House phones and "
+        "allowlisted numbers still come through, and urgent ones up to 10 a day.")
     assert sent[2][0] == "mobile_app_sams_phone"  # the chosen person's, not Alex's
     assert len(app.store.list_messages()) == 5  # all saved (the sixth had no call on record)
 

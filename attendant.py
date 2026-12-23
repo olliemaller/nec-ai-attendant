@@ -2231,7 +2231,7 @@ class Guard:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.recent: dict[str, collections.deque[float]] = {}
-        self.urgent: dict[str, list[float]] = {}  # number -> when it caused an urgent alert
+        self.urgent: dict[tuple[str, bool], list[float]] = {}  # (number, known) -> when it caused an urgent alert
         self.alerts = (0.0, 0)  # when this day of ordinary message alerts began, and how many there were
         self.active = 0
         words = [w for w in cfg.get("blocked_words") or [] if w]
@@ -2258,18 +2258,25 @@ class Guard:
         q.append(now)
         return ""
 
+    @staticmethod
+    def known(info: CallInfo) -> bool:
+        """House phones and allowlisted numbers: outside the totals that a flood of strangers can use up."""
+        return info.allowlisted or info.mode == "internal"
+
     def admit_urgent(self, info: CallInfo) -> bool:
         """Whether this caller may cause another urgent alert (withheld callers share one count); counts it if so."""
-        now, number = time.time(), info.caller or "withheld"
+        now, key = time.time(), (info.caller or "withheld", self.known(info))
         self.urgent = {n: kept for n, times in self.urgent.items() if (kept := [t for t in times if t > now - 86400])}
-        if (len(self.urgent.get(number, [])) >= URGENT_PER_DAY
-                or sum(map(len, self.urgent.values())) >= URGENT_PER_DAY_ALL):
+        total = sum(len(times) for (_, known), times in self.urgent.items() if not known)
+        if len(self.urgent.get(key, [])) >= URGENT_PER_DAY or (not key[1] and total >= URGENT_PER_DAY_ALL):
             return False
-        self.urgent.setdefault(number, []).append(now)
+        self.urgent.setdefault(key, []).append(now)
         return True
 
-    def admit_alert(self) -> str:
-        """Counts an ordinary message alert: "send" it, make it the "last" one, or "" for none."""
+    def admit_alert(self, info: CallInfo) -> str:
+        """Counts a stranger's ordinary message alert: "send" it, make it the "last" one, or "" for none."""
+        if self.known(info):
+            return "send"
         now, (since, count) = time.time(), self.alerts
         since, count = (since, count + 1) if now - since < 86400 else (now, 1)
         self.alerts = (since, count)
@@ -2367,8 +2374,8 @@ NOT_A_MESSAGE = re.compile(r"\bmessages\b|\bwrong number\b|\bmis-?dial", re.I)
 DECLINED = re.compile(r"\bnot interested\b|\bno,? thank(s| you)\b|\b(sales|marketing) calls?\b", re.I)
 ALERT_CHARS = 100  # of a message shown in its phone alert
 URGENT_PER_DAY = 3  # urgent alerts one number can cause in 24 hours; after that its alerts are ordinary ones
-URGENT_PER_DAY_ALL = 10  # ... and all numbers together, since caller ID can be faked
-ALERTS_PER_DAY = 30  # ordinary alerts from all numbers in 24 hours; then one last one points to the dashboard
+URGENT_PER_DAY_ALL = 10  # ... and all strangers together, since caller ID can be faked
+ALERTS_PER_DAY = 30  # ordinary alerts from strangers in 24 hours; then one last one points to the dashboard
 BLOCK_FOR = 12 * 3600  # seconds an alert's "Block number" button works
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
 
@@ -5022,14 +5029,15 @@ class App:
         if msg.get("alerted") and not urgent:
             return
         msg["alerted"] = "urgent" if urgent else "normal"
-        admitted = "send" if urgent else self.guard.admit_alert()
+        admitted = "send" if urgent else self.guard.admit_alert(info)
         if admitted == "send":
             self.spawn(self._message_alert(info, dict(msg), urgent, phones))
         elif admitted:
             LOG.warning("%d message alerts in a day: no more ordinary ones until it is over", ALERTS_PER_DAY)
             self.spawn(self._notify_phones(self.alert_phones(""), {
                 "title": "More phone messages", "message": f"There have been {ALERTS_PER_DAY} message alerts in a day, "
-                "so only urgent ones come through for now. The other messages are on the dashboard."}))
+                "so new messages are only on the dashboard for now. House phones and allowlisted numbers still come "
+                f"through, and urgent ones up to {URGENT_PER_DAY_ALL} a day."}))
 
     def for_anyone(self, for_person: str) -> bool:
         return for_person.lower() in ANYONE | {"", str(self.cfg.household).lower()}
