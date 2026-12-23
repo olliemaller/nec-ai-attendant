@@ -304,3 +304,25 @@ def test_the_listed_number_can_still_verify_after_a_strangers_failures(tmp_path)
     assert run(app.brain.tool(listed, "verify_caller", {"person": "Alex"}))[0]["ok"]
     other = at.CallInfo("s2", caller="0491570157", call_id="s2")
     assert not run(app.brain.tool(other, "verify_caller", {"person": "Alex"}))[0]["ok"]
+
+
+# ---- messages -------------------------------------------------------------------------------------------------------
+def test_messages_go_only_to_the_person_named(tmp_path):
+    app = make_voice_app(tmp_path)
+    app.cfg["directory"] = {"103": "Sam", "104": "Samantha", "105": "Sam Taylor", "106": "Alex", "101": "the study"}
+    app.cfg["household"] = "the Example family"
+    for who in ("Samantha", "Sam Taylor", "sam", "for Sam please", "Alex and Sam", "Alex", "anyone", "",
+                "the example family"):
+        assert not who or app.brain.known_person(who), who  # take_message stores every one of these
+        app.store.message(None, {"for_person": who, "caller_name": "Kim", "message": f"[{who}]"})
+
+    def seen(person):
+        return {m["message"][1:-1] for m in app.messages_for(person)}
+
+    everyones = {"anyone", "", "the example family"}
+    app.store.db.execute("UPDATE messages SET status = 'done' WHERE for_person IN ('anyone', '', 'the example family')")
+    assert seen("Samantha") == {"Samantha"} and seen("Sam Taylor") == {"Sam Taylor"}
+    assert seen("Sam") == {"sam", "for Sam please", "Alex and Sam"} and seen("Alex") == {"Alex and Sam", "Alex"}
+    app.store.db.execute("UPDATE messages SET status = CASE WHEN for_person IN ('anyone', '', 'the example family') "
+                         "THEN 'new' ELSE 'done' END")
+    assert seen("Sam") == seen("Samantha") == everyones

@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format follows
   stranger claiming to be you can no longer lock you out of your own phone. Caller ID can be spoofed, so someone who
   knows an allowlisted number can still use up that count; at most twice as many guesses are possible as before (12 a
   day for each person, for PIN and voice each). Unlocking in the dashboard clears both.
+- Messages are matched to a person by whole name: Sam no longer hears messages for Samantha. A message for the household
+  by its own name (the `household` setting) is now read to everyone in it; it used to be read to no one.
 
 ## [0.13.11] - 2026-12-22
 

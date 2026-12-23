@@ -4287,12 +4287,23 @@ class App:
         finally:
             self._approval_test = False
 
+    def addressed_to(self, for_person: str, person: str) -> bool:
+        """Whether a message is for this person: their name as a whole word, the way Brain.known_person lets
+        take_message store it ("Sam", "for Sam please", "Alex and Sam"), or for the whole household. "Sam" isn't
+        "Samantha", nor the "Sam Taylor" who has an own entry in the directory."""
+        target, name = for_person.lower().strip(), re.escape(person.lower())
+        if not target or target in ANYONE or target == str(self.cfg.household).lower():
+            return True
+        for other in map(str.lower, self.cfg.directory.values()):
+            if other != person.lower() and re.search(rf"\b{name}\b", other):
+                target = re.sub(rf"\b{re.escape(other)}\b", " ", target)
+        return re.search(rf"\b{name}\b", target) is not None
+
     def messages_for(self, person: str) -> list[dict[str, str]]:
-        """New messages for a person (or for anyone), newest first, as the model reads them out."""
+        """New messages for a person (or for anyone), newest first, at most five."""
         out = []
         for m in self._store("messages", "list_messages", "new") or []:
-            target = (m.get("for_person") or "").lower().strip()
-            if target and target not in ANYONE and person.lower() not in target:
+            if not self.addressed_to(m.get("for_person") or "", person):
                 continue
             out.append({"time": m.get("created_at", ""), "from": m.get("caller_name") or "someone",
                         "callback": m.get("callback_number") or m.get("caller_number") or "",
