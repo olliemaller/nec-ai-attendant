@@ -4983,7 +4983,7 @@ class Skills:
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
         self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
-        # call id -> (when, AVA's own id of that conversation, transferred): AVA's webhook can come twice
+        # call id -> (when, a hash of its report, transferred): AVA's webhook can come twice
         self.ended: dict[str, tuple[float, int, bool]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None

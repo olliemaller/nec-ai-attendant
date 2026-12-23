@@ -213,8 +213,9 @@ notification through `notify.<approval_notify service>` and listens for the butt
 (`mobile_app_notification_action`) on Home Assistant's WebSocket API with its `ha_url` and token. Home
 Assistant only lets administrator users subscribe to that event, so the token in `ha_token_file` must
 belong to an administrator; otherwise every approval fails, and so is refused (the log says why). On AVA
-calls, `approval_result` waits up to 15 s per call (keep AVA's MCP tool timeout above that) and says "still waiting"
-until the phone answers or `approval_timeout` passes.
+calls, `approval_result` waits up to 15 s per call and says "still waiting" until the phone answers or
+`approval_timeout` passes. `pin_result` also waits for the prompt to end and for the caller to finish typing, often
+20 to 25 s in all. Keep AVA's MCP tool timeout (`timeout_ms`) at 45 s or more, or a correct PIN can go unanswered.
 
 **Voice set-up line.** To enrol from a mobile, give AVA a transfer destination with `dialplan_context`
 `ava-voice-setup` and target `900` (the context is in
