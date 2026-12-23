@@ -45,6 +45,9 @@ All notable changes to this project are documented here. The format follows
 - Lines older than `retention_days` are now cleared from `calls.jsonl` and `messages.jsonl`. A message that isn't marked
   done stays in the database, as before.
 - The example dialplan logs only the last three digits of a caller's number. Update your own copy to match.
+- The systemd service has more sandboxing: no capabilities, its own `/tmp`, no access to home folders, and only the
+  network families it uses. New files are no longer readable by every user. If your config names a file under `/home` or
+  `/root`, move it, or set `ProtectHome=no` in a drop-in.
 
 ### Fixed
 

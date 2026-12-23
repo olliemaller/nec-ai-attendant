@@ -678,3 +678,15 @@ def test_the_example_dialplan_logs_no_whole_number():
         if "Log(" in line or "NoOp(" in line:
             line = line.replace('${IF($["${ATT_PAI}" != ""]?yes:no)}', "")  # only whether there was one
             assert "${CALLERID(num)}" not in line and "${ATT_PAI}" not in line and "PJSIP_HEADER" not in line, line
+
+
+# ---- the systemd service --------------------------------------------------------------------------------------------------
+def test_the_service_is_sandboxed_without_losing_the_gpu():
+    lines = (at.Path(at.__file__).parent / "nec-ai-attendant.service").read_text().splitlines()
+    for want in ("NoNewPrivileges=yes", "ProtectSystem=full", "CapabilityBoundingSet=", "PrivateTmp=yes",
+                 "ProtectHome=yes", "RestrictNamespaces=yes", "UMask=0027",
+                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"):
+        assert want in lines, want
+    # Each of these hides /dev/nvidia* or stops CUDA and ONNX compiling code as they run.
+    for never in ("PrivateDevices", "DevicePolicy", "DeviceAllow", "ProtectClock", "MemoryDenyWriteExecute"):
+        assert not any(line.startswith(never) for line in lines), never
