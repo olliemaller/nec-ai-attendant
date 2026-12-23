@@ -2101,10 +2101,12 @@ URGENT = re.compile(
 # ... and turned down: a negative anywhere before the word, "if it's", "is it", or "was".
 NOT_URGENT = re.compile(
     r"(\b(not|no|non|nothing|never|hardly|less|doubt)\b|n't\b).*\b(urgent|emergency)"
-    r"|\b(if|whether|unless|when)\s+((it|this|that|anything|something)\b.{0,20})?\burgent|\b(if|when|unless)\b.*\bemergency"
+    r"|\b(if|whether|unless|when)\s+((it|this|that|anything|something)\b.{0,20})?\burgent"
+    r"|\b(if|when|unless)\b.*\bemergency"
     r"|\b(is (it|this|that)|was|were)\s+((an?|so|very|really|that)\s+)?(urgent|emergency)", re.I)
 # Speech has few full stops: "it's" starts a new statement, unless the word before carries on into it.
-STATEMENT = re.compile(r"(\b(?:that|like|if|whether|unless|when|say|said|think|believe|reckon|sure|doubt|not because)\s+)?"
+STATEMENT = re.compile(r"(\b(?:that|like|if|whether|unless|when|say|said|think|believe|reckon|sure|doubt|not because)"
+                       r"\s+)?"
                        r"\b(?:(?:it|that|there)'s|(?:it|this) is|and (?=i\b|we\b|please\b))", re.I)
 
 
@@ -2137,8 +2139,8 @@ def hide_number(m: re.Match[str]) -> str:
 
 
 def alert_words(text: str) -> str:
-    """A stranger's words for a lock screen: one short line, no control characters, braces or angle brackets, and no run of
-    four or more digits, said or written (a PIN, a code, a phone number)."""
+    """A stranger's words for a lock screen: one short line, no control characters, braces or angle brackets, and
+    no run of four or more digits, said or written (a PIN, a code, a phone number)."""
     text = "".join(c if c.isprintable() and c not in "{}<>" else " " for c in text)
     return textwrap.shorten(SPOKEN_NUMBER.sub(hide_number, text), ALERT_CHARS, placeholder="...")
 
@@ -2226,7 +2228,8 @@ class Guard:
         """Whether this caller may cause another urgent alert (withheld callers share one count); counts it if so."""
         now, number = time.time(), info.caller or "withheld"
         self.urgent = {n: kept for n, times in self.urgent.items() if (kept := [t for t in times if t > now - 86400])}
-        if len(self.urgent.get(number, [])) >= URGENT_PER_DAY or sum(map(len, self.urgent.values())) >= URGENT_PER_DAY_ALL:
+        if (len(self.urgent.get(number, [])) >= URGENT_PER_DAY
+                or sum(map(len, self.urgent.values())) >= URGENT_PER_DAY_ALL):
             return False
         self.urgent.setdefault(number, []).append(now)
         return True
@@ -5027,7 +5030,8 @@ class App:
             live = [*self.calls.values(), *(self.skills.calls.values() if self.skills else ())]
             ended = self.skills.recent.values() if self.skills else ()
             ours = [*self.cfg.directory, *self.store.numbers("allow"),
-                    *(i.caller for i in live if i.checked or i.voice_person), *(i.caller for i in ended if i.voice_person)]
+                    *(i.caller for i in live if i.checked or i.voice_person),
+                    *(i.caller for i in ended if i.voice_person)]
             return not (self.store.verified_from(digits[-9:])
                         or any(re.sub(r"\D", "", n)[-9:] == digits[-9:] for n in ours))
         except Exception as exc:  # noqa: BLE001

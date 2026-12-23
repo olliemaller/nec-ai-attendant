@@ -11,7 +11,8 @@ All notable changes to this project are documented here. The format follows
 - **An alert on your phone when a caller leaves a message** (`message_alerts`, off by default). It goes to the phone
   `approval_notify` has for the person the message is for, or to every phone there when it's for anyone or for someone
   without one. It shows the name the caller gave, the last 3 digits of their number and the first 100 characters of the
-  message, with longer numbers taken out. A call with a voice check is never quoted.
+  message, with longer numbers taken out. A call with a voice check, or a message put
+  together after the call, is never quoted.
 - A message is marked urgent when the caller says it is, in their own words. Urgent alerts are time-sensitive, so they
   can come through a Focus: at most 3 a day from one number and 10 in all, then ordinary ones. Ordinary
   alerts stop at 30 a day, with one last alert that says more messages are on the dashboard.
