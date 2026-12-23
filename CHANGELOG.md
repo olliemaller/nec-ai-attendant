@@ -12,9 +12,10 @@ All notable changes to this project are documented here. The format follows
   a call answered here, unless the call had a voice check or a PIN. `/ava/briefing` now also returns it as `note`, for
   the Agent's prompt. `learn_callers` turns both off.
 - **More of your messages by phone**, after the same checks as before: "older messages", "messages from yesterday" (or
-  a weekday), "messages from Jordan". They are still said word for word, and still only yours and the household's.
-- "Mark that as heard" (or "mark them all as heard") does what Done does in the dashboard, for messages that were read
-  out to the end. "Delete that" marks it as heard and says so: nothing is deleted by phone.
+  a weekday, or "from Monday to Wednesday"), "messages from Jordan". They are still said word for word, and still only yours and the household's.
+- "Mark that as heard" (or "the one from Jordan", or "them all") does what Done does in the dashboard, for messages
+  that were read out to the end. "Delete that" marks it as heard and says so: nothing is deleted by phone. If it isn't
+  clear that the caller means a message, or which one, nothing is marked and they are told how to say it.
 
 ## [0.15.0] - 2026-12-23
 

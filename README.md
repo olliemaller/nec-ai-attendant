@@ -30,9 +30,10 @@ delayed share prices (only the ticker is sent).
   their name first.
 - **Takes messages** with a callback number, stored in SQLite and sent to Home Assistant.
 - **Reads them back by phone** to the household member they're for, once the checks have passed. They can ask for
-  "older messages", "messages from yesterday" (or a weekday) or "messages from Jordan", and say "mark that as heard"
-  or "mark them all as heard". That is the same as marking it done in the dashboard, and only works for a message that
-  was read out to the end. "Delete that" marks it as heard too: nothing is deleted by phone.
+  "older messages", "messages from yesterday" (or "from Monday", "from Monday to Wednesday") or "messages from
+  Jordan", and say "mark that as heard", "mark the one from Jordan as heard" or "mark them all as heard". That is the
+  same as marking it done in the dashboard, and only works for a message that was read out to the end. "Delete that"
+  marks it as heard too: nothing is deleted by phone. Anything less clear marks nothing, and the caller is told so.
 - **Quiet hours:** messages only overnight, except for numbers you always put through.
 - **Call recording** through Asterisk MixMonitor, with automatic deletion after 90 days.
 - **Ignores tones, TV and its own echo**, and can be interrupted mid-sentence.

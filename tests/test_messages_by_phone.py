@@ -88,9 +88,69 @@ def test_more_than_was_asked_is_never_marked(phone):
     for n in range(3):
         leave(skills, "Kim", f"number {n}")
     assert "number 0" in say("read my messages")
-    assert say("delete the last two messages").startswith("I don't delete messages. The message from Kim is marked")
-    assert done(skills) == {"number 0"}
+    assert say("delete the last two messages") == at.HOW_TO_MARK and not done(skills)
     assert say("mark all of them as heard") == "3 messages are marked as heard."
+
+
+def read_two(phone):
+    skills, say = phone
+    leave(skills, "Jordan", "one")  # read last
+    leave(skills, "Kim", "two")
+    say("read my messages")
+    return skills, say
+
+
+@pytest.mark.parametrize("words", [
+    "mark that as heard, that's all thanks", "delete that one, that's all", "delete that one, thanks for everything",
+    "delete that one and read my messages", "delete that message from my messages", "Okay, great, delete the message.",
+    "mark that as heard and then read me the messages from yesterday", "mark as heard", "could you please delete it now",
+    "mark the last one as read", "mark that one as heard, not the other", "I heard that, delete it",
+    "delete the one from Jordan and the one from Kim"])
+def test_only_the_message_the_verb_is_about_is_marked(phone, words):
+    skills, say = read_two(phone)
+    assert "message from Jordan is marked as heard" in say(words) and done(skills) == {"one"}
+
+
+@pytest.mark.parametrize("words", ["mark them all as heard", "delete all my messages", "mark both as heard", "delete them",
+                                   "mark all of those as read please", "delete everything", "Yes, mark my messages as heard"])
+def test_all_of_them_when_that_is_what_the_verb_is_about(phone, words):
+    skills, say = read_two(phone)
+    assert "2 messages are marked" in say(words) and len(done(skills)) == 2
+
+
+@pytest.mark.parametrize("words, answer", [
+    ("delete all but the last one", "UNSURE_WHICH"), ("mark that as heard except Kim's", "UNSURE_WHICH"),
+    ("delete that but keep the one from Jordan", "UNSURE_WHICH"), ("delete that, no, keep it", "UNSURE_WHICH"),
+    ("delete that, actually no", "UNSURE_WHICH"), ("delete that, no don't", "UNSURE_WHICH"), ("Delete.", "HOW_TO_MARK"),
+    ("delete the alarm", "HOW_TO_MARK"), ("remove milk from the shopping list", "HOW_TO_MARK"),
+    ("remove that from the shopping list", "HOW_TO_MARK"), ("delete that alarm", "HOW_TO_MARK"),
+    ("Kim asked me to remove the bins", "HOW_TO_MARK"), ("Kim said to delete it", "HOW_TO_MARK"),
+    ("how do I delete a message?", "HOW_TO_MARK"), ("How do I, um, delete that?", "HOW_TO_MARK"),
+    ("can I delete messages?", "HOW_TO_MARK"), ("If Kim rings, delete it", "HOW_TO_MARK"),
+    ("mark the first one as heard", "HOW_TO_MARK"), ("mark that as unheard", "HOW_TO_MARK"),
+    ("did you mark that as heard?", "HOW_TO_MARK"), ("don't delete that", "NOT_MARKED"),
+    ("please never delete my messages", "NOT_MARKED"), ("no wait, keep it, don't mark it as heard", "NOT_MARKED"),
+    ("don't, um, delete it", "NOT_MARKED")])
+def test_anything_else_marks_nothing_and_says_so(phone, words, answer):
+    skills, say = read_two(phone)
+    assert say(words) == getattr(at, answer) and not done(skills)
+
+
+def test_marking_by_name_needs_that_very_name(phone):
+    skills, say = phone
+    leave(skills, "Dana", "one")
+    leave(skills, "Kim", "two")
+    say("read my messages")
+    for words in ("mark the one from Dan as heard", "delete Dan's", "mark the one from Dana Lee as heard"):
+        assert "nothing is marked" in say(words)
+    assert not done(skills) and "I found one" in say("messages from Danna")  # finding one is more forgiving
+    leave(skills, "Robin", "three")
+    leave(skills, "Robin Lee", "four")
+    leave(skills, "Alex", "five", days=-1)
+    say("messages from Robin")
+    say("messages from Dana")
+    assert say("delete the one from Robin") == at.UNSURE_WHICH and not done(skills)  # there are two
+    assert "2 messages" in say("delete the ones from Robin") and done(skills) == {"three", "four"}
 
 
 def test_a_strangers_name_cant_look_like_a_tool_call(phone):
@@ -159,6 +219,63 @@ def test_messages_from_a_day_or_a_person(phone):
         pass
     assert "today's" in say("do I have any messages today?")  # an ordinary question: the new ones
     assert "keys" in say("read my messages")
+
+
+def test_days_said_in_other_ways(phone, monkeypatch):
+    skills, say = phone
+    now = at.dt.datetime(2026, 12, 23, 9, tzinfo=at.ZoneInfo(skills.cfg.timezone))  # a Wednesday
+
+    class Clock(at.dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(at.dt, "datetime", Clock)
+    for n in range(8):
+        leave(skills, "Kim", f"ago{n}", days=n, status="done")
+    for words, days in {
+            "messages from the day before yesterday": {2}, "messages from last Wednesday": {7},
+            "messages from Wednesday": {0}, "messages from last Tuesday": {1}, "messages from last night": {1},
+            "messages from Monday or Tuesday": {1, 2}, "any messages on Monday and on Tuesday": {1, 2},
+            "yesterday's and today's messages": {0, 1}, "messages from Sunday to Tuesday": {1, 2, 3},
+            "any messages on Monday from Kim?": {2}, "any messages on Monday while I was out": {2}}.items():
+        line = say(words)
+        assert {n for n in range(8) if f"ago{n}" in line} == days, words
+
+
+def test_an_old_request_is_never_replayed(tmp_path, monkeypatch):
+    skills, _ = checked(tmp_path, monkeypatch, "50.3", ["2468", SPOKEN], ["golden tractor"], [ME])
+    leave(skills, "Jordan", "the old one", days=4, status="done")
+    leave(skills, "Kim", "the new one")
+    info = skills.calls["50.3"]
+
+    def ask(name, heard):
+        info.part_said = (0.0, info.part_said[1])
+        return str(run(skills.call_tool(name, {"person": "Alex"}, meta("50.3", heard, caller="0400000000"))))
+
+    ask("verify_caller", "It's Alex, messages from Jordan please")
+    ask("pin_result", "It's Alex, messages from Jordan please")
+    ask("voice_result", "golden tractor")
+    assert info.voice_person == "Alex" and info.message_request  # AVA goes on to read_messages in the same turn
+    assert "the new one" in ask("read_messages", "any new ones?") and not info.message_request
+    info.message_request = "mark that as heard"
+    ask("read_messages", "yes please")
+    assert done(skills) == {"the old one"}
+
+
+@pytest.mark.parametrize("fail", [
+    lambda app, info: at.voice_failed(app, info, "Alex"), lambda app, info: at.pin_failed(app, info, "Alex", "1", "x"),
+    lambda app, info: at.approval_done(app, info, "messages", "denied"),
+    lambda app, info: at.approval_done(app, info, "messages", "timeout")])
+def test_a_failed_check_forgets_the_request(phone, fail):
+    skills, _ = phone
+    info = skills.calls["50.1"]
+    info.message_request = "older messages"
+
+    async def go():
+        fail(skills.app, info)
+    run(go())
+    assert info.message_request == ""
 
 
 def test_what_they_asked_for_survives_the_checks(tmp_path, monkeypatch):

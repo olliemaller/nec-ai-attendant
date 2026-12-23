@@ -748,6 +748,7 @@ class CallInfo:
     part_ids: list[int] = field(default_factory=list)  # the messages it holds words of
     parts_left: dict[int, int] = field(default_factory=dict)  # message id -> its parts not yet read to the end
     message_request: str = ""  # the caller's words asking for messages, kept while a check runs
+    said_at_check: str = ""  # the last thing they had said when it passed
     read_after: bool = False  # they asked for their messages, which started the check under way: read them if it passes
     fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
     agent: str = ""  # the AVA Agent that has this call
@@ -1619,8 +1620,11 @@ class Brain:
             # The caller has hung up: only a message they left can still be saved. No announcement of a
             # transfer nobody is waiting for, and no house control.
             return {"ok": False, "error": "The caller has hung up."}, None
-        if name in ("read_messages", "verify_caller") and info.heard and ABOUT_MESSAGES.search(info.heard[-1]):
-            info.message_request = info.heard[-1]
+        last = info.heard[-1] if info.heard else ""
+        if name in ("read_messages", "verify_caller") and ABOUT_MESSAGES.search(last):
+            info.message_request = last
+        elif name == "read_messages" and last != info.said_at_check:  # they have said something else since the check
+            info.message_request = ""
         if name == "transfer_call":
             ext = str(args.get("extension", "")).strip()
             who = self.cfg.directory.get(ext)
@@ -2116,13 +2120,34 @@ def number_heard(number: str, heard: list[str], caller_id: str = "") -> bool:
 
 
 # ---- what a caller says about their messages ----------------------------------------------------------------
-_HEARD = r"(heard|read|done|played|listened)"
-MARK = re.compile(rf"(?<!from )\bmark\b(.*\bas| (it|that|this|them|those|these|all))( all| both)? {_HEARD}\b"
-                  r"|\b(delete|erase|remove|get rid of)\b", re.I)
-DONT_MARK = re.compile(r"(\b(not|never|if|did|have you)\b|n't\b)[^.,;!?]*"
-                       r"\b(mark|delete|erase|remove|get rid of)\b", re.I)
-DELETE = re.compile(r"\b(delete|erase|remove|get rid of)\b", re.I)
-ALL_OF_THEM = re.compile(r"\b(all|them|both|those|these|every\w*|(my|the) messages)\b", re.I)
+_HEARD = r"(?:heard|read|done|played|listened to)"
+_DELETE = r"(?:delete|erase|remove|get rid of)"
+# Anything that may be about marking a message. What it doesn't share with MARK_COMMAND marks nothing.
+MARK = re.compile(rf"(?<!from )\bmark\b(?:.*\bas| (?:it|that|this|them|those|these|all))(?: all| both)? (?:un)?{_HEARD}\b"
+                  rf"|\b{_DELETE}\b", re.I)
+DELETE = re.compile(rf"\b{_DELETE}\b", re.I)
+DONT_MARK = re.compile(r"\b(?:not|never|\w+n't)\b(?:[\s,]+(?:um|uh|please|ever|just|actually|go|and|to))*[\s,]+"
+                       rf"(?:mark|{_DELETE})\b", re.I)
+_POLITE = (r"(?:no|yes|yeah|yep|ok|okay|alright|sure|thanks|thank you|great|good|right|well|um|uh|oh|and|then|so|now|please"
+           r"|just|also|(?:can|could|would|will) you|you can|go ahead and|(?:i want|i'd like)(?: you)? to)")
+_WHICH = (r"(?P<which>(?P<many>(?:them|those|these)(?: (?:all|both|messages|ones))?|everything"
+          r"|(?:all|both|every one)(?: of)?(?: (?:them|those|these))?(?: (?:(?:my|the) )?(?:messages|ones))?"
+          r"|(?:my|the|those|these) messages)"
+          r"|(?:that|this|the)(?: last)? (?:one|message)(?: from my messages)?|that|this|it|the last"
+          r"|(?:(?:that|this|the) (?:one|message)|(?P<ones>(?:all )?(?:(?:the|those|my) )?(?:ones|messages)))"
+          r" from (?P<who>[\w' -]+?)"
+          r"|(?P<whose>(?:\w+ )?\w+'s)(?: (?:one|message|(?P<theirs>ones|messages)))?)")
+# The caller telling us to: the verb at the start of what they say, and right after it what to mark.
+MARK_COMMAND = re.compile(
+    rf"(?:^|[.,;:!?])\s*(?:{_POLITE}[\s,]+)*(?:(?P<mark>mark)|{_DELETE})(?: {_WHICH})?"
+    rf"(?(mark)(?: all| both)?(?: as)? {_HEARD}\b"
+    r"|(?=\s*(?:$|[.,;:!?]|(?:please|thanks|thank|too|as well|now|and|then|for me|instead|also|but|except)\b)))", re.I)
+NOT_A_COMMAND = re.compile(r"\b(?:how|if|unless|whether|when|what|why|did|do i|can i|could i|should i)\b[^.;!?]*$", re.I)
+SOME_LEFT_OUT = re.compile(r"\b(?:but|except|apart from|other than|besides|keep|never mind|wait|actually|no,? don't)\b", re.I)
+HOW_TO_MARK = "I haven't marked anything. After you've heard a message, say mark that as heard."
+NOT_MARKED = "OK, I haven't marked anything."
+UNSURE_WHICH = ("I'm not sure which ones you mean, so nothing is marked. Say mark that as heard, right after the message "
+                "you mean.")
 OLDER = re.compile(r"\b(old|older|earlier|previous|past|already (heard|read)|(heard|read) already"
                    r"|last (week|month)|(few|couple of) days)\b", re.I)
 ABOUT_MESSAGES = re.compile(rf"\bmessages?\b|\bnext\b|\bfrom\b|{MARK.pattern}|{OLDER.pattern}", re.I)
@@ -2132,13 +2157,13 @@ _DAY = "|".join([*DAYS_AGO, *WEEKDAYS])
 # "messages from Jordan", "on Monday", "yesterday's"; not "I'm calling from the car".
 FROM_WHEN_OR_WHOM = re.compile(
     r"(?:^\W*|\b(?:messages?|ones?|any|anything|something|those|that|left) (?:\w+ ){0,2})from (?P<who>[^.?!]+)"
-    rf"|\bon (?P<on>{_DAY})\b|\b(?P<day>{_DAY})'?s\b"
-    r"|\bmark (?P<mark>[\w' ]+?) as\b|\b(?:delete|erase|remove) (?P<whose>\w+'s)\b", re.I)
+    rf"|\bon (?P<on>(?:last )?(?:{_DAY})\b[^.?!]*)|\b(?P<day>(?:{_DAY})'?s\b[^.?!]*)", re.I)
+A_DAY = re.compile(rf"\b(?:the )?day before yesterday\b|\blast night\b|\b(?P<last>last )?(?P<day>{_DAY})\b", re.I)
 ASKING_WORDS = frozenset(  # around a name or a day, so not a name themselves
     "a all an and any are as before both can could couple day days delete did do earlier "
     "evening every everything few for from hear heard i in is it last me message messages "
     "month morning my new next night of old older on one ones or play please read right so "
-    "that the them there these they this those to um uh was week were what you".split())
+    "s that the them there these they this those through till to um uh until was week were what you".split())
 SPEECH_CHARS_S = 16  # characters a second: a little faster than the voice speaks
 
 
@@ -3643,6 +3668,7 @@ def approval_done(app: Any, info: CallInfo, action: str, outcome: str) -> str:
             info.verified_by += "+app"
         learn_voice(app, info)
         return ""
+    info.message_request = ""
     if outcome == "denied":
         security_alert(app, info, "approval_denied", person, action)
         app.store.log_voice_check(info.call_id, person, "voice", None, False, "denied on their phone")
@@ -3685,6 +3711,7 @@ def voice_passed(info: CallInfo, person: str, by: str = "voice") -> str:
     """by: "voice", or "pin" when their PIN stood in for a near-miss voice."""
     keep_pin_for(info, person)
     info.voice_person = person
+    info.said_at_check = info.heard[-1] if info.heard else ""
     info.verified_by = "voice+pin" if by == "voice" and info.pin_ok else by
     info.flags.append("voice_verified")
     return (f"voice check passed: the caller is {person}. Don't answer yet: call the tool for what they asked for "
@@ -3709,6 +3736,7 @@ WRONG_PIN = "Sorry, that PIN wasn't right, but I can take a message or put you t
 
 
 def voice_failed(app: Any, info: CallInfo, person: str) -> str:
+    info.message_request = ""
     info.flags.append("voice_failed")
     app.spawn(app.ha_event(info, "voice_failed", person=person))
     security_alert(app, info, "voice_failed", person, "verify")
@@ -3787,6 +3815,7 @@ NOTHING_HEARD = "nothing heard"  # attendant_store.failed_checks_since leaves th
 
 def pin_failed(app: Any, info: CallInfo, person: str, pin: str, action: str) -> None:
     """A failed PIN entry. Nothing typed is still an alert, but it's no guess, so it can't start a lockout."""
+    info.message_request = ""
     if pin:
         check_failed(app, info, person, "pin", action)
     else:
@@ -4615,43 +4644,70 @@ class App:
         """Marks what the caller asked for as heard (the dashboard's "done"), if it was read to the end. Returns the
         words to say. Nothing is ever deleted from the phone."""
         if DONT_MARK.search(words):
-            return "OK, I haven't marked anything."
+            return NOT_MARKED
+        which = MARK_COMMAND.search(words)
+        if not which or not (which["mark"] or which["which"]) or NOT_A_COMMAND.search(words[:which.start()]):
+            return HOW_TO_MARK
+        if SOME_LEFT_OUT.search(words, which.start()):
+            return UNSURE_WHICH
         if not info.parts_left:
             return "I haven't read you a message yet, so nothing is marked."
         read = [m for m in self.messages_for(info.voice_person, "all", 500) if m["id"] in through]
-        chosen = self._asked_for(words, read)
-        if chosen is None:
-            chosen = read if ALL_OF_THEM.search(words) else [m for m in read if m["id"] == last]
+        if named := which["who"] or which["whose"]:
+            chosen = self._asked_for(named, named, read, exact=True)
+            if chosen is None:
+                return HOW_TO_MARK
+            if not chosen:
+                return "I haven't read you one like that right through, so nothing is marked."
+            if len(chosen) > 1 and not (which["ones"] or which["theirs"]):
+                chosen = [m for m in chosen if m["id"] == last]
+        elif which["many"]:
+            chosen = [] if "both" in which[0].lower() and len(read) != 2 else read
+        else:
+            chosen = [m for m in read if m["id"] == last]
             if not chosen:
                 info.parts = []  # so that asking again starts at its beginning
                 return "I haven't read that one right through, so it isn't marked. Ask me to read it again first."
-        elif not chosen:
-            return "I haven't read you one like that right through, so nothing is marked."
+        if not chosen:
+            return UNSURE_WHICH
         if not info.test and not all([self._store("message", "set_message_status", m["id"], "done") for m in chosen]):
             return "Sorry, I couldn't mark that. Please use the dashboard."
         LOG.info("[%s] %d message(s) marked as heard by phone", (info.call_id or info.uuid)[:8], len(chosen))
         name = re.sub(r"[<>{}\[\]|]", " ", chosen[0]["from"][:60])
         what = f"The message from {name} is" if len(chosen) == 1 else f"{len(chosen)} messages are"
-        return (f"I don't delete messages. {what} marked as heard instead." if DELETE.search(words)
+        return (f"I don't delete messages. {what} marked as heard instead." if DELETE.search(which[0])
                 else f"{what} marked as heard.")
 
-    def _asked_for(self, words: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-        """The messages from the day or the person the caller's words name, or None when they name neither."""
-        tz = ZoneInfo(self.cfg.timezone)
-        said = FROM_WHEN_OR_WHOM.search(words)
-        asked = [w.removesuffix("'s") for w in words_of(said[said.lastgroup])] if said else []
-        days = [d for d in asked if d in DAYS_AGO or d in WEEKDAYS]
-        if "last night" in words.lower() and asked:
-            days = ["yesterday"]
-        who = {w for w in asked if w not in days and w not in ASKING_WORDS}
-        if not days and not who:
+    def _days_ago(self, said: str) -> set[int]:
+        """The days named in these words, as days ago: "yesterday and today", "Monday to Wednesday", "last Friday"."""
+        weekday, ago = dt.datetime.now(ZoneInfo(self.cfg.timezone)).weekday(), []
+        for m in A_DAY.finditer(said):
+            day = (m["day"] or "").lower()
+            if day in WEEKDAYS:
+                back = (weekday - WEEKDAYS.index(day)) % 7
+                ago.append(7 if m["last"] and not back else back)
+            else:
+                ago.append(DAYS_AGO[day] if day else 1 if "night" in m[0].lower() else 2)
+        if len(ago) == 2 and re.search(r"\b(to|until|till|through)\b", said, re.I):
+            return set(range(min(ago), max(ago) + 1))
+        return set(ago)
+
+    def _asked_for(self, when: str, whom: str, messages: list[dict[str, Any]],
+                   exact: bool = False) -> list[dict[str, Any]] | None:
+        """The messages from the days and the person these words name, or None when they name neither. exact: the
+        name as it was read out, not one that sounds like it."""
+        ago = self._days_ago(when)
+        who = {w.removesuffix("'s") for w in words_of(A_DAY.sub(" ", whom))} - ASKING_WORDS
+        if not ago and not who:
             return None
-        if days:
+        if ago:
+            tz = ZoneInfo(self.cfg.timezone)
             today = dt.datetime.now(tz).date()
-            ago = DAYS_AGO[days[0]] if days[0] in DAYS_AGO else (today.weekday() - WEEKDAYS.index(days[0])) % 7
-            messages = [m for m in messages if (today - local_time(m["time"], tz).date()).days == ago]
+            messages = [m for m in messages if (today - local_time(m["time"], tz).date()).days in ago]
         if who:
             names = [set(words_of(m["from"])) - ASKING_WORDS for m in messages]
+            if exact:
+                return [m for m, n in zip(messages, names) if who <= n]
             if not any(n & who for n in names):  # "Jordon" for Jordan
                 every = sorted(set().union(*names))
                 who = {close for w in who for close in difflib.get_close_matches(w, every, 1, 0.8)}
@@ -4679,8 +4735,11 @@ class App:
         found, older = None, False
         if not (info.parts and re.search(r"\bnext\b", words, re.I)):
             older = bool(OLDER.search(words))
-            every = self.messages_for(info.voice_person, "all", 500) if older or FROM_WHEN_OR_WHOM.search(words) else []
-            found = self._asked_for(words, every)
+            said = FROM_WHEN_OR_WHOM.search(words)
+            every = self.messages_for(info.voice_person, "all", 500) if older or said else []
+            if said:
+                whom = said["who"] or said[0].lower().partition(" from ")[2]
+                found = self._asked_for(said[0], whom, every)
             if found is None and older:
                 found = [m for m in every if m["id"] not in through and m["id"] not in {n["id"] for n in new}]
         if found is not None or not info.parts:
@@ -5617,7 +5676,8 @@ class Skills:
 
     async def _learn(self, info: CallInfo, said: list[str]) -> None:
         """The note about an outside caller, as after a call answered here. None when a check ran: what they said may
-        hold its words or a PIN, and it's a member of the household."""
+        hold its words or a PIN, and it's a member of the household. Only once no call is on, no message is being put
+        together after one, and no other note is being written; not at all if that takes too long."""
         if (self.app.learning is None or not self.cfg.get("learn_callers", True) or info.mode == "internal"
                 or info.blocked or info.checked or info.pin_asked or info.voice_person):
             return
