@@ -4192,6 +4192,10 @@ class App:
             status = json.loads((d / "status.json").read_text())
         except (OSError, ValueError):
             status = {"state": "idle"}
+        # systemd stops the updater after 45 minutes: still "running" later means it was cut off (a power cut).
+        if status.get("state") == "running" and time.time() - float(status.get("started_at") or 0) > 46 * 60:
+            status = {**status, "state": "failed", "message": "the update stopped part-way (a power cut?): install it "
+                      "again"}
         if (d / "request.json").is_file() and status.get("state") not in ("running",):
             status = {**status, "state": "queued"}
         return status

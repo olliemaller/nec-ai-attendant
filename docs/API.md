@@ -148,7 +148,8 @@ All JSON. Times ISO 8601 with offset.
         409 while another install is queued or running, or (engine) while a call is in progress. The root
         updater (updater.py, started by nec-ai-attendant-updater.path) downloads that GitHub release, checks
         it against the release's SHA256SUMS, backs up, installs, restarts and checks the new version
-        answers; on any failure it puts the previous version back.
+        answers; on any failure it puts the previous version back, service files included, and "message" says
+        whether that one answers. An install still "running" after 46 minutes was cut off and is given as "failed".
 
 - GET  /api/v1/test-call/scripts -> {name: {"title", "caller", "lines": [...]}}: ready-made test calls;
         "{person}" in a line is filled in with a person from the directory.

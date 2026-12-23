@@ -233,3 +233,31 @@ def test_roll_back_puts_back_the_exact_packages_that_were_installed(env, monkeyp
     assert "--no-deps" in back and back[-1].endswith("pip-freeze.txt")
     saved = next(env["backups"].glob("engine-*"))
     assert (saved / "pip-freeze.txt").read_text() == "numpy==2.5.5\nscipy==1.18.1\n"
+
+
+def failing_update(env, monkeypatch, health):
+    """An engine update to 0.3.0 from 0.2.0 whose health checks answer as given; returns the final status."""
+    (env["app"] / "attendant_store.py").write_text('VERSION = "0.2.0"\n')
+    urls = release("0.3.0", {**new_files("0.3.0"), "systemd/nec-ai-attendant-updater.path": "[Path]\n"})
+    monkeypatch.setattr(up, "fetch", lambda url, limit=0: urls[url])
+    asked = []
+    monkeypatch.setattr(up, "healthy", lambda name, version, wait_s=0: asked.append(version) or health[version])
+    (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+    assert up.main() == 1 and asked == ["0.3.0", "0.2.0"]
+    return json.loads((env["state"] / "status.json").read_text())
+
+
+def test_roll_back_restores_the_service_files_and_checks_health(env, monkeypatch):
+    unit = env["units"] / "nec-ai-attendant.service"
+    unit.write_text("[Service]\nUser=old\n")
+    status = failing_update(env, monkeypatch, {"0.3.0": False, "0.2.0": True})
+    assert unit.read_text() == "[Service]\nUser=old\n"
+    assert not (env["units"] / "nec-ai-attendant-updater.path").exists()  # the update added it
+    last = [c for c in env["calls"] if c[0] == "systemctl"][-2:]
+    assert last == [("systemctl", "daemon-reload"), ("systemctl", "restart", "nec-ai-attendant")]
+    assert status["state"] == "failed" and "put back and is answering" in status["message"]
+
+
+def test_a_roll_back_that_doesnt_answer_says_so(env, monkeypatch):
+    status = failing_update(env, monkeypatch, {"0.3.0": False, "0.2.0": False})
+    assert status["state"] == "failed" and "isn't answering" in status["message"]

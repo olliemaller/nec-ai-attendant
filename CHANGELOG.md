@@ -52,6 +52,8 @@ All notable changes to this project are documented here. The format follows
   wanted to hear messages, had a wrong number, or were turned down as a sales call. The report's `agent` field, if AVA
   is set to send one, says which Agent had the call.
 - AVA calls: `/ava/route` failed for an allowlisted outside caller when voice ID was off, so the call wasn't routed.
+- An update cut off by a power cut no longer blocks later ones: after 46 minutes it counts as failed.
+- A roll-back also puts the systemd service files back, and says whether the previous version is answering again.
 
 ## [0.13.11] - 2026-12-22
 

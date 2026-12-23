@@ -173,3 +173,17 @@ def test_a_live_ava_call_counts_as_busy_until_it_goes_stale(tmp_path):
         app.install("engine", "0.3.0")
     Skills.calls["1.1"].created -= at.AVA_CALL_STALE_S + 1  # its webhook never came: not busy for ever
     assert app.busy() == 0
+
+
+def test_an_update_cut_off_by_a_power_cut_doesnt_block_the_next(tmp_path):
+    (tmp_path / "updater").mkdir()
+    app = app_for(tmp_path)
+    status = tmp_path / "updater" / "status.json"
+    status.write_text(json.dumps({"state": "running", "component": "engine", "version": "9.9.9",
+                                  "started_at": at.time.time() - 600}))
+    with pytest.raises(RuntimeError):
+        app.install("engine", "9.9.9")  # still within the time an update may take
+    status.write_text(json.dumps({"state": "running", "component": "engine", "version": "9.9.9",
+                                  "started_at": at.time.time() - 3600}))
+    assert app.install_status()["state"] == "failed" and "part-way" in app.install_status()["message"]
+    assert app.install("engine", "9.9.9")["state"] == "queued"
