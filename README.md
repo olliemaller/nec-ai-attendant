@@ -192,6 +192,9 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   `shopping_list`, voice and PIN checks, `approval_result` when `approval_notify` is set), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
   name or message is refused, a number the caller never said is stored as unverified.
+  **Set `speak_field: speak`** on this server in AVA's `mcp.servers`: checks, PIN prompts and messages are written to
+  be said word for word, and without it AVA's model gets them to reword, messages from strangers included. With it,
+  the model still sees a message's text on later turns, as something AVA said.
 - `POST /ava/call-ended`: AVA's post-call webhook. The call goes on the dashboard with its transcript.
   If the caller asked to leave a message that was never saved, the model fills one in from the transcript
   after the call (the same guards apply); failing that, the caller's own words are kept, marked

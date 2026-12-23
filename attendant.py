@@ -721,6 +721,7 @@ class CallInfo:
     pending_args: dict[str, Any] = field(default_factory=dict)
     test: bool = False  # a test call from the dashboard: nothing is saved, announced, transferred or changed
     parts: list[str] = field(default_factory=list)  # of their messages, still to be read out
+    part_said: tuple[float, str] = (0.0, "")  # the last one given out, and when
     read_after: bool = False  # they asked for their messages, which started the check under way: read them if it passes
     fast_target: str = ""  # the extension a caller asked for while we ask for their name (transfer fast path)
     agent: str = ""  # the AVA Agent that has this call
@@ -4408,9 +4409,13 @@ class App:
 
     def read_messages(self, info: CallInfo) -> dict[str, Any]:
         """The verified caller's new messages as words to be said to them as they are ("speak"). Anyone can leave a
-        message, so its text must not reach a model that holds house tools: "messages" has only their times. One
+        message, so its text is kept out of the tool result a model with house tools acts on: "messages" has only
+        their times. (AVA still keeps what it said as its own reply, so its model sees the text on later turns.) One
         part a call, because the engine cuts a spoken line at 300 characters."""
         new = self.messages_for(info.voice_person)
+        given, line = info.part_said
+        if line and time.monotonic() - given < 2:  # asked twice in one reply: nobody has heard that part yet
+            return {"ok": True, "speak": line, "say": line, "messages": [{"time": m.get("time", "")} for m in new]}
         if not info.parts:
             intro = ("You have no new messages." if not new else "You have one new message." if len(new) == 1 else
                      f"You have {len(new)} new messages." if len(new) < 5 else "Here are your 5 newest messages.")
@@ -4425,6 +4430,7 @@ class App:
                     parts.append(piece)
             info.parts = [p + MORE_MESSAGES for p in parts[:-1]] + parts[-1:]
         line = info.parts.pop(0)
+        info.part_said = (time.monotonic(), line)
         return {"ok": True, "speak": line, "say": line, "messages": [{"time": m.get("time", "")} for m in new]}
 
     def _message_line(self, m: dict[str, str]) -> str:

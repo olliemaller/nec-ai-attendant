@@ -30,7 +30,9 @@ All notable changes to this project are documented here. The format follows
 - Messages are matched to a person by whole name: Sam no longer hears messages for Samantha. A message for the household
   by its own name (the `household` setting) is now read to everyone in it; it used to be read to no one.
 - Messages are now said to the caller word for word instead of being given to the model to read out. Anyone can leave a
-  message, and its text could be taken for an instruction while the model held the house tools. Each one is read with
+  message, and its text could be taken for an instruction while the model held the house tools. On AVA calls this needs
+  `speak_field: speak` in AVA's MCP server settings, and it lowers the risk rather than removing it: AVA keeps what it
+  said as its own reply, so the model still sees the text on the caller's next turn. Each one is read with
   who it is from, when, and their number; long or many messages come in parts ("Say next to hear more"). The
   `read_messages` result keeps its `messages` list, now with only the times.
 - Another home's token file set through the API must now be in the engine's own `homes` folder (links are followed

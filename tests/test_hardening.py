@@ -398,13 +398,28 @@ def test_long_messages_are_read_in_parts_the_engine_wont_cut(tmp_path):
     app = make_voice_app(tmp_path)
     leave(app, "word " * 90 + "end", "short one")
     info = at.CallInfo("u1", mode="outside", voice_person="Alex", pin_ok=True, pin_person="Alex", verified_by="voice+pin")
-    parts = [run(app.brain.tool(info, "read_messages", {}))[0]["speak"] for _ in range(4)]
+    def read():
+        info.part_said = (0.0, "")  # heard
+        return run(app.brain.tool(info, "read_messages", {}))[0]["speak"]
+
+    parts = [read() for _ in range(4)]
     assert all(len(p) <= 300 for p in parts) and parts[0].startswith("You have 2 new messages.")
     last = next(i for i, p in enumerate(parts) if not p.endswith(at.MORE_MESSAGES))
     whole = " ".join(p.removesuffix(at.MORE_MESSAGES) for p in parts[:last + 1])
     assert whole.count("word") == 90 and "end" in whole and "short one" in whole
     if last < 3:
         assert parts[last + 1] == parts[0]  # asked again after the end: from the top
+
+
+def test_two_reads_in_one_reply_skip_no_part(tmp_path, monkeypatch):
+    skills, tool = checked(tmp_path, monkeypatch, "44.1", [], [], [])
+    info = skills.calls["44.1"]
+    info.voice_person, info.verified_by, info.pin_ok, info.pin_person = "Alex", "voice+pin", True, "Alex"
+    leave(skills.app, "word " * 90 + "end", "short one")
+    first, again = tool("read_messages")["speak"], tool("read_messages")["speak"]  # nobody has heard the first yet
+    assert first == again and first.endswith(at.MORE_MESSAGES)
+    info.part_said = (info.part_said[0] - 3, first)
+    assert tool("read_messages")["speak"] != first
 
 
 def test_messages_on_a_call_answered_here_stay_out_of_the_models_history(tmp_path):
@@ -415,14 +430,15 @@ def test_messages_on_a_call_answered_here_stay_out_of_the_models_history(tmp_pat
 
     async def chat(messages, tools, **kw):
         asked.append(messages)
-        return {"content": "", "tool_calls": [{"id": "1", "function": {"name": "read_messages", "arguments": "{}"}}]}
+        read = {"name": "read_messages", "arguments": "{}"}
+        return {"content": "", "tool_calls": [{"id": "1", "function": read}, {"id": "2", "function": read}]}
 
     app.brain._chat = chat
     info = at.CallInfo("u1", caller="0400000000", mode="outside", call_id="c1", voice_person="Alex", pin_ok=True,
                        pin_person="Alex", verified_by="voice+pin")
     history = [{"role": "user", "content": "read my messages"}]
     text, done = run(app.brain.respond(info, history))
-    assert "open the garage" in text and not done and len(asked) == 1
+    assert text.count("open the garage") == 1 and not done and len(asked) == 1
     assert "garage" not in str(history)
 
     info.pin_ok = False  # the PIN is typed first: the same, said by the phone system
