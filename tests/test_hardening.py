@@ -678,3 +678,45 @@ def test_the_example_dialplan_logs_no_whole_number():
         if "Log(" in line or "NoOp(" in line:
             line = line.replace('${IF($["${ATT_PAI}" != ""]?yes:no)}', "")  # only whether there was one
             assert "${CALLERID(num)}" not in line and "${ATT_PAI}" not in line and "PJSIP_HEADER" not in line, line
+
+
+# ---- emergencies on AVA calls -------------------------------------------------------------------------------
+def test_an_emergency_on_an_ava_call_raises_the_event(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "80.1")
+    fire = "Tell Sam the shed is on fire"
+
+    async def go():
+        for heard in (["Hello"], ["Hello", fire], ["Hello", fire]):  # AVA sends everything said so far each time
+            await skills.call_tool("look_up", {"topic": "weather"}, meta("80.1", *heard, caller="0400000000"))
+        await skills.call_ended({"call_id": "80.1:a", "outcome": "caller_hangup", "transcript": [
+            {"role": "user", "content": "Hello"}, {"role": "user", "content": fire}]})
+
+    run(go())
+    assert [e for e in events if e[0] == "emergency"] == [("emergency", {"said": fire})]  # once, while they talk
+    assert "emergency" in skills.app.store.get_call("80.1")["flags"]
+
+
+def test_an_emergency_no_tool_call_showed_is_raised_from_the_transcript(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_numbers("block", ["0400000009"])
+    skills.route("0400000000", "80.2")
+    skills.route("0400000009", "80.3")
+    for uid in ("80.2", "80.3"):  # a blocked caller can't set it off
+        ended(skills, {"call_id": f"{uid}:a", "outcome": "caller_hangup", "transcript": [
+            {"role": "assistant", "content": "Is this an emergency?"}, {"role": "user", "content": "She collapsed"}]})
+    assert [e for e in events if e[0] == "emergency"] == [("emergency", {"said": "She collapsed"})]
+
+
+def test_an_emergency_during_the_pin_never_sends_the_pin(tmp_path, monkeypatch):
+    skills, events = skills_for(tmp_path, monkeypatch)
+    skills.route("0400000000", "80.4")
+    skills.checks["80.4"] = {"kind": "pin"}
+    said = "two four six eight, hurry, it's an emergency"
+
+    async def go():
+        skills.info_for(meta("80.4", said, caller="0400000000")[at.AVA_CALL_META])
+        await asyncio.sleep(0)
+
+    run(go())
+    assert [e[0] for e in events] == ["emergency"] and "two four" not in str(events)

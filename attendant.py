@@ -4970,6 +4970,7 @@ APPROVAL_RESULT_TOOL = {"type": "function", "function": {
     "description": "After telling the caller a request went to their phone, wait for them to approve it there and "
                    "get the result (and, if approved, the result of what they asked for).",
     "parameters": {"type": "object", "properties": {}}}}
+PIN_SAID = "(said their PIN aloud: not kept)"
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
@@ -5119,8 +5120,23 @@ class Skills:
             self.app.call_started(info)
         heard = ctx.get("heard")
         if isinstance(heard, list):
-            info.heard = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+            said = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+            self._emergencies(info, [text for text in said if text not in info.heard])
+            info.heard = said
         return info
+
+    def _emergencies(self, info: CallInfo, said: list[str]) -> None:
+        """Raises the event a call answered here raises for each thing the caller said that sounds like an emergency."""
+        from voiceid import spoken_digits
+
+        for text in said:
+            if info.blocked or not EMERGENCY.search(text):
+                continue
+            if self.checks.get(info.call_id, {}).get("kind") == "pin" and len(spoken_digits(text)) >= 4:
+                text = PIN_SAID
+            LOG.warning("[ava %s] emergency: %s", info.call_id, private(text))
+            info.flags.append("emergency")
+            self.app.spawn(self.app.ha_event(info, "emergency", said=text))
 
     async def briefing(self, uid: Any) -> str:
         """The concierge's opening lines (AVA pre-call lookup): today's weather and calendar and new messages,
@@ -5571,10 +5587,12 @@ class Skills:
                 if role == "attendant":
                     asked = text
                 elif "type your PIN" in asked and len(spoken_digits(text)) >= 4:
-                    text = "(said their PIN aloud: not kept)"
+                    text = PIN_SAID
                 history.append({"role": role, "text": text})
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
+        if "emergency" not in info.flags:  # said after the last tool call, or on a call without one
+            self._emergencies(info, [t["text"] for t in history if t["role"] == "caller"])
         self.app.log_call(info, history)
         if outcome != "transferred" and not info.message_for:
             self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook

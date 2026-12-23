@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- AVA calls: an emergency ("someone's collapsed") now raises the `emergency` event for Home Assistant and flags the call,
+  as on calls answered here. The attendant hears an AVA caller only when a tool is used, so the event comes with the next
+  tool call, or else as the call ends.
+
 ## [0.14.2] - 2026-12-23
 
 ### Fixed
