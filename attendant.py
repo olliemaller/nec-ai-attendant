@@ -1218,14 +1218,15 @@ def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]
 def lookup_day(day: str, now: dt.datetime) -> tuple[dt.date, int] | None:
     """(first day, number of days) for look_up's day: today, tomorrow, a weekday, YYYY-MM-DD or week."""
     today = now.date()
-    day = day.strip().lower().removeprefix("on ").removeprefix("this ").removeprefix("next ")
+    day = day.strip().lower().removeprefix("on ").removeprefix("this ")
+    coming, day = day.startswith("next "), day.removeprefix("next ")
     if day in ("", "today", "tonight"):
         return today, 1
     if day == "tomorrow":
         return today + dt.timedelta(days=1), 1
     if day in ("week", "the week", "the next few days", "next few days", "weekend", "the weekend"):
         if "weekend" in day:
-            if today.weekday() == 6:
+            if today.weekday() == 6 and not coming:
                 return today, 1  # it's Sunday: what's left of this one
             return today + dt.timedelta(days=(5 - today.weekday()) % 7), 2
         return today, 3

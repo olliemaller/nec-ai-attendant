@@ -794,4 +794,5 @@ def test_an_event_from_last_night_isnt_given_a_time_today(tmp_path):
 def test_the_weekend_on_a_sunday_is_today():
     sunday = at.dt.datetime(2026, 12, 27, 10)
     assert at.lookup_day("this weekend", sunday) == (sunday.date(), 1)
+    assert at.lookup_day("next weekend", sunday) == (at.dt.date(2027, 1, 2), 2)
     assert at.lookup_day("the weekend", at.dt.datetime(2026, 12, 26, 10)) == (at.dt.date(2026, 12, 26), 2)
