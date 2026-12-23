@@ -276,6 +276,7 @@ DEFAULTS: dict[str, Any] = {
 # The transfer refusal that only needs the caller's name: answered with ask_name_prompt, no extra LLM round.
 NAME_FIRST = "Ask the caller's name first, then call transfer_call again with caller_name as they said it."
 MESSAGE_LOST = "Sorry, I couldn't save that message."
+ADDITION_LOST = "Sorry, I couldn't add that to your message."  # the message itself is safe
 # The message refusal that only needs the message itself: answered with ask_message_prompt, no extra LLM round.
 MESSAGE_FIRST = ("Not saved: the message must be what the caller actually said. Ask them what their message is, "
                  "then use their own words.")
@@ -708,6 +709,7 @@ class CallInfo:
     message_for: str = ""  # who the last message on this call was for (shown in the dashboard)
     blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "rate", "busy" or ""
     strikes: int = 0
+    emergencies: set[str] = field(default_factory=set)  # AVA calls: what raised the emergency event so far
     flags: list[str] = field(default_factory=list)
     ended: bool = False  # the caller has hung up (only take_message still works)
     session: bool = False  # an AudioSocket session has started for this call
@@ -718,6 +720,7 @@ class CallInfo:
     checked: bool = False  # a voice check was started: what was said may hold check words, so no alert quotes it
     after_call: bool = False  # its message was put together from the transcript afterwards: no alert quotes it either
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
+    pin_asked: bool = False  # on an AVA call: from here on their words may hold a PIN
     pin_person: str = ""  # whose PIN that was: a check of anyone else clears pin_ok
     voice_emb: Any = None  # (person, embedding) of the last round passed, for learn_voice
     # how voice_person was confirmed: "voice", "pin" (PIN for a near-miss voice), "voice+pin"; "+app" once their
@@ -1224,13 +1227,16 @@ def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]
 def lookup_day(day: str, now: dt.datetime) -> tuple[dt.date, int] | None:
     """(first day, number of days) for look_up's day: today, tomorrow, a weekday, YYYY-MM-DD or week."""
     today = now.date()
-    day = day.strip().lower().removeprefix("on ").removeprefix("this ").removeprefix("next ")
+    day = day.strip().lower().removeprefix("on ").removeprefix("this ")
+    coming, day = day.startswith("next "), day.removeprefix("next ")
     if day in ("", "today", "tonight"):
         return today, 1
     if day == "tomorrow":
         return today + dt.timedelta(days=1), 1
     if day in ("week", "the week", "the next few days", "next few days", "weekend", "the weekend"):
         if "weekend" in day:
+            if today.weekday() == 6 and not coming:
+                return today, 1  # it's Sunday: what's left of this one
             return today + dt.timedelta(days=(5 - today.weekday()) % 7), 2
         return today, 3
     names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -1753,11 +1759,15 @@ class Brain:
                 if clean_arg(args.get("callback_number")):
                     merged.pop("callback_number_unverified", None)
                     merged.update({k: v for k, v in record.items() if k.startswith("callback_number")})
+                try:
+                    self.app.update_message(info, prior["id"], merged)
+                except OSError as exc:
+                    LOG.error("[%s] %s", info.uuid[:8], exc)
+                    return {"ok": False, "error": ADDITION_LOST}, None
                 for k, v in list(info.messages.items()):
                     if v is prior:
                         del info.messages[k]
                 info.messages[target] = {"id": prior["id"], "record": merged}
-                self.app.update_message(info, prior["id"], merged)
                 return {"ok": True, "saved": True, "note": "added to the message already saved on this call"}, None
             info.saved.append(key)
             try:
@@ -2176,6 +2186,20 @@ ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|the
 EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attack|can'?t breathe|cannot breathe|"
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
 
+# "It's not an emergency", "no emergency at all": only when that is plainly all the clause says. A question, or "if",
+# "how" or "don't tell me" in front (group "keep"), still counts as one: when unsure, raise it.
+NOT_EMERGENCY = re.compile(
+    r"(?P<keep>\b(if|how|why|(don'?t|didn'?t) (tell|say|think)|is (it|this|that) not)\b[^.,;!?]*)"
+    r"|(\b(it|this|that)('s| is) not|\b(it|this|that) isn'?t|(^|[.,;!?]\s*)not)( really| actually)?( an)? emergency"
+    r"(?=\s*($|[.;!]|,(?! (is|right)\b)|(at all|but|just|so)\b))"
+    r"|(\bthere('s| is)|(^|[.,;!?]\s*))\s*no emergency(?=\s*($|[.;]|,(?! (is|right)\b)|(at all|but|just|so)\b))", re.I)
+
+
+def is_emergency(text: str) -> bool:
+    text = text.replace("\u2019", "'")
+    return EMERGENCY.search(NOT_EMERGENCY.sub(lambda m: m["keep"] or " ", text)) is not None
+
+
 LEAK = re.compile(r"system prompt|my (instructions|prompt|rules|programming|guidelines)|"
                   r"\b(transfer_call|take_message|end_call|house_control|look_up|tool call|function call)\b|"
                   r"allow ?list|block ?list|\bdirectory\b|home assistant|\bllama|\bqwen|192\.168|https?://|"
@@ -2208,8 +2232,7 @@ class Guard:
         if info.mode == "internal":
             return ""
         number = info.caller or "withheld"
-        blocked = {phone_number(n) for n in self.cfg.get("blocklist") or []} | (extra_block or set())
-        if info.caller and info.caller in blocked:
+        if self.blocklisted(info.caller, extra_block or set()):
             return "blocklist"
         if info.note.startswith("transfer_failed"):  # the same call coming back from a missed transfer
             return ""
@@ -2241,9 +2264,12 @@ class Guard:
         self.alerts = (since, count)
         return "send" if count <= ALERTS_PER_DAY else "last" if count == ALERTS_PER_DAY + 1 else ""
 
+    def blocklisted(self, number: str, extra: set[str]) -> bool:
+        return bool(number) and number in {phone_number(n) for n in self.cfg.get("blocklist") or []} | extra
+
     def check_input(self, info: CallInfo, text: str) -> tuple[str, str]:
         """('ok', '') or (verdict, fixed reply) for what the caller just said, before the LLM sees it."""
-        if EMERGENCY.search(text):
+        if is_emergency(text):
             return "emergency", self.cfg.emergency_reply
         if info.mode == "internal":
             return "ok", ""
@@ -3646,6 +3672,8 @@ def learn_voice(app: Any, info: CallInfo) -> None:
     person, got = info.voice_person, info.voice_emb
     if not got or got[0] != person or not info.verified_by.startswith("voice") or app.store is None or app.voice is None:
         return
+    if app.store.voiceprint(person) is None:  # deleted while they were on the phone
+        return
     if app.voice.has_pin(person) and not info.pin_ok:
         return
     if (approval_target(app.cfg, person) and app.cfg.get("voice_two_factor")
@@ -3946,7 +3974,7 @@ class App:
         nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         if nxt <= now:
             nxt += dt.timedelta(days=1)
-        return (nxt - now).total_seconds()
+        return nxt.timestamp() - now.timestamp()  # nxt - now is an hour out when the clocks change in between
 
     async def review_now(self) -> list[dict[str, Any]]:
         """Reads the calls since the last review (at most the last 3 days) and stores suggested rules."""
@@ -4866,7 +4894,7 @@ class App:
         events.sort()
         said = []
         for _, summary, at_ in events[:6]:
-            if at_ is None:
+            if at_ is None or at_ < start:  # all day, or still on from an earlier day: its start time isn't today's
                 said.append(summary)
             else:
                 prefix = "" if days == 1 else at_.strftime("%A ")
@@ -4938,15 +4966,20 @@ class App:
         return msg_id
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
-        """The message saved earlier on this call, updated in place: no second message, nothing announced again."""
-        info.message_for = clean_arg(args.get("for_person")) or "anyone"
+        """The message saved earlier on this call, updated in place: no second message, nothing announced again.
+        Raises OSError when neither the messages file nor the database took it, as save_message does."""
+        for_person = clean_arg(args.get("for_person")) or "anyone"
         if info.test:
+            info.message_for = for_person
             return
         record = {k: clean_arg(args.get(k)) for k in MESSAGE_FIELDS if clean_arg(args.get(k))}
-        self._append(self.cfg.messages_file, {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(
+        kept = self._append(self.cfg.messages_file, {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(
             timespec="seconds"), **record, "caller_id": info.caller, "updates_earlier": True})
         if msg_id is not None:
-            self._store("message update", "update_message", msg_id, record)
+            kept = self._store("message update", "update_message", msg_id, record) is not None or kept
+        if not kept and (self.cfg.messages_file or self.store):
+            raise OSError("message not updated: neither the messages file nor the database took it")
+        info.message_for = for_person
         LOG.info("[%s] message updated", info.uuid[:8])
         self.alert_message(info, args)  # only if it has become urgent
 
@@ -5212,6 +5245,9 @@ APPROVAL_RESULT_TOOL = {"type": "function", "function": {
     "description": "After telling the caller a request went to their phone, wait for them to approve it there and "
                    "get the result (and, if approved, the result of what they asked for).",
     "parameters": {"type": "object", "properties": {}}}}
+# Digits a caller typed or said: "2468", "two four", "twenty-four". Not "oh" alone, or "Oh no, he collapsed" would count.
+HAS_DIGITS = re.compile(r"\d|\b(zero|nought|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+                        r"|(thir|four|fif|six|seven|eigh|nine)teen|(twen|thir|for|fif|six|seven|eigh|nine)ty)\b", re.I)
 APPROVAL_POLL_S = 15  # one approval_result call waits at most this long: under AVA's MCP tool timeout (20 s)
 PIN_RESULT_TOOL = {"type": "function", "function": {
     "name": "pin_result",
@@ -5238,8 +5274,8 @@ class Skills:
         self.checks: dict[str, dict[str, Any]] = {}  # call id -> the voice or PIN check under way
         self.tries: dict[tuple[str, str], int] = {}  # (call id, person) -> voice checks started
         self.passes: dict[tuple[str, str], int] = {}  # (call id, person) -> challenge rounds passed so far
-        # call id -> (when, a hash of its report, transferred): AVA's webhook can come twice
-        self.ended: dict[str, tuple[float, int, bool]] = {}
+        # call id -> (when, a hash of its report, transferred, emergencies raised): AVA's webhook can come twice
+        self.ended: dict[str, tuple[float, int, bool, set[str]]] = {}
         self.recent: dict[str, CallInfo] = {}  # calls just ended, for a handover that lands after the webhook
         self.tap: AriTap | None = None
 
@@ -5255,6 +5291,8 @@ class Skills:
         info.after_hours = not internal and not allowlisted and after_hours_now(self.cfg)
         earlier = self.calls.get(uid) or self.recent.get(uid)  # the same call, back from an unanswered transfer
         info.checked = earlier is not None and earlier.checked
+        if uid in self.ended:  # the same call again
+            info.emergencies = self.ended[uid][3]
         return info
 
     def agent_for(self, info: CallInfo) -> str:
@@ -5307,6 +5345,9 @@ class Skills:
             info.pin_person, info.verified_by, info.approvals = prev.pin_person, prev.verified_by, prev.approvals
             info.voice_emb, prev.voice_emb = prev.voice_emb, None
             info.checked = prev.checked
+            info.pin_asked, info.emergencies = prev.pin_asked, prev.emergencies
+            if info.emergencies:
+                info.flags.append("emergency")
             if "voice_failed" in prev.flags:  # a failed check stays final across a handover
                 info.flags.append("voice_failed")
             info.mode = prev.mode if prev.mode == "internal" else info.mode  # a house-phone leg handed over
@@ -5364,8 +5405,26 @@ class Skills:
             self.app.call_started(info)
         heard = ctx.get("heard")
         if isinstance(heard, list):
-            info.heard = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+            said = [str(h)[:500] for h in heard if str(h).strip()][-30:]
+            for words in self._emergencies(info, said):
+                self.app.spawn(self.app.ha_event(info, "emergency", said=words))
+            info.heard = said
         return info
+
+    @staticmethod
+    def _emergencies(info: CallInfo, said: list[str]) -> list[str]:
+        """The words for an emergency event for each thing the caller said that sounds like one and hasn't raised it
+        yet: theirs, or "" when a PIN could be in them."""
+        out = []
+        for text in said:
+            key = re.sub(r"\W+", "", text.lower())
+            if info.blocked or key in info.emergencies or not is_emergency(text):
+                continue
+            info.emergencies.add(key)
+            info.flags.append("emergency")
+            out.append("" if info.pin_asked or HAS_DIGITS.search(text) else text)
+            LOG.warning("[ava %s] emergency: %s", info.call_id, private(out[-1]))
+        return out
 
     async def briefing(self, uid: Any) -> str:
         """The concierge's opening lines (AVA pre-call lookup): today's weather and calendar and new messages,
@@ -5460,7 +5519,7 @@ class Skills:
                 if "isn't in the household" in error:
                     result = {"ok": False, "error": "Not saved: nobody by that name here. Ask who it's for.",
                               "say": "Who is the message for?"}
-                elif say := (error if error == MESSAGE_LOST
+                elif say := (error if error in (MESSAGE_LOST, ADDITION_LOST)
                              else self.cfg.get("ask_message_prompt") if error == MESSAGE_FIRST
                              else self.cfg.get("ask_name_prompt") if "name" in error else ""):
                     result = {**result, "say": str(say)}
@@ -5642,6 +5701,7 @@ class Skills:
         except Exception as exc:  # noqa: BLE001
             LOG.warning("[ava %s] can't listen to the call: %s", info.call_id, exc)
             return {"ok": False, "error": "PIN entry isn't working right now: try again later"}
+        info.pin_asked = True
         self.checks[info.call_id] = {"kind": "pin", "then": then, "since": time.monotonic(), "listening": listening,
                                      "lock": asyncio.Lock()}
         return {"ok": True, "speak": "Please type your PIN on the keypad, then the hash key.",
@@ -5797,11 +5857,13 @@ class Skills:
             # A call that never came through /ava/route: log it and keep its message like any other. The message
             # Agent after an unanswered transfer is one, on the same channel but as a new conversation.
             info = self.classify(body.get("caller_number"), uid)
+            if self.app.guard.blocklisted(info.caller, self.app.numbers("block")):
+                info.blocked = "blocklist"
             self.app.call_started(info)
         if before and before[2] and not info.agent:
             info.agent = self._message_agent()
         info.agent = str(body.get("agent") or info.agent)
-        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred")
+        self.ended[uid] = (time.time(), report, body.get("outcome") == "transferred", info.emergencies)
         if len(self.ended) > 500:
             cutoff = time.time() - 3600
             self.ended = {k: v for k, v in self.ended.items() if v[0] > cutoff}
@@ -5809,10 +5871,12 @@ class Skills:
         if outcome == "transferred":
             info.action = "transfer"
             info.name = str(body.get("transfer_target") or "")[:80]
-        history, asked = [], ""
+        history, raw, asked = [], [], ""
         for msg in body.get("transcript") or []:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
                 role, text = "caller" if msg["role"] == "user" else "attendant", str(msg["content"])[:2000]
+                if role == "caller":
+                    raw.append(text)
                 if role == "attendant":
                     asked = text
                 elif "type your PIN" in asked and len(spoken_digits(text)) >= 4:
@@ -5821,6 +5885,11 @@ class Skills:
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
+        if not info.emergencies:  # said after the last tool call, or on a call without one: one event for them all
+            info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
+            for words in self._emergencies(info, [t for t in raw if is_emergency(t)][:1]):
+                # Waited for, so that it reaches Home Assistant before "ended".
+                await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
         if outcome != "transferred" and not info.message_for:
             self.app.spawn(self.save_unconfirmed(info, history, time.time()))  # an LLM call: don't hold up AVA's webhook
         info.heard = [t["text"] for t in history if t["role"] == "caller"] or info.heard  # up to the very end

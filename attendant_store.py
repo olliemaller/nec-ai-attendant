@@ -482,17 +482,22 @@ class Store:
 
     def purge(self, days: int) -> int:
         """Removes calls (with their turns and recordings) older than `days`, and voice checks and security events
-        as old; messages stay until marked done and old."""
+        as old; messages stay until marked done and old. A call whose recording can't be deleted stays, without its
+        turns, so the next purge tries again."""
         cutoff = time.time() - days * 86400
         old = [r[0] for r in self.db.execute("SELECT id FROM calls WHERE started_epoch < ? AND status = 'done'",
                                              (cutoff,))]
+        stuck = []
         for call_id in old:
             if (path := self.recording_path(call_id)) is not None:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError as exc:  # one stuck file mustn't stop the rest of the clean-up
                     LOG.warning("couldn't delete the old recording %s: %s", path, exc)
-        cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done'", (cutoff,))
+                    stuck.append(call_id)
+        self.db.executemany("DELETE FROM turns WHERE call_id = ?", [(call_id,) for call_id in stuck])
+        cur = self.db.execute("DELETE FROM calls WHERE started_epoch < ? AND status = 'done' "
+                              "AND id NOT IN (SELECT value FROM json_each(?))", (cutoff, json.dumps(stuck)))
         self.db.execute("DELETE FROM messages WHERE status = 'done' AND created_at < ?", (self.now(cutoff),))
         self.db.execute("DELETE FROM security_events WHERE epoch < ?", (cutoff,))
         self.db.execute("DELETE FROM voice_checks WHERE epoch < ? OR (epoch IS NULL AND time < ?)",
@@ -585,7 +590,8 @@ class Store:
         return out
 
     def forget_voice(self, person: str) -> bool:
-        """Deletes the voiceprint and the PIN: the person is back to not enrolled."""
+        """Deletes the voiceprint, what was learnt from calls and the PIN: the person is back to not enrolled."""
+        self.db.execute("DELETE FROM state WHERE key = ?", (f"voice_call_samples:{person}",))
         self.db.execute("DELETE FROM voiceprints_extra WHERE person = ?", (person,))
         cur = self.db.execute("DELETE FROM voiceprints WHERE person = ?", (person,))
         self.publish("voice", {"person": person, "enrolled": False})
@@ -734,8 +740,8 @@ class Store:
 
     def list_messages(self, status: str = "new") -> list[dict[str, Any]]:
         where, params = ("", ()) if status == "all" else ("WHERE status = ?", (status,))
-        ids = [r[0] for r in self.db.execute(f"SELECT id FROM messages {where} ORDER BY created_at DESC LIMIT 500",
-                                             params)]
+        # By id: local-time text sorts wrongly when the clocks go back.
+        ids = [r[0] for r in self.db.execute(f"SELECT id FROM messages {where} ORDER BY id DESC LIMIT 500", params)]
         return [m for m in (self.get_message(i) for i in ids) if m]
 
     def set_message_status(self, msg_id: int, status: str) -> dict[str, Any] | None:

@@ -19,6 +19,22 @@ All notable changes to this project are documented here. The format follows
 - **Block number** on the alert puts the caller on the dashboard's block list. It works for 12 hours, and isn't offered
   for withheld or internal numbers, allowlisted ones, or any number a household member was verified from.
 
+### Fixed
+
+- AVA calls: an emergency ("someone's collapsed") now raises the `emergency` event for Home Assistant and flags the call,
+  as on calls answered here. The attendant hears an AVA caller only when a tool is used, so the event comes with the next
+  tool call, or else as the call ends.
+- "It's not an emergency" no longer counts as one, on any call. "It's not an emergency, but she collapsed" still does.
+- Deleting a person's voice also deletes the samples learnt from their calls. They were left in the database, and came
+  back into use if the person enrolled again. To clear samples left by an earlier delete, delete the voice once more.
+- An old recording that couldn't be deleted is tried again at each daily clean-up. Its call was removed from the log, so
+  the file was never looked at again. The call now stays, without its transcript, until the recording is gone.
+- What a caller adds to a message is no longer called saved when neither the messages file nor the database could keep
+  it: the caller hears that it couldn't be added.
+- Dates: the nightly review keeps its time when the clocks change (it ran an hour out, and twice when they went back);
+  new messages stay in order when the clocks go back; a calendar event that began on an earlier day is read out without
+  its start time; "the weekend" asked on a Sunday means that day, not the next weekend.
+
 ## [0.14.2] - 2026-12-23
 
 ### Fixed

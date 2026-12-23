@@ -100,7 +100,8 @@ All JSON. Times ISO 8601 with offset.
 - POST /api/v1/voice/enrol {"person"} -> the enrolment above: the person then dials the attendant from
         their own house phone (or any house phone, typing "code"); 400 for someone not in the directory or
         when the model isn't installed. DELETE /api/v1/voice/enrol cancels it.
-- DELETE /api/v1/voice/people/{person} -> {"ok"}: deletes the voiceprint and the PIN.
+- DELETE /api/v1/voice/people/{person} -> {"ok"}: deletes every voiceprint (house, outside and calls), the
+        samples learnt from their calls, and the PIN.
 - PUT  /api/v1/voice/people/{person}/pin {"pin": "4 to 6 digits" | null} -> {"ok"}; stored as
         PBKDF2-SHA256, never returned.
         Voiceprints are 512 numbers from a CAM++ speaker-embedding model (sherpa-onnx, CPU); audio is
@@ -178,6 +179,9 @@ event_type `nec_ai_attendant_call` (configurable: ha_event_type), data {"stage":
 "answered|transfer|message|emergency|ended", "call_id","caller","caller_name","mode","target"
 (the extension),"extension","target_name"; message adds "for_person","callback_number","message";
 emergency adds "said"; ended adds "outcome"}. No "transfer" is fired after the caller has hung up.
+On an AVA call, "emergency" is fired at the next tool call after the words. If no tool call showed them, one event
+comes from AVA's end-of-call report, before "ended", with "call_over": true (false when the call was put through to
+someone). "said" is empty on an AVA call when a PIN could be in the words: they hold digits, or a PIN was asked for.
 The `announce` tool fires stage "announce" with "call_id","mode","caller_name","message","where" (a room
 the caller named, or empty): an HA automation speaks "message" on the right speaker.
 
