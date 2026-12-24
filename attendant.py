@@ -1355,34 +1355,63 @@ REQUEST_WORDS = frozenset("turn switch set open close lock unlock start stop dim
                           "at in the my a and please now percent degrees can could would will you i want it".split())
 
 
-# The kinds of device a request is about, by its words. Only these are ever named back: a house phone that asked for a
-# light isn't told about the alarm, a lock or who is watching TV.
-ASKED_KINDS = [(re.compile(rf"\b(?:{words})\b"), kinds) for words, kinds in (
-    (r"lights?|lamps?|dim|brighten|brightness", {"light"}),
-    (r"plugs?|outlets?|sockets?|power ?points?|switches|switch(?= (?:on|off)$|$)", {"switch"}),
-    (r"fans?", {"fan"}),
-    (r"blinds?|curtains?|shades?|shutters?|awnings?|garage|gates?", {"cover"}),
-    (r"heat(?:er|ers|ing)?|air ?con\w*|aircon|ac|cooling|thermostats?|temperature|degrees", {"climate"}),
-    (r"hot water", {"water_heater"}), (r"humidifiers?", {"humidifier"}), (r"vacuums?", {"vacuum"}),
-    (r"valves?|sprinklers?|irrigation", {"valve"}), (r"scenes?|scripts?|activate", {"scene", "script"}),
-    (r"tvs?|televisions?|speakers?|music|radio|volume", {"media_player"}),
-    (r"lock|locks|unlock", {"lock"}), (r"alarms?|arm|disarm", {"alarm_control_panel"}))]
+# The only kinds of device ever named back, by the words for them.
+NAMED_KINDS = {
+    "light": "lights?|lamps?", "switch": "switch(?:es)?|plugs?|sockets?|outlets?|power points?", "fan": "fans?",
+    "cover": "blinds?|curtains?|shades?|shutters?|awnings?",
+    "climate": "heat|heating|heaters?|cooling|thermostats?|ac|aircon|air con|air condition(?:ers?|ing)"}
+# A garage door can be a cover or a switch as well: these never count as a blind or a plug.
+NOT_NAMED = re.compile(r"(?<!in)(?<!out)door|\bgates?\b|garage|\b(?:un)?lock|bolt|latch|alarm|siren", re.I)
+BLIND_CLASSES = ("awning", "blind", "curtain", "shade", "shutter")
+# A plain request for one thing: "(could you) turn off the kitchen lights (in the ...)".
+PLAIN_REQUEST = re.compile(
+    r"(?:(?:hey|hi|ok|okay|now|just|please|can|could|will|would|you|i|d|want|need|like|to) )*"
+    r"(?:turn|switch|set|open|close|start|stop|dim|brighten|run)(?: (?:on|off|up|down|back))* "
+    r"(.+?)(?: (?:upstairs|downstairs|outside|inside|now|today|tonight))*"
+    r"(?: (?:on|off|up|down|in|at|by|near|next|to|for|from|of|with|over|under|above|behind|beside)\b.*)?")
 CANT_CONFIRM = "I've passed that on, but I can't confirm what changed."
 # The house system's own answer that it didn't work.
-SAYS_FAILED = re.compile(r"\b(?:sorry|unfortunately|\w+n't|cannot|(?:can|could) not|unable|not (?:able|found)|failed"
-                         r"|there(?:'s| is| are) no|no (?:such|device|entity))\b", re.I)
+SAYS_FAILED = re.compile(r"\b(?:sorry|unfortunately|\w+n't|not|cannot|unable|fail(?:s|ed|ure)?|errors?|unavailable"
+                         r"|offline|unsuccessful|unreachable|timed out|went wrong|there(?:'s| is| are| was| were) no"
+                         r"|no (?:such|devices?|entity|entities|response|reply|answer|match(?:es|ing)?)"
+                         r"|(?:nothing|none|no \w+) (?:match\w*|found|happened|changed|responded))", re.I)
+
+
+def asked_kind(request: str) -> str:
+    """The one kind of device a request is about, or "" when that isn't certain. It is the last word of the thing
+    being acted on: "the garage lights" are lights, and "the light in the TV room" has nothing to do with a TV."""
+    text = re.sub(r"[\s,]*\bplease\b[\s,]*", " ", request.lower()).strip(" .!?")
+    if re.search(r"[,;:!?]|\.\s|\b(?:and|or|then|but|not|except|if|when)\b", text):  # not one plain thing
+        return ""
+    plain = PLAIN_REQUEST.fullmatch(" ".join(re.findall(r"[a-z]+", text)))
+    thing = plain[1] if plain else ""
+    kinds = [kind for kind, words in NAMED_KINDS.items() if re.search(rf"\b(?:{words})\b", thing)]
+    return kinds[0] if len(kinds) == 1 and re.search(rf"\b(?:{NAMED_KINDS[kinds[0]]})$", thing) else ""
+
+
+def may_be_named(e: dict[str, Any], kind: str, title: str) -> bool:
+    if e["entity_id"].split(".")[0] != kind:
+        return False
+    if kind not in ("cover", "switch"):
+        return True
+    about = f"{e['entity_id']} {title}".replace("_", " ")
+    looks = (e.get("attributes") or {}).get("device_class")
+    if NOT_NAMED.search(about) or looks in ("garage", "gate", "door"):
+        return False
+    # A cover that doesn't say what it is may be a garage door.
+    return kind == "switch" or looks in BLIND_CLASSES or (
+        not looks and re.search(rf"\b(?:{NAMED_KINDS['cover']})\b", about, re.I) is not None)
 
 
 def what_changed(request: str, before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -> str | None:
     """None when nothing changed. "" when one of the devices that changed has every word the request names ("the
-    kitchen lights"), so it is what was asked for. Else what to say instead of "done": the devices of the kind asked
-    for with a new state, or CANT_CONFIRM. Never that a request failed: the right device may go by another name, and
-    others report in all the time."""
+    kitchen lights"), so it is what was asked for. Else what to say instead of "done": the lights, switches, fans,
+    blinds or heating with a new state, if the request was plainly about that kind, or CANT_CONFIRM. Never that a
+    request failed: the right device may go by another name, and others report in all the time."""
     def names(text: str) -> set[str]:
         return {w.removesuffix("s") for w in re.findall(r"[a-z]+", text.lower())}
 
-    request = " ".join(re.findall(r"[a-z]+", request.lower()))
-    asked = names(" ".join(w for w in request.split() if w not in REQUEST_WORDS))
+    asked = names(" ".join(w for w in re.findall(r"[a-z]+", request.lower()) if w not in REQUEST_WORDS))
     changed = [e for e in after.values() if e.get("last_updated") != before.get(e["entity_id"], {}).get("last_updated")]
     if not changed:
         return None
@@ -1390,12 +1419,9 @@ def what_changed(request: str, before: dict[str, dict[str, Any]], after: dict[st
     title = {e["entity_id"]: str((e.get("attributes") or {}).get("friendly_name") or e["entity_id"]) for e in changed}
     if asked and any(asked <= names(f"{key.replace('_', ' ')} {name}") for key, name in title.items()):
         return ""
-    # "The garage lights" are lights, not a garage door.
-    request = re.sub(r"\b(?:the|my)(?: (?!and\b)\w+)* (?=(?:lights?|lamps?)\b)", "", request)
-    kinds = set().union(*(kinds for words, kinds in ASKED_KINDS if words.search(request)))
-    said = [title[e["entity_id"]] + ("" if e["entity_id"].startswith(("scene.", "script.")) or not e.get("state")
-                                     else f" is now {str(e['state']).replace('_', ' ')}")
-            for e in changed if e["entity_id"].split(".")[0] in kinds
+    kind = asked_kind(request)
+    said = [f"{title[e['entity_id']]} is now {str(e.get('state')).replace('_', ' ')}" for e in changed
+            if may_be_named(e, kind, title[e["entity_id"]])
             and e.get("state") != before.get(e["entity_id"], {}).get("state")]
     if not said:
         return CANT_CONFIRM

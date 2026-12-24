@@ -927,7 +927,7 @@ def test_which_weekend_is_meant_on_each_day(date, this, coming, following):
     ("dim the kitchen lights to 40 percent", {"light.kitchen": "on"}, "Done."),  # only its brightness changed
     ("turn off the Kitchen Lights", {"media_player.lounge": "idle"}, at.CANT_CONFIRM),  # not a light
     ("turn off the Kitchen Lights", {"media_player.kitchen": "idle"}, at.CANT_CONFIRM),
-    ("switch the kitchen speaker off", {"media_player.lounge": "idle"}, "What changed: Lounge Speaker is now idle."),
+    ("switch the kitchen speaker off", {"media_player.lounge": "idle"}, at.CANT_CONFIRM),
     # The right one under another name: never "nothing changed". One that only reported in isn't named.
     ("turn off the kitchen lamps", {"light.bench": "off", "climate.hall": "heat"}, "What changed: Bench is now off."),
     ("turn all the lights off", {"light.bench": "off", "light.kitchen": "off", "light.porch": "off",
@@ -941,12 +941,12 @@ def test_which_weekend_is_meant_on_each_day(date, this, coming, following):
     ("turn off the porch lamp", {"light.porch": "unavailable"}, at.CANT_CONFIRM),
     ("turn off the front light", {"light.porch": "unknown"}, at.CANT_CONFIRM),  # its very name, but not off either
     ("turn off the porch lamp", {"light.porch": "on"}, at.CANT_CONFIRM),  # only reported in
-    ("switch the burglar alarm on", {"alarm_control_panel.house": "armed_away"}, "What changed: House is now armed away."),
+    ("switch the burglar alarm on", {"alarm_control_panel.house": "armed_away"}, at.CANT_CONFIRM),
     ("turn off the TV room lights", {"media_player.lounge": "idle"}, at.CANT_CONFIRM),  # a room, not a TV
     ("set the aircon to cool mode", {"input_boolean.away": "on"}, at.CANT_CONFIRM),
-    ("lock the back door", {"lock.front": "locked"}, "What changed: Front is now locked."),
+    ("lock the back door", {"lock.front": "locked"}, at.CANT_CONFIRM),
     ("set the heating to 21 degrees", {"climate.hall": "heat"}, at.CANT_CONFIRM),
-    ("activate movie time", {"scene.film": "2026-12-23T10:00:00+00:00"}, "What changed: Film."),
+    ("activate movie time", {"scene.film": "2026-12-23T10:00:00+00:00"}, at.CANT_CONFIRM),
     ("turn off the Kitchen Lights", {}, None)])
 def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_path, monkeypatch, request_, changed,
                                                                            said):
@@ -978,11 +978,50 @@ def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_p
     monkeypatch.setattr(at.asyncio, "sleep", no_wait)
     info = at.CallInfo("u1", caller="103", mode="internal")
     for answer in ("Done.", "Which one do you mean?", "Sorry, I couldn't find a spare room light.",
-                   "I can’t do that.", "I was unable to turn that off.", "Device not found."):  # always passed on
+                   "I can’t do that.", "I was unable to turn that off.", "Device not found.",
+                   "The lamp has no response.", "The lamp is unavailable.", "That was not successful.",
+                   "There was an error.", "Nothing matched."):  # always passed on
         acted.clear()
         got = asyncio.run(app.ha_converse(info, request_))
         assert got["ok"] is (said is not None)
         assert got.get("result") == (said if answer == "Done." or said is None else answer)
+
+
+HOUSE = {  # everything in it changes at once, and none of it has a name that was asked for
+    "light.a": ("Bench", "on"), "switch.a": ("Coffee", "on"), "fan.a": ("Breeze", "on"), "climate.a": ("Hall", "heat"),
+    "cover.a": ("Bay Window", "closed", "blind"), "cover.b": ("Roller Blind", "open"), "cover.c": ("Bay 1", "open"),
+    "cover.d": ("Bay 2", "open", "garage"), "cover.e": ("Garage Shutter", "open", "shutter"),
+    "switch.b": ("Garage Door Relay", "on"), "switch.c": ("Front Gate", "on"), "switch.door_lock": ("Relay", "on"),
+    "switch.d": ("Alarm Siren", "on"), "lock.a": ("Front", "locked"), "alarm_control_panel.a": ("House", "armed_away"),
+    "person.a": ("Sam", "home"), "media_player.a": ("Projector", "playing"), "input_boolean.a": ("Holiday", "on"),
+    "scene.a": ("Film", "2026-12-23T10:00:00+00:00")}
+NAMED = {"light": "Bench is now on", "switch": "Coffee is now on", "fan": "Breeze is now on",
+         "climate": "Hall is now heat", "cover": "Bay Window is now closed and Roller Blind is now open"}
+
+
+@pytest.mark.parametrize("kind, requests", [
+    ("light", ["turn on the light in the TV room", "turn on garage lights", "dim the lamp in the garage",
+               "turn on the reading light by the lock", "set the lamp to 50 degrees", "Turn all the lights off, please.",
+               "could you please turn the lamp on the desk on", "turn on the downstairs lights",
+               "turn on the lights downstairs now", "I'd like you to switch off all the TV room lights"]),
+    ("switch", ["turn on the plug by the TV", "switch the power point off"]),
+    ("fan", ["turn on the garage fan", "start the fan in the lock room"]),
+    ("cover", ["open the garage blinds", "close all the curtains"]),
+    ("climate", ["turn up the heating", "set the air conditioner to 21.5 degrees", "turn the heat down"]),
+    ("", ["turn off the alarm clock", "open the roller door", "open the side garage door", "close the side gate", "unlock the lock",
+          "arm the alarm", "turn on the light show", "turn off the TV", "turn off the hall light switch", "turn on the fan light",
+          "turn off the TV and the light", "turn off the light, the TV", "turn off everything but the lamp",
+          "turn off the light. Lock the door", "don't turn off the light", "set a timer for the light", "turn it off",
+          "turn the power to the lights off", "activate the lights scene", "turn on away mode", "is the light on", "",
+          "tell Sam to turn on the light", "turn on the light if the alarm goes off", "set the temperature to 21"])])
+def test_only_the_plain_kind_of_device_asked_for_is_ever_named(kind, requests):
+    before = {e: {"entity_id": e, "state": "", "last_updated": "1"} for e in HOUSE}
+    after = {e: {"entity_id": e, "state": state, "last_updated": "2",
+                 "attributes": {"friendly_name": name, **({"device_class": looks[0]} if looks else {})}}
+             for e, (name, state, *looks) in HOUSE.items()}
+    want = f"What changed: {NAMED[kind]}." if kind else at.CANT_CONFIRM
+    got = {r: at.what_changed(r, before, after) for r in requests}
+    assert {r: said for r, said in got.items() if said != want} == {}
 
 
 # ---- the systemd service --------------------------------------------------------------------------------------------------
