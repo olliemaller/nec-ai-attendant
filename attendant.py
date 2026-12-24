@@ -5340,9 +5340,14 @@ class App:
             self.unfinished(info, {"kept": info.kept, **later})
 
     def unfinished(self, info: CallInfo, entry: dict[str, Any] | None = None) -> None:
-        """Remembers in the database that a kept message is still to be finished (entry), or that it now is."""
+        """Remembers in the database that a kept message is still to be finished (entry), or that it now is. When that
+        can't be written (a full disk), the message is announced a second time after a restart: better than never."""
         if info.kept and info.kept["id"] is not None:
-            now = self._store("unfinished", "get_state", "unfinished_messages")
+            try:
+                now = self.store.get_state("unfinished_messages")
+            except Exception as exc:  # noqa: BLE001 - writing now would lose the others
+                LOG.warning("call log unfinished failed: %s", type(exc).__name__)
+                return
             rest = [u for u in (now if isinstance(now, list) else []) if isinstance(u, dict)
                     and isinstance(u.get("kept"), dict) and u["kept"].get("id") != info.kept["id"]]
             self._store("unfinished", "set_state", "unfinished_messages", rest + ([entry] if entry else []))

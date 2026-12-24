@@ -509,6 +509,24 @@ def test_no_button_when_taps_cant_be_heard(tmp_path):
     assert "data" not in ha.sent[0][1] and not app.block_buttons
 
 
+def test_the_listener_waits_longer_each_time_home_assistant_is_away(tmp_path, monkeypatch):
+    app, naps = alert_app(tmp_path), []
+    app.block_buttons = {"ATT_BLOCK_x": (CALLER, [], float("inf"))}
+
+    def away():
+        raise ConnectionRefusedError
+
+    async def sleep(seconds):
+        naps.append(seconds)
+        if len(naps) == 8:
+            app.block_buttons.clear()
+
+    app._phone_taps = away
+    monkeypatch.setattr(at.asyncio, "sleep", sleep)
+    run(app._listen_for_blocks())
+    assert naps == [1, 2, 4, 8, 16, 30, 30, 30]
+
+
 def test_a_refused_token_delays_only_the_first_alert(tmp_path):
     app = alert_app(tmp_path, ha_timeout=0.5)
 
@@ -782,6 +800,20 @@ def test_unreadable_entries_never_stop_the_service_from_starting(tmp_path, monke
         skills.finish_messages()
     run(start())
     assert skills.app.store.get_state("unfinished_messages") == []
+
+
+def test_the_other_unfinished_messages_stay_when_the_list_cant_be_read(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    store, real = skills.app.store, skills.app.store.get_state
+    store.set_state("unfinished_messages", [{"kept": {"id": 5}}])
+
+    def broken(key):
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(store, "get_state", broken)
+    for entry in ({"kept": {"id": 99}}, None):
+        skills.app.unfinished(at.CallInfo("x", kept={"id": 99, "message": "x"}), entry)
+    assert real("unfinished_messages") == [{"kept": {"id": 5}}]
 
 
 def test_a_kept_message_is_announced_even_if_it_wouldnt_be_kept_today(tmp_path, monkeypatch):
