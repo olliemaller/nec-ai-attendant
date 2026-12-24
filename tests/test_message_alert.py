@@ -57,6 +57,11 @@ async def until(check):
     raise AssertionError("it never happened")
 
 
+async def no_button(*_):
+    """For tests without a fake Home Assistant: nothing may listen for taps at the default ha_url."""
+    return ""
+
+
 def alert_app(tmp_path, **cfg):
     app = make_voice_app(tmp_path, **{"approval_notify": PHONES, "message_alerts": "Sam", "ha_timeout": 1, **cfg})
     app.ha_token = "tok"
@@ -632,7 +637,7 @@ def test_a_message_survives_the_service_stopping_after_the_call(tmp_path, monkey
         await nap(0)
 
     nap = asyncio.sleep
-    app._notify_phones, app.ha_event = notify, ha_event
+    app._notify_phones, app.ha_event, app._block_button = notify, ha_event, no_button
     monkeypatch.setattr(app.brain, "_chat", chat)
     monkeypatch.setattr(app, "busy", lambda: int(stop == "waiting" and not stuck.is_set()))
     monkeypatch.setattr(at.asyncio, "sleep", no_wait)
@@ -690,7 +695,7 @@ def restart(tmp_path, monkeypatch, meanwhile, left=LEFT):
         return {"tool_calls": [{"function": {"name": "take_message", "arguments": json.dumps(
             {"for_person": "Alex", "caller_name": "Kim", "message": "The footy training moved to six."})}}]}
 
-    app._notify_phones = notify
+    app._notify_phones, app._block_button = notify, no_button
     monkeypatch.setattr(app.brain, "_chat", chat)
     monkeypatch.setattr(at.asyncio, "sleep", lambda s: nap(0))
     monkeypatch.setattr(app, "busy", lambda: 1)
