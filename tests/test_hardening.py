@@ -980,7 +980,8 @@ def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_p
     for answer in ("Done.", "Which one do you mean?", "Sorry, I couldn't find a spare room light.",
                    "I can’t do that.", "I was unable to turn that off.", "Device not found.",
                    "The lamp has no response.", "The lamp is unavailable.", "That was not successful.",
-                   "There was an error.", "Nothing matched."):  # always passed on
+                   "There was an error.", "Nothing matched.", "Unknown device.", "Invalid entity.",
+                   "I have no idea.", "I'm having trouble.", "It was refused.", "Permission denied.", "I could find no light."):  # always passed on
         acted.clear()
         got = asyncio.run(app.ha_converse(info, request_))
         assert got["ok"] is (said is not None)
@@ -988,11 +989,13 @@ def test_house_control_says_what_changed_when_it_may_not_be_what_was_asked(tmp_p
 
 
 HOUSE = {  # everything in it changes at once, and none of it has a name that was asked for
-    "light.a": ("Bench", "on"), "switch.a": ("Coffee", "on"), "fan.a": ("Breeze", "on"), "climate.a": ("Hall", "heat"),
+    "light.a": ("Bench", "on"), "switch.a": ("Coffee", "on", "outlet"), "fan.a": ("Breeze", "on"), "climate.a": ("Hall", "heat"),
     "cover.a": ("Bay Window", "closed", "blind"), "cover.b": ("Roller Blind", "open"), "cover.c": ("Bay 1", "open"),
     "cover.d": ("Bay 2", "open", "garage"), "cover.e": ("Garage Shutter", "open", "shutter"),
     "switch.b": ("Garage Door Relay", "on"), "switch.c": ("Front Gate", "on"), "switch.door_lock": ("Relay", "on"),
-    "switch.d": ("Alarm Siren", "on"), "lock.a": ("Front", "locked"), "alarm_control_panel.a": ("House", "armed_away"),
+    "switch.d": ("Alarm Siren", "on"), "switch.e": ("Front Entry Release", "on"), "switch.f": ("Sam Home", "on", "switch"),
+    "switch.g": ("Security System", "on", "outlet"), "cover.f": ("Main Roller Shutter", "open"),
+    "cover.g": ("Carport", "open", "shutter"), "cover.h": ("Driveway Roller Shutter", "open", "blind"), "lock.a": ("Front", "locked"), "alarm_control_panel.a": ("House", "armed_away"),
     "person.a": ("Sam", "home"), "media_player.a": ("Projector", "playing"), "input_boolean.a": ("Holiday", "on"),
     "scene.a": ("Film", "2026-12-23T10:00:00+00:00")}
 NAMED = {"light": "Bench is now on", "switch": "Coffee is now on", "fan": "Breeze is now on",
@@ -1008,7 +1011,7 @@ NAMED = {"light": "Bench is now on", "switch": "Coffee is now on", "fan": "Breez
     ("fan", ["turn on the garage fan", "start the fan in the lock room"]),
     ("cover", ["open the study blinds", "close all the curtains"]),
     ("climate", ["turn up the heating", "set the air conditioner to 21.5 degrees", "turn the heat down"]),
-    ("", ["turn off the alarm clock", "close the side garage shutter", "open the roller door", "open the side garage door", "close the side gate", "unlock the lock",
+    ("", ["turn off the alarm clock", "close the side garage shutter", "close the study shutters", "open the roller door", "open the side garage door", "close the side gate", "unlock the lock",
           "arm the alarm", "turn on the light show", "turn off the TV", "turn off the hall light switch", "turn on the fan light",
           "turn off the TV and the light", "turn off the light, the TV", "turn off everything but the lamp",
           "turn off the light. Lock the door", "don't turn off the light", "set a timer for the light", "turn it off",

@@ -26,9 +26,9 @@ All notable changes to this project are documented here. The format follows
 - A blocked AVA call no longer stays "live" in the call log, and shows why it was refused.
 - House control by phone no longer says "done" when only something else may have changed. If none of the devices that
   changed has the name that was asked for, it says what did change ("What changed: Bench is now off"). It names only
-  lights, switches, fans, blinds and heating or cooling, and only when the request was plainly about that one kind. Else
-  it says that it can't confirm what changed. Garage doors, gates, locks, alarms, people, media players and helper switches
-  are never named there. When the house system itself says that it didn't work, you hear that.
+  lights, fans, blinds, heating or cooling, and plugs that Home Assistant knows are outlets, and only when the request was
+  plainly about that one kind. Else it says that it can't confirm what changed. Other switches, shutters, garage doors,
+  gates, locks, alarms, people and media players are left out. When the house system itself says that it didn't work, you hear that.
 
 ### Changed
 

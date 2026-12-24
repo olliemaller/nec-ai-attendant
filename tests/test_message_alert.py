@@ -663,6 +663,7 @@ def test_a_message_survives_the_service_stopping_after_the_call(tmp_path, monkey
     async def finish():
         while app.bg:  # a task may start another
             await asyncio.gather(*app.bg)
+            await asyncio.sleep(0)  # a finished task leaves the set a moment later
 
     async def call():
         skills.route(CALLER, "70.1")
@@ -732,6 +733,7 @@ def restart(tmp_path, monkeypatch, meanwhile, left=LEFT):
         at.Skills(app, "tok").finish_messages()
         while app.bg:
             await asyncio.gather(*app.bg)
+            await asyncio.sleep(0)  # a finished task leaves the set a moment later
     run(start())
     run(start())
     return app, alerts

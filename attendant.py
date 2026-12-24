@@ -1358,11 +1358,12 @@ REQUEST_WORDS = frozenset("turn switch set open close lock unlock start stop dim
 # The only kinds of device ever named back, by the words for them.
 NAMED_KINDS = {
     "light": "lights?|lamps?", "switch": "switch(?:es)?|plugs?|sockets?|outlets?|power points?", "fan": "fans?",
-    "cover": "blinds?|curtains?|shades?|shutters?|awnings?",
+    "cover": "blinds?|curtains?|shades?|awnings?",
     "climate": "heat|heating|heaters?|cooling|thermostats?|ac|aircon|air con|air condition(?:ers?|ing)"}
-# A garage door can be a cover or a switch as well: these never count as a blind or a plug.
-NOT_NAMED = re.compile(r"(?<!in)(?<!out)door|\bgates?\b|garage|\b(?:un)?lock|bolt|latch|alarm|siren", re.I)
-BLIND_CLASSES = ("awning", "blind", "curtain", "shade", "shutter")
+# A garage door or a door release can be a cover or a switch as well: these never count as a blind or a plug.
+# A roller shutter is often the garage door.
+NOT_NAMED = re.compile(r"(?<!in)(?<!out)door|\bgates?\b|garage|\b(?:un)?lock|bolt|latch|alarm|siren|secur|shutter", re.I)
+BLIND_CLASSES = ("awning", "blind", "curtain", "shade")
 # A plain request for one thing: "(could you) turn off the kitchen lights (in the ...)".
 PLAIN_REQUEST = re.compile(
     r"(?:(?:hey|hi|ok|okay|now|just|please|can|could|will|would|you|i|d|want|need|like|to) )*"
@@ -1374,6 +1375,7 @@ CANT_CONFIRM = "I've passed that on, but I can't confirm what changed."
 SAYS_FAILED = re.compile(r"\b(?:sorry|unfortunately|\w+n't|not|cannot|unable|fail(?:s|ed|ure)?|errors?|unavailable"
                          r"|offline|unsuccessful|unreachable|timed out|went wrong|there(?:'s| is| are| was| were) no"
                          r"|no (?:such|devices?|entity|entities|response|reply|answer|match(?:es|ing)?)"
+                         r"|unknown (?:device|entity|area|command)|invalid|no idea|trouble|refused|denied|(?:find|found) no\b"
                          r"|(?:nothing|none|no \w+) (?:match\w*|found|happened|changed|responded))", re.I)
 
 
@@ -1388,7 +1390,7 @@ def asked_kind(request: str) -> str:
     kinds = [kind for kind, words in NAMED_KINDS.items() if re.search(rf"\b(?:{words})\b", thing)]
     if len(kinds) != 1 or not re.search(rf"\b(?:{NAMED_KINDS[kinds[0]]})$", thing):
         return ""
-    # "The garage shutter" may be the garage door.
+    # "The garage blind" may be the garage door.
     return "" if kinds[0] == "cover" and NOT_NAMED.search(thing) else kinds[0]
 
 
@@ -1401,8 +1403,10 @@ def may_be_named(e: dict[str, Any], kind: str, title: str) -> bool:
     looks = (e.get("attributes") or {}).get("device_class")
     if NOT_NAMED.search(about) or looks in ("garage", "gate", "door"):
         return False
-    # A cover that doesn't say what it is may be a garage door.
-    return kind == "switch" or looks in BLIND_CLASSES or (
+    # Any other switch or cover may be a door release, an alarm or a garage door, whatever its name.
+    if kind == "switch":
+        return looks == "outlet"
+    return looks in BLIND_CLASSES or (
         not looks and re.search(rf"\b(?:{NAMED_KINDS['cover']})\b", about, re.I) is not None)
 
 
