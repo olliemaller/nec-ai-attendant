@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
+### Added
+
+- Quiet hours can have other times at the weekend (`after_hours.weekend_start` and `weekend_end`; empty, as they are now,
+  means the same as on weekdays). `after_hours.away` makes it quiet hours all day until you turn it off. Callers aren't
+  told that you are away.
+- **A daily summary of refused callers** (`blocked_summary`, a time such as `"18:00"`, off by default): who was on the
+  block list, called too often, met a busy line or was cut off for abuse, with only the last 3 digits of each number. It
+  goes to the phone of the person in `message_alerts`, and not on a day without any.
+
+### Fixed
+
+- A message the AI didn't save during the call is now kept, in the caller's own words, as soon as the call ends. It
+  waited for the model, for up to 10 minutes, and a restart in that time lost it. What the model makes of it then takes
+  the place of those words: one message and one alert, also after a restart. A stop in the seconds between saving it and alerting
+  still loses the alert, not the message.
+- AVA calls: the greeting can now say that calls may be recorded only while they are. `/ava/briefing` returns the
+  sentence as `recording_notice`, for `{recording_notice}` in the Agent's greeting in place of a fixed sentence there.
+- A blocked AVA call no longer stays "live" in the call log, and shows why it was refused.
+- House control by phone no longer says "done" when only something else may have changed. If none of the devices that
+  changed has the name that was asked for, it says what did change ("What changed: Bench is now off"). It names only
+  lights, fans, blinds, heating or cooling, and plugs that Home Assistant knows are outlets, and only when the request was
+  plainly about that one kind. Else it says that it can't confirm what changed. Other switches, shutters, garage doors,
+  gates, locks, alarms, people and media players are left out. When the house system itself says that it didn't work, you hear that.
+
+### Changed
+
+- The systemd service has more sandboxing: no capabilities, its own `/tmp`, no access to home folders, and only the
+  network families it uses. New files are no longer readable by every user. If your config names a file under `/home` or
+  `/root`, move it, or set `ProtectHome=no` in a drop-in.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added

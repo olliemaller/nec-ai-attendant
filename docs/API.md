@@ -26,7 +26,8 @@ All JSON. Times ISO 8601 with offset.
         else in the list is ignored; returns the cleaned, sorted list)
 - GET  /api/settings -> {"answering_outside","voice","barge_rms","barge_echo_factor",
         "max_call_seconds","record_calls","after_hours_enabled":bool,"after_hours_start":"HH:MM",
-        "after_hours_end":"HH:MM"}; PUT /api/settings (same keys, partial). 400 {"error"} for an
+        "after_hours_end":"HH:MM","after_hours_weekend_start":"HH:MM"|"" (as on weekdays),
+        "after_hours_weekend_end":"HH:MM"|"","away":bool (after hours all day)}; PUT /api/settings (same keys, partial). 400 {"error"} for an
         unknown key, a bad value, or a voice the engine doesn't have (the error lists the voices it has);
         nothing is saved or applied when a PUT is refused.
 - GET  /api/v1/learning/callers -> [{"number","name","note","calls","first_seen","last_seen","edited":0|1}]
@@ -133,7 +134,9 @@ All JSON. Times ISO 8601 with offset.
         0.12.1+: voice_two_factor (a list from "house", "messages", "who_is_home"), voice_challenge_rounds (1 to 3),
         voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
         a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s);
-        message_alerts (text, a person in approval_notify or "" = off, the default; see "Message alerts").
+        message_alerts (text, a person in approval_notify or "" = off, the default; see "Message alerts");
+        blocked_summary ("HH:MM", or "" = off, the default): the time of the daily summary of refused calls, sent
+        to the person in message_alerts, so it needs one.
         A PUT that changes
         any of these or another voice ID setting (voice_threshold, voice_margin, voice_max_fails, voice_answer_within,
         pin_spoken), other_homes, llm_url or directory logs security event "settings_changed" with the setting names as its action (never the values).

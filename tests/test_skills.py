@@ -1092,6 +1092,20 @@ def test_route_refuses_parameters_smuggled_in_the_caller_id(tmp_path, monkeypatc
     assert not any(f.startswith("handoff:") for f in skills.calls["33.2"].flags)  # refused
 
 
+@pytest.mark.parametrize("on, notice", [(True, "Calls may be recorded."), (False, "")])
+def test_the_recording_notice_for_avas_greeting_follows_the_switch(tmp_path, monkeypatch, on, notice):
+    skills, _ = skills_for(tmp_path, monkeypatch, record_calls=on)
+    skills.route("0400000000", "80.1", switches=True)
+    skills.route("0400000000", "80.2")  # a dialplan that never records
+    skills.route("103", "80.3", mode="internal", switches=True)
+
+    async def ask(uid):
+        async with TestClient(TestServer(skills.web_app()), headers={"Authorization": f"Bearer {TOKEN}"}) as client:
+            return (await (await client.get(f"/ava/briefing?uid={uid}:a")).json())["recording_notice"]
+
+    assert [run(ask(uid)) for uid in ("80.1", "80.2", "80.3", "80.9")] == [notice, "", "", ""]
+
+
 def test_the_answering_and_recording_switches_reach_the_dialplan(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     app, cfg = skills.app, skills.cfg

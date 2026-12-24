@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 import pytest
@@ -54,6 +55,11 @@ async def until(check):
             return
         await asyncio.sleep(0.01)
     raise AssertionError("it never happened")
+
+
+async def no_button(*_):
+    """For tests without a fake Home Assistant: nothing may listen for taps at the default ha_url."""
+    return ""
 
 
 def alert_app(tmp_path, **cfg):
@@ -503,6 +509,24 @@ def test_no_button_when_taps_cant_be_heard(tmp_path):
     assert "data" not in ha.sent[0][1] and not app.block_buttons
 
 
+def test_the_listener_waits_longer_each_time_home_assistant_is_away(tmp_path, monkeypatch):
+    app, naps = alert_app(tmp_path), []
+    app.block_buttons = {"ATT_BLOCK_x": (CALLER, [], float("inf"))}
+
+    def away():
+        raise ConnectionRefusedError
+
+    async def sleep(seconds):
+        naps.append(seconds)
+        if len(naps) == 8:
+            app.block_buttons.clear()
+
+    app._phone_taps = away
+    monkeypatch.setattr(at.asyncio, "sleep", sleep)
+    run(app._listen_for_blocks())
+    assert naps == [1, 2, 4, 8, 16, 30, 30, 30]
+
+
 def test_a_refused_token_delays_only_the_first_alert(tmp_path):
     app = alert_app(tmp_path, ha_timeout=0.5)
 
@@ -597,3 +621,310 @@ def test_removing_someone_with_a_phone_from_the_directory(tmp_path):
     again.apply_settings(check_settings({"approval_notify": {**PHONES, "Kim": "mobile_app_kims_phone"}}))
     with pytest.raises(ValueError, match="Robin isn't a person in the directory"):
         again.apply_settings(check_settings({"approval_notify": {**PHONES, "Robin": "mobile_app_robins_phone"}}))
+
+
+# ---- the service stopping while a message from the transcript is still waiting -----------------------------------
+LEFT = [{"role": "user", "content": "It's Kim. Can I leave a message for Alex?"},
+        {"role": "user", "content": "Please tell him the footy training moved to six."}]
+
+
+@pytest.mark.parametrize("model_works", [True, False])
+@pytest.mark.parametrize("stop", ["", "waiting", "with the model"])
+def test_a_message_survives_the_service_stopping_after_the_call(tmp_path, monkeypatch, stop, model_works):
+    skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts="Sam",
+                           messages_file=str(tmp_path / "messages.jsonl"))
+    app, alerts, events = skills.app, [], []
+    app.ha_token, stuck = "tok", asyncio.Event()
+
+    async def notify(phones, payload):
+        alerts.append((phones, payload["message"]))
+        return True
+
+    async def ha_event(info, stage, **extra):
+        events.append(stage)
+
+    async def chat(*args, **kw):
+        if stop == "with the model" and not stuck.is_set():
+            await stuck.wait()
+        if not model_works:
+            raise RuntimeError("no model")
+        return {"tool_calls": [{"function": {"name": "take_message", "arguments": json.dumps(
+            {"for_person": "Alex", "caller_name": "Kim", "message": "The footy training moved to six."})}}]}
+
+    async def no_wait(_):
+        await nap(0)
+
+    nap = asyncio.sleep
+    app._notify_phones, app.ha_event, app._block_button = notify, ha_event, no_button
+    monkeypatch.setattr(app.brain, "_chat", chat)
+    monkeypatch.setattr(app, "busy", lambda: int(stop == "waiting" and not stuck.is_set()))
+    monkeypatch.setattr(at.asyncio, "sleep", no_wait)
+
+    async def finish():
+        while app.bg:  # a task may start another
+            await asyncio.gather(*app.bg)
+            await asyncio.sleep(0)  # a finished task leaves the set a moment later
+
+    async def call():
+        skills.route(CALLER, "70.1")
+        await skills.call_ended({"call_id": "70.1", "caller_number": CALLER, "outcome": "caller_hangup",
+                                 "transcript": LEFT})
+        assert ["moved to six" in m["message"] for m in app.store.list_messages()] == [True]  # before anything else
+        if stop == "with the model":
+            for _ in range(20):
+                await nap(0)
+        if stop:  # run() cancels what is left, as a stop does
+            return
+        await finish()
+
+    run(call())
+    if stop:
+        assert alerts == [] and "message" not in events
+        stuck.set()
+
+    async def start_again():
+        again = at.Skills(app, "tok")
+        again.finish_messages()
+        await finish()
+        again.finish_messages()  # and once more: there is nothing left to do
+        await finish()
+
+    run(start_again())
+    [kept] = app.store.list_messages()
+    assert (kept["caller_name"], kept["for_person"]) == (("Kim", "Alex") if model_works else ("", ""))
+    assert kept["message"].startswith("(Not confirmed") is not model_works and kept["call_id"] == "70.1"
+    assert len(alerts) == 1 and events.count("message") == 1 and "***000" in alerts[0][1]
+    call_ = app.store.get_call("70.1")
+    assert call_["outcome"] == "message" and call_["status"] == "done"
+    lines = [json.loads(line) for line in (tmp_path / "messages.jsonl").read_text().splitlines()]
+    assert [bool(line.get("updates_earlier")) for line in lines] == ([False, True] if model_works else [False])
+
+
+def restart(tmp_path, monkeypatch, meanwhile, left=LEFT):
+    """A call whose message is kept but not finished, then meanwhile(skills), then two restarts: (app, alerts)."""
+    skills, _ = skills_for(tmp_path, monkeypatch, approval_notify=PHONES, message_alerts="Sam")
+    app, alerts, nap = skills.app, [], asyncio.sleep
+    app.ha_token = "tok"
+
+    async def notify(phones, payload):
+        alerts.append(payload["message"])
+        return True
+
+    async def chat(*args, **kw):
+        return {"tool_calls": [{"function": {"name": "take_message", "arguments": json.dumps(
+            {"for_person": "Alex", "caller_name": "Kim", "message": "The footy training moved to six."})}}]}
+
+    app._notify_phones, app._block_button = notify, no_button
+    monkeypatch.setattr(app.brain, "_chat", chat)
+    monkeypatch.setattr(at.asyncio, "sleep", lambda s: nap(0))
+    monkeypatch.setattr(app, "busy", lambda: 1)
+
+    async def call():
+        skills.route(CALLER, "71.1")
+        if left is not LEFT:
+            skills.calls["71.1"].agent = skills._message_agent()
+        await skills.call_ended({"call_id": "71.1", "caller_number": CALLER, "transcript": left})
+    run(call())
+    assert len(app.store.get_state("unfinished_messages")) == 1 and alerts == []
+    meanwhile(skills)
+    monkeypatch.setattr(app, "busy", lambda: 0)
+
+    async def start():
+        at.Skills(app, "tok").finish_messages()
+        while app.bg:
+            await asyncio.gather(*app.bg)
+            await asyncio.sleep(0)  # a finished task leaves the set a moment later
+    run(start())
+    run(start())
+    return app, alerts
+
+
+def test_a_kept_message_that_was_dealt_with_or_is_gone_is_left_alone(tmp_path, monkeypatch):
+    def read(skills):
+        skills.app.store.set_message_status(skills.app.store.list_messages()[0]["id"], "done")
+
+    app, alerts = restart(tmp_path, monkeypatch, read)
+    [kept] = app.store.list_messages("done")
+    assert kept["message"].startswith("(Not confirmed") and alerts == []
+    assert app.store.get_state("unfinished_messages") == []
+
+
+@pytest.mark.parametrize("call_id, text", [(None, "someone else's"), ("71.1", "their second"), (None, None)])
+def test_a_kept_message_never_lands_on_another_one(tmp_path, monkeypatch, call_id, text):
+    def replace(skills):  # SQLite gives a deleted row's id to the next one
+        store = skills.app.store
+        [old] = store.list_messages()
+        store.db.execute("DELETE FROM messages")
+        assert store.message(call_id, {"message": text or old["message"], "caller_name": "Robin"}) == old["id"]
+
+    app, alerts = restart(tmp_path, monkeypatch, replace)
+    [other] = app.store.list_messages()
+    assert other["caller_name"] == "Robin" and alerts == [] and app.store.get_state("unfinished_messages") == []
+
+
+def test_a_message_read_while_the_model_works_on_it_is_left_alone_too(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    app, info = skills.app, at.CallInfo("71.2", caller=CALLER, call_id="71.2")
+    app.call_started(info)
+    app.keep_words(info, "their words")
+    app.store.set_message_status(info.kept["id"], "done")
+    sent = []
+    app.alert_message = lambda *a: sent.append(a)
+
+    async def save():
+        await app.save_message(info, {"message": "better words", "caller_name": "Kim"})
+    run(save())
+    assert app.store.list_messages("done")[0]["message"] == "their words" and sent == []
+
+
+BAD = [{"kept": {"id": 1}}, {"kept": {"id": 1, "message": "secret"}, "call": {"uuid": "a", "newer": 1}, "history": [],
+                             "ended": 0}, "secret", None,
+       {"kept": {"id": 1, "message": "secret"}, "call": {"uuid": "a", "flags": None}, "history": [], "ended": 0}]
+
+
+def test_unreadable_entries_are_dropped_and_the_others_finished(tmp_path, monkeypatch, caplog):
+    def spoil(skills):
+        store = skills.app.store
+        store.set_state("unfinished_messages", BAD + store.get_state("unfinished_messages"))
+        skills.app.unfinished(at.CallInfo("x", kept={"id": 99, "message": "x"}))  # nor do they trip up a call ending
+
+    app, alerts = restart(tmp_path, monkeypatch, spoil)
+    assert app.store.list_messages()[0]["caller_name"] == "Kim" and len(alerts) == 1
+    assert app.store.get_state("unfinished_messages") == [] and "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("junk", ["text", 5, {"a": 1}, BAD])
+def test_unreadable_entries_never_stop_the_service_from_starting(tmp_path, monkeypatch, junk):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    skills.app.store.set_state("unfinished_messages", junk)
+
+    async def start():
+        skills.finish_messages()
+    run(start())
+    assert skills.app.store.get_state("unfinished_messages") == []
+
+
+def test_the_other_unfinished_messages_stay_when_the_list_cant_be_read(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    store, real = skills.app.store, skills.app.store.get_state
+    store.set_state("unfinished_messages", [{"kept": {"id": 5}}])
+
+    def broken(key):
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(store, "get_state", broken)
+    for entry in ({"kept": {"id": 99}}, None):
+        skills.app.unfinished(at.CallInfo("x", kept={"id": 99, "message": "x"}), entry)
+    assert real("unfinished_messages") == [{"kept": {"id": 5}}]
+
+
+def test_a_kept_message_is_announced_even_if_it_wouldnt_be_kept_today(tmp_path, monkeypatch):
+    def rename(skills):
+        skills.cfg["ava_agents"] = {"message_only": "renamed"}
+
+    app, alerts = restart(tmp_path, monkeypatch, rename, left=[
+        {"role": "user", "content": "this is Kim here and the footy boots are ready at the club"}])
+    assert len(alerts) == 1 and len(app.store.list_messages()) == 1
+    assert app.store.get_state("unfinished_messages") == []
+
+
+def test_a_message_waiting_for_the_model_is_kept_even_without_the_database(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch, messages_file=str(tmp_path / "messages.jsonl"))
+    skills.app.store = None
+    info = at.CallInfo("70.2", caller=CALLER, call_id="70.2")
+    skills.keep_words(info, [{"role": "caller", "text": t["content"]} for t in LEFT], 0.0)
+    assert "moved to six" in (tmp_path / "messages.jsonl").read_text()
+
+
+# ---- the daily summary of refused callers ----------------------------------------------------------------------
+def refused_calls(tmp_path, monkeypatch, **over):
+    """An app whose AVA skills have refused 0400000001 twice (blocked) and a withheld number once (too many)."""
+    skills, _ = skills_for(tmp_path, monkeypatch, **{
+        "approval_notify": PHONES, "message_alerts": "Sam", "blocked_summary": "18:00", "max_calls_per_hour": 1, **over})
+    app, sent = skills.app, []
+    app.ha_token = "tok"
+    app.store.set_numbers("block", ["0400000001"])
+    for uid, number in (("90.1", "0400000001"), ("90.2", "0400000001"), ("90.3", ""), ("90.4", ""),
+                        ("90.5", "0400000002")):
+        skills.route(number, uid)
+
+    async def notify(phones, payload):
+        sent.append((phones, payload))
+        return app.ha_token == "tok"
+
+    app._notify_phones = notify
+    return app, sent
+
+
+def test_the_summary_lists_refused_callers_once_with_three_digits(tmp_path, monkeypatch):
+    app, sent = refused_calls(tmp_path, monkeypatch)
+    call = app.store.get_call("90.1")
+    assert (call["status"], call["outcome"], call["flags"]) == ("done", "hangup", ["blocked:blocklist"])
+    app.ha_token = "refused"
+    run(app.send_blocked_summary())  # it didn't get through: the next one has them still
+    app.ha_token = "tok"
+    run(app.send_blocked_summary())
+    phones, payload = sent[-1]
+    assert phones == ["mobile_app_sams_phone"] and payload == {
+        "title": "3 calls refused", "message": "***001: 2 calls, on the block list\nwithheld number: too many calls"}
+    run(app.send_blocked_summary())  # nothing new
+    assert len(sent) == 2 and "0400" not in str(sent)
+
+
+def test_a_call_cut_off_after_the_summary_is_in_the_next_and_none_is_there_twice(tmp_path, monkeypatch):
+    app, sent = refused_calls(tmp_path, monkeypatch)
+    app.store.call_started("93.1", "0400000300", "outside", False)
+    run(app.send_blocked_summary())
+    app.store.call_ended("93.1", "hangup", flags=["refused_strikes"])
+    app.store.call_ended("90.1", "hangup", flags=["blocked:blocklist"])  # its report came after all
+    run(app.send_blocked_summary())
+    run(app.send_blocked_summary())
+    assert [p["message"] for _, p in sent[1:]] == ["***300: ended for abuse"]
+
+
+def test_a_caller_cut_off_for_abuse_is_in_the_summary_and_a_long_list_is_cut_short(tmp_path, monkeypatch):
+    app, sent = refused_calls(tmp_path, monkeypatch)
+    for n in range(7):
+        app.store.call_started(f"91.{n}", f"040000010{n}", "outside", False)
+        app.store.call_ended(f"91.{n}", "hangup", flags=["abuse", "refused_strikes"])
+    app.store.call_started("92.1", "0400000200", "outside", False)
+    app.store.call_ended("92.1", "hangup", flags=["house_refused", "voice_failed"])  # refused something, not cut off
+    run(app.send_blocked_summary())
+    lines = sent[0][1]["message"].splitlines()
+    assert sent[0][1]["title"] == "10 calls refused" and lines[0] == "***001: 2 calls, on the block list"
+    assert "***102: ended for abuse" in lines and lines[-1] == "and 4 more on the dashboard" and len(lines) == 6
+
+
+@pytest.mark.parametrize("when, sends", [("18:00", True), ("18:01", False), ("", False)])
+def test_the_summary_goes_out_at_its_time_and_is_off_by_default(tmp_path, monkeypatch, when, sends):
+    assert at.DEFAULTS["blocked_summary"] == ""
+    app, sent = refused_calls(tmp_path, monkeypatch, blocked_summary=when)
+
+    class Clock(at.dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 23, 18, 0, 30, tzinfo=tz)
+
+    naps, nap = [], asyncio.sleep
+
+    async def sleep(seconds):
+        naps.append(seconds)
+        if len(naps) > 3:
+            app.store = None  # stops it
+        await nap(0)
+
+    monkeypatch.setattr(at.dt, "datetime", Clock)
+    monkeypatch.setattr(at.asyncio, "sleep", sleep)
+    run(app.blocked_summaries())
+    assert len(sent) == sends
+
+
+def test_the_summary_time_is_checked():
+    from attendant_store import check_settings
+
+    assert check_settings({"blocked_summary": ""}) and check_settings({"blocked_summary": "18:00"})
+    with pytest.raises(ValueError):
+        check_settings({"blocked_summary": "6pm"})
+    cfg = at.load_config(None)
+    cfg["blocked_summary"] = "6pm"
+    assert any("blocked_summary" in p for p in at.config_problems(cfg))

@@ -162,6 +162,8 @@ DEFAULTS: dict[str, Any] = {
     # A notification on the approval_notify phones when a caller leaves a message: the phone of the person it's for,
     # or of the person named here when it's for anyone, a room or someone without a phone there. "" = off.
     "message_alerts": "",
+    # When to send that person a daily list of the calls that were refused or cut off, such as "18:00". "" = off.
+    "blocked_summary": "",
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -224,7 +226,10 @@ DEFAULTS: dict[str, Any] = {
     "record_calls": False,  # on: the dialplan records outside calls and the greeting says so
     "recording_notice": "Calls may be recorded.",  # spoken in the outside greeting while recording is on
     # ---- after hours: outside callers can only leave a message (allowlisted callers can still be put through) ----
-    "after_hours": {"enabled": True, "start": "22:00", "end": "07:00"},  # household time zone; may cross midnight
+    # Household time zone; may cross midnight. weekend_*: other times for Saturdays and Sundays ("" = the same).
+    # away: all day, every day, whatever the rest says.
+    "after_hours": {"enabled": True, "start": "22:00", "end": "07:00", "weekend_start": "", "weekend_end": "",
+                    "away": False},
     "after_hours_greeting": "Hi there, you've reached {household}. It's after hours, so I can take a message and "
                             "pass it on first thing. Who's the message for?",
     # ---- tones aren't speech: ring, busy and dial tones never count as the caller talking ----
@@ -410,18 +415,28 @@ class ToneDetector:
         return False
 
 
-def after_hours_now(cfg: Config, when: dt.datetime | None = None) -> bool:
-    """True inside the after-hours window (household time zone). The window may run past midnight."""
+def quiet_hours(cfg: Config, day: dt.datetime) -> tuple[str, str]:
+    """That day's (start, end): its own evening and its own morning, so a Friday night ends when a Saturday does."""
     ah = cfg.get("after_hours") or {}
+    weekend = day.weekday() >= 5
+    return (str(weekend and ah.get("weekend_start") or ah.get("start", "22:00")),
+            str(weekend and ah.get("weekend_end") or ah.get("end", "07:00")))
+
+
+def after_hours_now(cfg: Config, when: dt.datetime | None = None) -> bool:
+    """True while away, or inside the after-hours window (household time zone). The window may run past midnight."""
+    ah = cfg.get("after_hours") or {}
+    if ah.get("away"):
+        return True
     if not ah.get("enabled"):
         return False
+    when = when or dt.datetime.now(ZoneInfo(cfg.timezone))
     try:
-        start = dt.time.fromisoformat(str(ah.get("start", "22:00")))
-        end = dt.time.fromisoformat(str(ah.get("end", "07:00")))
+        start, end = (dt.time.fromisoformat(t) for t in quiet_hours(cfg, when))
     except ValueError:
         LOG.warning("after_hours start/end must be HH:MM: after-hours mode is off")
         return False
-    now = (when or dt.datetime.now(ZoneInfo(cfg.timezone))).time().replace(tzinfo=None)
+    now = when.time().replace(tzinfo=None)
     if start == end:
         return False
     return start <= now < end if start < end else (now >= start or now < end)
@@ -489,9 +504,13 @@ def config_problems(cfg: Config) -> list[str]:
     if not isinstance(ah, dict):
         problems.append("after_hours must be an object with enabled, start and end")
     else:
-        for key in ("start", "end"):
-            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(ah.get(key, ""))):
+        for key in ("start", "end", "weekend_start", "weekend_end"):
+            value = ah.get(key, "")
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(value)) and not (
+                    key.startswith("weekend") and value == ""):
                 problems.append(f"after_hours.{key} must be a 24-hour time such as 22:00")
+        if not isinstance(ah.get("away", False), bool):
+            problems.append("after_hours.away must be true or false")
     for key, allowed in (("unknown_caller_policy", ("screen", "message_only")),
                          ("withheld_policy", ("screen", "message_only"))):
         if cfg.get(key) not in allowed:
@@ -508,6 +527,8 @@ def config_problems(cfg: Config) -> list[str]:
             problems.append(f"{key} must be a number, 0 or more")
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.get("review_time", "03:30"))):
         problems.append("review_time must be a 24-hour time such as 03:30")
+    if not re.fullmatch(r"(([01]\d|2[0-3]):[0-5]\d)?", str(cfg.get("blocked_summary", ""))):
+        problems.append('blocked_summary must be a 24-hour time such as 18:00, or "" for off')
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
         problems.append("vad_aggressiveness must be 0, 1, 2 or 3")
     for key in ("blocklist", "allowed_peers", "blocked_words", "lookup_calendars", "lookup_entities",
@@ -732,6 +753,7 @@ class CallInfo:
     enrol_only: bool = False  # came in on the voice set-up line (AVA's "voice setup" transfer): enrol or hang up
     voice_person: str = ""  # outside call: the household member the voice check confirmed
     checked: bool = False  # a voice check was started: what was said may hold check words, so no alert quotes it
+    kept: dict[str, Any] | None = None  # {"id", "message"}: their own words, kept as the call ended (keep_words)
     after_call: bool = False  # its message was put together from the transcript afterwards: no alert quotes it either
     pin_ok: bool = False  # ... and they also gave their PIN (needed for house control)
     pin_asked: bool = False  # on an AVA call: from here on their words may hold a PIN
@@ -1328,6 +1350,91 @@ def house_info(states: list[dict[str, Any]], wanted: list[Any]) -> str:
     return " ".join(said) or "There's no house information set up."
 
 
+# What a house request says besides the device's own words.
+REQUEST_WORDS = frozenset("turn switch set open close lock unlock start stop dim brighten activate run on off up down to "
+                          "at in the my a and please now percent degrees can could would will you i want it".split())
+
+
+# The only kinds of device ever named back, by the words for them.
+NAMED_KINDS = {
+    "light": "lights?|lamps?", "switch": "switch(?:es)?|plugs?|sockets?|outlets?|power points?", "fan": "fans?",
+    "cover": "blinds?|curtains?|shades?|awnings?",
+    "climate": "heat|heating|heaters?|cooling|thermostats?|ac|aircon|air con|air condition(?:ers?|ing)"}
+# A garage door or a door release can be a cover or a switch as well: these never count as a blind or a plug.
+# A roller shutter is often the garage door.
+NOT_NAMED = re.compile(r"(?<!in)(?<!out)door|\bgates?\b|garage|\b(?:un)?lock|bolt|latch|alarm|siren|secur|shutter", re.I)
+BLIND_CLASSES = ("awning", "blind", "curtain", "shade")
+# A plain request for one thing: "(could you) turn off the kitchen lights (in the ...)".
+PLAIN_REQUEST = re.compile(
+    r"(?:(?:hey|hi|ok|okay|now|just|please|can|could|will|would|you|i|d|want|need|like|to) )*"
+    r"(?:turn|switch|set|open|close|start|stop|dim|brighten|run)(?: (?:on|off|up|down|back))* "
+    r"(.+?)(?: (?:upstairs|downstairs|outside|inside|now|today|tonight))*"
+    r"(?: (?:on|off|up|down|in|at|by|near|next|to|for|from|of|with|over|under|above|behind|beside)\b.*)?")
+CANT_CONFIRM = "I've passed that on, but I can't confirm what changed."
+# The house system's own answer that it didn't work.
+SAYS_FAILED = re.compile(r"\b(?:sorry|unfortunately|\w+n't|not|cannot|unable|fail(?:s|ed|ure)?|errors?|unavailable"
+                         r"|offline|unsuccessful|unreachable|timed out|went wrong|there(?:'s| is| are| was| were) no"
+                         r"|no (?:such|devices?|entity|entities|response|reply|answer|match(?:es|ing)?)"
+                         r"|unknown (?:device|entity|area|command)|invalid|no idea|trouble|refused|denied|(?:find|found) no\b"
+                         r"|(?:nothing|none|no \w+) (?:match\w*|found|happened|changed|responded))", re.I)
+
+
+def asked_kind(request: str) -> str:
+    """The one kind of device a request is about, or "" when that isn't certain. It is the last word of the thing
+    being acted on: "the garage lights" are lights, and "the light in the TV room" has nothing to do with a TV."""
+    text = re.sub(r"[\s,]*\bplease\b[\s,]*", " ", request.lower()).strip(" .!?")
+    if re.search(r"[,;:!?]|\.\s|\b(?:and|or|then|but|not|except|if|when)\b", text):  # not one plain thing
+        return ""
+    plain = PLAIN_REQUEST.fullmatch(" ".join(re.findall(r"[a-z]+", text)))
+    thing = plain[1] if plain else ""
+    kinds = [kind for kind, words in NAMED_KINDS.items() if re.search(rf"\b(?:{words})\b", thing)]
+    if len(kinds) != 1 or not re.search(rf"\b(?:{NAMED_KINDS[kinds[0]]})$", thing):
+        return ""
+    # "The garage blind" may be the garage door.
+    return "" if kinds[0] == "cover" and NOT_NAMED.search(thing) else kinds[0]
+
+
+def may_be_named(e: dict[str, Any], kind: str, title: str) -> bool:
+    if e["entity_id"].split(".")[0] != kind:
+        return False
+    if kind not in ("cover", "switch"):
+        return True
+    about = f"{e['entity_id']} {title}".replace("_", " ")
+    looks = (e.get("attributes") or {}).get("device_class")
+    if NOT_NAMED.search(about) or looks in ("garage", "gate", "door"):
+        return False
+    # Any other switch or cover may be a door release, an alarm or a garage door, whatever its name.
+    if kind == "switch":
+        return looks == "outlet"
+    return looks in BLIND_CLASSES or (
+        not looks and re.search(rf"\b(?:{NAMED_KINDS['cover']})\b", about, re.I) is not None)
+
+
+def what_changed(request: str, before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -> str | None:
+    """None when nothing changed. "" when one of the devices that changed has every word the request names ("the
+    kitchen lights"), so it is what was asked for. Else what to say instead of "done": the lights, switches, fans,
+    blinds or heating with a new state, if the request was plainly about that kind, or CANT_CONFIRM. Never that a
+    request failed: the right device may go by another name, and others report in all the time."""
+    def names(text: str) -> set[str]:
+        return {w.removesuffix("s") for w in re.findall(r"[a-z]+", text.lower())}
+
+    asked = names(" ".join(w for w in re.findall(r"[a-z]+", request.lower()) if w not in REQUEST_WORDS))
+    changed = [e for e in after.values() if e.get("last_updated") != before.get(e["entity_id"], {}).get("last_updated")]
+    if not changed:
+        return None
+    changed = [e for e in changed if e.get("state") not in ("unavailable", "unknown")]
+    title = {e["entity_id"]: str((e.get("attributes") or {}).get("friendly_name") or e["entity_id"]) for e in changed}
+    if asked and any(asked <= names(f"{key.replace('_', ' ')} {name}") for key, name in title.items()):
+        return ""
+    kind = asked_kind(request)
+    said = [f"{title[e['entity_id']]} is now {str(e.get('state')).replace('_', ' ')}" for e in changed
+            if may_be_named(e, kind, title[e["entity_id"]])
+            and e.get("state") != before.get(e["entity_id"], {}).get("state")]
+    if not said:
+        return CANT_CONFIRM
+    return f"What changed: {and_list(said if len(said) < 4 else [*said[:3], f'{len(said) - 3} more'])}."
+
+
 def and_list(items: list[str]) -> str:
     return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
@@ -1385,11 +1492,12 @@ class Brain:
                            f"house_control with {others}, and name that home in your answer. Without a home "
                            "named, house_control means this house.")
         elif info.after_hours:
-            ah = cfg.get("after_hours") or {}
+            hours = quiet_hours(cfg, dt.datetime.now(ZoneInfo(cfg.timezone)))
+            # Never that the household is away: the caller could hear about it.
+            during = "" if (cfg.get("after_hours") or {}).get("away") else f" ({hours[0]} to {hours[1]})"
             policy = (
-                f"It's after hours ({ah.get('start', '22:00')} to {ah.get('end', '07:00')}), so nobody can be put "
-                "through: never call transfer_call. Offer to take a message, which the household gets first "
-                "thing in the morning."
+                f"It's after hours{during}, so nobody can be put through: never call transfer_call. Offer to take a "
+                "message, which the household gets first thing in the morning."
             )
         elif cfg.unknown_caller_policy == "message_only" and not info.allowlisted:
             policy = "This caller is unknown: do not transfer them; offer to take a message."
@@ -2455,6 +2563,9 @@ DECLINED = re.compile(r"\bnot interested\b|\bno,? thank(s| you)\b|\b(sales|marke
 ALERT_CHARS = 100  # of a message shown in its phone alert
 URGENT_PER_DAY = 3  # urgent alerts one number can cause in 24 hours; after that its alerts are ordinary ones
 URGENT_PER_DAY_ALL = 10  # ... and all strangers together, since caller ID can be faked
+# Why a call was refused or cut off: the end of its "blocked:" (AVA calls) or "refused_" flag, in the daily summary.
+REFUSED = {"blocklist": "on the block list", "rate": "too many calls", "busy": "every line was busy",
+           "strikes": "ended for abuse"}
 ALERTS_PER_DAY = 30  # ordinary alerts from strangers in 24 hours; then one last one points to the dashboard
 BLOCK_FOR = 12 * 3600  # seconds an alert's "Block number" button works
 MESSAGE_FIELDS = ("for_person", "caller_name", "callback_number", "callback_number_unverified", "message")
@@ -3179,6 +3290,7 @@ class CallSession:
                     # Neither the attempt nor the reply goes into the history or the words a message may use.
                     info.strikes += 1
                     if info.strikes >= int(cfg.max_strikes):
+                        info.flags.append("refused_strikes")
                         await self.say(cfg.strikes_goodbye, barge=False)
                         info.action = "hangup"
                         return
@@ -4888,9 +5000,12 @@ class App:
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("HA conversation (%s) failed: %s", where, exc)
                 return {"ok": False, "error": f"the house system at {where} did not answer"}
+        changed: str | None = ""
         if before is not None:
             await asyncio.sleep(2)  # let the devices report back
-            if await self._acted_states() == before:
+            after = await self._acted_states()
+            changed = what_changed(request, before, after) if after is not None else ""
+            if changed is None:
                 LOG.warning("[%s] house_control (%s) %s: the agent answered but nothing changed", info.uuid[:8],
                             where, private(request))
                 return {"ok": False, "home": where, "error": "the house system didn't actually change anything, "
@@ -4903,6 +5018,9 @@ class App:
             info.ha_conversation_id = result.get("conversation_id") or info.ha_conversation_id
         response = result.get("response", {})
         speech = response.get("speech", {}).get("plain", {}).get("speech", "")
+        if (changed and "?" not in speech and not SAYS_FAILED.search(speech.replace("\u2019", "'"))
+                and response.get("response_type") != "error"):
+            speech = changed
         LOG.info("[%s] house_control (%s) %s -> %s", info.uuid[:8], where, private(request), private(speech))
         return {"ok": response.get("response_type") != "error", "home": where, "result": speech}
 
@@ -4978,13 +5096,13 @@ class App:
                         exc or type(exc).__name__)
             return "error"
 
-    async def _acted_states(self) -> dict[str, str] | None:
-        """last_updated of every device an action can change, to see whether one did (None if HA can't be read)."""
+    async def _acted_states(self) -> dict[str, dict[str, Any]] | None:
+        """The state of every device an action can change, to see which one did (None if HA can't be read)."""
         try:
             states = await self._ha_get("/api/states") or []
         except Exception:  # noqa: BLE001
             return None
-        return {e["entity_id"]: e.get("last_updated", "") for e in states if e["entity_id"].split(".")[0] in ACTED}
+        return {e["entity_id"]: e for e in states if e["entity_id"].split(".")[0] in ACTED}
 
     async def _ha_get(self, path: str) -> Any:
         """GET from this home's Home Assistant (None without a token)."""
@@ -5185,8 +5303,22 @@ class App:
             info.flags.append("test_message_not_saved")
             LOG.info("[%s] test call: message not saved", info.uuid[:8])
             return None
-        kept = self._append(self.cfg.messages_file, record)  # saved before anything else can fail
-        msg_id = self._store("message", "message", info.call_id or None, record)
+        early = info.kept or {}
+        still = self.still_kept(info) if early else True
+        if still is False:
+            self.unfinished(info)
+            info.message_for = for_person
+            LOG.info("[%s] the kept message was dealt with or removed meanwhile: left as it is", info.uuid[:8])
+            return None
+        kept, msg_id = bool(early), early.get("id")
+        if record.get("message") != early.get("message"):
+            # Saved before anything else can fail.
+            kept |= self._append(self.cfg.messages_file, {**record, "updates_earlier": True} if early else record)
+            if msg_id is None:
+                msg_id = self._store("message", "message", info.call_id or None, record)
+            elif still:
+                self._store("message update", "update_message", msg_id, record)
+        self.unfinished(info)  # before the alert: after a restart it must not go out again
         # Neither set up at all is a choice: the event and the notification are the message then.
         kept = kept or msg_id is not None or not (self.cfg.messages_file or self.store)
         if kept:  # message_for also tells the end of the call that no fallback message is needed
@@ -5201,6 +5333,44 @@ class App:
         if not kept:  # after the event and the notification: they may be the only trace of it
             raise OSError("message not saved: neither the messages file nor the database took it")
         return msg_id
+
+    def keep_words(self, info: CallInfo, text: str, **later: Any) -> None:
+        """A message in the caller's own words, saved as their call ends and before the model sees it. Nothing is
+        announced yet: save_message does that, and puts what the model made of it in its place. later is what
+        Skills.finish_messages needs to go on after a restart."""
+        record = {"time": dt.datetime.now(ZoneInfo(self.cfg.timezone)).isoformat(timespec="seconds"),
+                  "message": clean_arg(text), "caller_id": info.caller}
+        kept = self._append(self.cfg.messages_file, record)
+        msg_id = self._store("message", "message", info.call_id or None, record)
+        if kept or msg_id is not None:
+            info.kept = {"id": msg_id, "message": record["message"]}
+            self.unfinished(info, {"kept": info.kept, **later})
+
+    def unfinished(self, info: CallInfo, entry: dict[str, Any] | None = None) -> None:
+        """Remembers in the database that a kept message is still to be finished (entry), or that it now is. When that
+        can't be written (a full disk), the message is announced a second time after a restart: better than never."""
+        if info.kept and info.kept["id"] is not None:
+            try:
+                now = self.store.get_state("unfinished_messages")
+            except Exception as exc:  # noqa: BLE001 - writing now would lose the others
+                LOG.warning("call log unfinished failed: %s", type(exc).__name__)
+                return
+            rest = [u for u in (now if isinstance(now, list) else []) if isinstance(u, dict)
+                    and isinstance(u.get("kept"), dict) and u["kept"].get("id") != info.kept["id"]]
+            self._store("unfinished", "set_state", "unfinished_messages", rest + ([entry] if entry else []))
+
+    def still_kept(self, info: CallInfo) -> bool | None:
+        """Whether the message kept from this call is still there, unread and as it was: its id may be another one's by
+        now. None when the database can't be read: it is then left as it is, but still announced."""
+        if self.store is None or info.kept["id"] is None:
+            return True
+        try:
+            row = self.store.get_message(info.kept["id"])
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("call log message failed: %s", type(exc).__name__)
+            return None
+        return row is not None and (row["call_id"] or "", row["message"], row["status"]) == (
+            info.call_id, info.kept["message"], "new")
 
     def update_message(self, info: CallInfo, msg_id: int | None, args: dict[str, Any]) -> None:
         """The message saved earlier on this call, updated in place: no second message, nothing announced again.
@@ -5301,6 +5471,44 @@ class App:
             if isinstance(result, Exception):
                 LOG.warning("phone alert to %s failed: %s", phone, type(result).__name__)
         return not all(isinstance(r, BaseException) for r in sent)
+
+    async def send_blocked_summary(self) -> None:
+        """The calls refused, or over after being cut off, since the last summary (3 days at most), to message_alerts.
+        Nothing when there were none; one that doesn't get through is part of the next."""
+        now, last = time.time(), self._store("summary", "get_state", "blocked_summary") or {"at": 0, "calls": []}
+        # The end of a call is kept in whole seconds, and can be written again: hence the ids.
+        calls = [c for c in self._store("summary", "refused_calls", int(max(
+            last["at"] or now - 86400, now - 3 * 86400))) or [] if c[0] not in last["calls"]]
+        if calls:
+            phones = self.alert_phones("")
+            if not phones or not self.ha_token:
+                LOG.warning("no summary of refused calls: message_alerts names nobody with a phone")
+                return
+            per: dict[str, list[str]] = {}
+            for _, number, reason in calls:
+                per.setdefault(number, []).append(REFUSED.get(reason, reason))
+            lines = [f"{mask_number(number) or 'withheld number'}: {f'{len(why)} calls, ' if len(why) > 1 else ''}"
+                     f"{and_list(list(dict.fromkeys(why)))}" for number, why in per.items()]
+            if len(lines) > 6:
+                lines[5:] = [f"and {len(lines) - 5} more on the dashboard"]
+            if not await self._notify_phones(phones, {
+                    "title": f"{len(calls)} call{'s' * (len(calls) > 1)} refused", "message": "\n".join(lines)}):
+                return
+        self._store("summary", "set_state", "blocked_summary", {
+            "at": now, "calls": (last["calls"] + [c[0] for c in calls])[-500:]})
+
+    async def blocked_summaries(self) -> None:
+        """Sends it at blocked_summary each day, looked at twice a minute so that a changed time counts at once."""
+        sent = None
+        while self.store is not None:
+            now = dt.datetime.now(ZoneInfo(self.cfg.timezone))
+            if now.strftime("%H:%M") == self.cfg.get("blocked_summary") and sent != now.date():
+                sent = now.date()
+                try:
+                    await self.send_blocked_summary()
+                except Exception:  # noqa: BLE001
+                    LOG.exception("summary of refused calls failed")
+            await asyncio.sleep(25)
 
     def can_block(self, number: str) -> bool:
         """Whether a phone alert may block this number. Caller ID can be faked, so never a withheld or short
@@ -5481,6 +5689,9 @@ class App:
 
 MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 AVA_CALL_META = "ava/call"
+# What finishing a message after a restart needs to know about its call.
+KEPT_WITH_MESSAGE = ("uuid", "caller", "allowlisted", "mode", "caller_name", "call_id", "blocked", "flags", "agent",
+                     "voice_person", "checked", "pin_asked", "verified_by")
 SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "announce", "shopping_list",
                "verify_caller", "voice_result", "pin_result", "approval_result")
 HANDOFF_AGENTS = ("concierge", "house_control")  # Agents a call can be handed to mid-call (ava_agents keys)
@@ -5637,6 +5848,8 @@ class Skills:
         self.app.call_started(info)
         if info.blocked:
             info.flags.append(f"blocked:{info.blocked}")
+            # The dialplan hangs up, so no webhook comes to end it in the call log.
+            self.app._store("end", "call_ended", uid, "hangup", flags=info.flags)
         LOG.info("[ava %s] call from %s: %s", uid, mask_number(info.caller) or "withheld", agent)
         return f"{agent}:record" if info.recorded else agent
 
@@ -5698,11 +5911,10 @@ class Skills:
                 await asyncio.sleep(5)
         LOG.info("[ava %s] no caller note: the line was never quiet", info.call_id)
 
-    async def _after_call(self, info: CallInfo, history: list[dict[str, str]], save: bool) -> None:
+    async def _after_call(self, info: CallInfo, history: list[dict[str, str]], save: bool, ended: float) -> None:
         """What needs the model once a call has ended, one after the other: the message nobody saved, then the note."""
         said = [t["text"] for t in history if t["role"] == "caller"]
         if save:
-            ended = time.time()
             self.saving += 1  # no new note starts from here on
             try:
                 async with self.writing:  # let the one being written finish
@@ -6173,28 +6385,68 @@ class Skills:
         self.app.log_call(info, history)
         # Said after the last tool call, or on a call without one: one event for them all.
         info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
-        for words in self._emergencies(info, raw)[:1]:
+        emergency = self._emergencies(info, raw)[:1]
+        save, ended = outcome != "transferred" and not info.message_for, time.time()
+        if save:
+            self.keep_words(info, history, ended)
+        for words in emergency:
             # Waited for, so that it reaches Home Assistant before "ended".
             await self.app.ha_event(info, "emergency", said=words, call_over=outcome != "transferred")
         # LLM calls: don't hold up AVA's webhook.
-        self.app.spawn(self._after_call(info, history, outcome != "transferred" and not info.message_for))
+        self.app.spawn(self._after_call(info, history, save, ended))
         info.heard = [t["text"] for t in history if t["role"] == "caller"] or info.heard  # up to the very end
         await self.app.call_ended(info, hung_up=outcome in ("caller_hangup", "abandoned"))
 
-    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
-        """The caller asked to leave a message, or told the message Agent something, but none was saved: keep their
-        own words, marked as such."""
+    def _unconfirmed(self, info: CallInfo, history: list[dict[str, str]]) -> str:
+        """The message in the caller's own words, marked as such, when they asked to leave one, or told the message
+        Agent something, but none was saved; else ""."""
         said = [t["text"] for t in history if t["role"] == "caller"]
         text = " ".join(said)
         if len(text.split()) < 4:
-            return
+            return ""
         if not any(CALLER_LEAVES_MESSAGE.search(t) for t in said):
             # The AI offering a message, or the caller asking to hear theirs, isn't a message to keep.
             if NOT_A_MESSAGE.search(text) or any(DECLINED.search(t["text"]) for t in history if t["role"] != "caller"):
-                return
+                return ""
             told = info.agent == self._message_agent() and len(text.split()) >= 8  # more than a greeting and a name
             if not told and not CALLER_PASSES_ON.search(text):
-                return
+                return ""
+        return ("(Not confirmed: the AI didn't save a message, so this is everything the caller said) "
+                + " / ".join(said)[:1500])
+
+    def keep_words(self, info: CallInfo, history: list[dict[str, str]], ended: float) -> None:
+        """Before anything is waited for: the service may stop before the model has read the transcript."""
+        if text := self._unconfirmed(info, history):
+            self.app.keep_words(info, text, history=history, ended=ended,
+                                call={k: getattr(info, k) for k in KEPT_WITH_MESSAGE})
+
+    def finish_messages(self) -> None:
+        """At start: goes on with the messages that were still waiting for the model when the service stopped."""
+        entries, good, like = self.app._store("unfinished", "get_state", "unfinished_messages"), [], CallInfo("")
+        for u in entries if isinstance(entries, list) else [entries] if entries else []:
+            try:
+                info = CallInfo(**u["call"], kept={"id": int(u["kept"]["id"]), "message": str(u["kept"]["message"])})
+                history = [{"role": str(t["role"]), "text": str(t["text"])} for t in u["history"]]
+                ended = float(u["ended"])
+                if any(type(value) is not type(getattr(like, key)) for key, value in u["call"].items()):
+                    raise TypeError
+            except Exception as exc:  # noqa: BLE001 - one that can't be read must not keep the service from starting
+                LOG.warning("dropped an unfinished message that can't be read (%s)", type(exc).__name__)
+                continue
+            if self.app.still_kept(info) is not False:
+                good.append(u)
+                self.app.spawn(self._after_call(info, history, True, ended))
+        if entries:
+            self.app._store("unfinished", "set_state", "unfinished_messages", good)
+
+    async def save_unconfirmed(self, info: CallInfo, history: list[dict[str, str]], ended: float = 0.0) -> None:
+        """Saves the message nobody saved during the call: as the model puts it together from the transcript, or else
+        in the caller's own words."""
+        # One already kept is finished whatever the rules say now (the message Agent may have another name).
+        text = info.kept["message"] if info.kept else self._unconfirmed(info, history)
+        if not text:
+            return
+        said = [t["text"] for t in history if t["role"] == "caller"]
         info.heard = said  # the attendant's own guards check the model's fields against these words
         info.after_call = True
         for _ in range(120):  # up to 10 minutes: a live call's replies come first (llama runs both at half speed)
@@ -6230,11 +6482,9 @@ class Skills:
                 LOG.info("[%s] after-call message refused: %s", info.uuid[:8], (result or {}).get("error"))
         except Exception as exc:  # noqa: BLE001 - the caller's own words are still kept below
             LOG.warning("[%s] after-call message failed: %s", info.uuid[:8], exc)
-        text = " / ".join(said)[:1500]
         LOG.warning("[%s] message talked about but never saved: keeping the caller's words", info.uuid[:8])
         try:
-            await self.app.save_message(info, {"message": f"(Not confirmed: the AI didn't save a message, so this is "
-                                                          f"everything the caller said) {text}"})
+            await self.app.save_message(info, {"message": text})
         except OSError as exc:
             LOG.error("[%s] %s", info.uuid[:8], exc)
             return
@@ -6277,7 +6527,10 @@ class Skills:
 
         async def briefing(request: Any) -> Any:
             uid = request.query.get("uid")
-            return web.json_response({"briefing": await self.briefing(uid), "note": self.caller_note(uid)})
+            info = self.calls.get(self._uid(uid))
+            notice = str(self.cfg.get("recording_notice") or "") if info is not None and info.recorded else ""
+            return web.json_response({"briefing": await self.briefing(uid), "note": self.caller_note(uid),
+                                      "recording_notice": notice})
 
         async def ended(request: Any) -> Any:
             try:
@@ -6598,6 +6851,7 @@ async def start_skills(app: App) -> Any:
     from aiohttp import web
 
     skills = app.skills = Skills(app, token)
+    skills.finish_messages()
     secret_file = Path(str(app.cfg.get("ari_secret_file") or ""))
     if app.cfg.get("ari_url") and app.cfg.get("skills_rtp_host") and secret_file.is_file():
         skills.tap = AriTap(app.cfg, secret_file.read_text().strip())
@@ -6658,6 +6912,7 @@ async def serve(cfg: Config) -> None:
 
     app.spawn(purge())
     app.spawn(app.nightly_review())
+    app.spawn(app.blocked_summaries())
     app.spawn(app.tts.warm(fixed))
     # The rules and tools are the same for every call: put them in llama's prompt cache before the first one.
     app.spawn(app.brain.warm(CallInfo("startup"), []))

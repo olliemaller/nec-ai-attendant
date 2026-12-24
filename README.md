@@ -160,7 +160,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `directory` | Extension to person or room, for example `"103": "Alex"`. Only these can be dialled. |
 | `llm_url`, `llm_model` | Your OpenAI-compatible server and model name. |
 | `tts_engine`, `kokoro_voice` | `kokoro` (voices such as `af_heart`) or `piper`. |
-| `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. |
+| `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. Unknown outside callers can then only leave a message. Add `"weekend_start"` and `"weekend_end"` for other times on Saturdays and Sundays (each day has its own evening and its own morning: a Friday night starts at `start` and ends at `weekend_end`; with a `weekend_start` after midnight, such as `00:30`, 00:00 to 00:30 after a Friday night isn't quiet). The same start and end means no quiet hours that day. `"away": true` makes it quiet hours all day, every day, until you turn it off, even with `enabled` off. Callers aren't told you're away: they hear `after_hours_greeting`. |
 | `record_calls`, `retention_days` | Recording on or off, and how long recordings, transcripts and the `.jsonl` copies are kept. While an old recording can't be deleted, its call stays in the log without its transcript. The system log never holds what was said, unless the service runs with `--debug`. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
 | `lookup_weather_entity`, `lookup_calendars`, `lookup_entities`, `lookup_stocks` | What `look_up` reads: the weather entity (default: the first `weather.*`), calendars (default: all), other entities read out by name and state (such as a bin day sensor), and a share watchlist (empty by default; ASX unless a ticker has its own suffix, about 15 minutes delayed, cached 5 minutes). |
@@ -171,6 +171,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `voice_two_factor` | What needs a real voice match and the PIN on the same call: `["house", "messages", "who_is_home"]` by default (`who_is_home`: a PIN alone can't ask who's home), `[]` for the 0.10 rules. Also what needs phone approval. |
 | `approval_notify`, `approval_required`, `approval_timeout` | Phone approval: person to Home Assistant notify service, e.g. `{"Sam": "mobile_app_sams_phone"}` (default `{}`, off). With `approval_required` true, a person without an entry can't do those things from outside phones. Wait up to 45 s. |
 | `message_alerts` | A phone notification for each message a caller leaves. The name of the person who gets the messages for nobody with a phone in `approval_notify`, e.g. `"Sam"`; they need a phone there themselves (default `""`, off, see below). |
+| `blocked_summary` | When to send the person in `message_alerts` a daily list of the calls that were refused (block list, too many calls, every line busy) or cut off for abuse, e.g. `"18:00"` (default `""`, off). Numbers show only their last 3 digits. No such calls, no notification. |
 | `voice_answer_start_within`, `voice_challenge_rounds` | Start answering within 2 s of the prompt (0 = off); 2 rounds of words (1 = one round, as before 0.12). |
 | `voice_max_fails`, `voice_daily_max_fails` | Failed voice or PIN checks before that check locks: 3 in an hour (unlocks after the hour), 6 in a day (unlocks when the dashboard clears it or the day passes). Allowlisted numbers and all other callers are counted apart. |
 | `allowed_peers` | Hosts allowed to start a call or stream audio (AudioSocket and FastAGI), normally `127.0.0.1` and the PBX. Must be set: an empty list refuses everything. |
@@ -198,10 +199,12 @@ instead of answering itself. On one port (`skills_port`, token in `skills_token_
   Add `&switches=1` to make AVA calls follow the dashboard's switches. Your dialplan must then handle two more
   answers: `house` (answering outside calls is off: ring the house phones) and `:record` after the Agent's name
   (recording is on: start MixMonitor). Without it, AVA answers whatever the switches say.
-- `GET /ava/briefing?uid=`: `{"briefing": "...", "note": "..."}`. `briefing` is today's weather, calendar and
+- `GET /ava/briefing?uid=`: `{"briefing": "...", "note": "...", "recording_notice": "..."}`. `briefing` is today's weather, calendar and
   new-message count for a house phone or verified caller (empty for anyone else), for an AVA pre-call lookup in a
   greeting. `note` is what earlier calls from an outside number suggest about the caller (empty without one): only for
-  the prompt, at its end, never for a greeting, because caller ID can be faked.
+  the prompt, at its end, never for a greeting, because caller ID can be faked. `recording_notice` is that setting's
+  sentence on a call that is recorded (`:record` above) and empty on any other. AVA speaks its own Agent's greeting, not
+  this one's: put `{recording_notice}` there instead of a fixed sentence. If the lookup fails, no notice is said.
 - `POST /mcp`: MCP tools (`take_message`, `read_messages`, `house_control`, `look_up`, `announce`,
   `shopping_list`, voice and PIN checks, `approval_result` when `approval_notify` is set), each
   keyed on AVA's call id from the `ava/call` request metadata. The attendant's own guards run: a made-up
