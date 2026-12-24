@@ -1386,7 +1386,10 @@ def asked_kind(request: str) -> str:
     plain = PLAIN_REQUEST.fullmatch(" ".join(re.findall(r"[a-z]+", text)))
     thing = plain[1] if plain else ""
     kinds = [kind for kind, words in NAMED_KINDS.items() if re.search(rf"\b(?:{words})\b", thing)]
-    return kinds[0] if len(kinds) == 1 and re.search(rf"\b(?:{NAMED_KINDS[kinds[0]]})$", thing) else ""
+    if len(kinds) != 1 or not re.search(rf"\b(?:{NAMED_KINDS[kinds[0]]})$", thing):
+        return ""
+    # "The garage shutter" may be the garage door.
+    return "" if kinds[0] == "cover" and NOT_NAMED.search(thing) else kinds[0]
 
 
 def may_be_named(e: dict[str, Any], kind: str, title: str) -> bool:
