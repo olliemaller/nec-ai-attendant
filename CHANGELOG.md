@@ -11,6 +11,9 @@ All notable changes to this project are documented here. The format follows
 - **Names for known callers.** `PUT /api/contacts` takes the household's own names for phone numbers. Message alerts then
   say "Jordan (saved as Nan, ***000)", and the Home Assistant call event has the name as `contact`. The AI never sees or
   says these names, and they decide nothing, because caller ID can be faked.
+- **Abusive callers are refused for a day** (`nuisance_hours`, 24; 0 turns it off): a number that was abusive `max_strikes`
+  times in one call can't ring straight back. Never a house phone, a withheld or allowlisted number, or one a household
+  member was verified from. Putting the number on the allowlist lets it in again, and so does a restart.
 
 ## [0.17.0] - 2026-12-24
 

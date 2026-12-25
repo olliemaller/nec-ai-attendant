@@ -1139,6 +1139,46 @@ def test_the_answering_and_recording_switches_reach_the_dialplan(tmp_path, monke
     assert skills.route("0491570158", "70.91", mode="outside") == "receptionist_screen"  # an older dialplan
 
 
+def abusive_call(skills, uid, caller, said=("Fuck you",) * 3, **over):
+    skills.route(caller, uid, mode="outside")
+    for key, value in over.items():
+        setattr(skills.calls[uid], key, value)
+    run(skills.call_ended({"call_id": f"{uid}:a", "outcome": "caller_hangup",
+                           "transcript": [{"role": "user", "content": text} for text in said]}))
+
+
+def test_an_abusive_caller_is_refused_for_a_day(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    app, rude = skills.app, "0491570157"
+    abusive_call(skills, "80.1", rude)
+    assert "nuisance" in app.store.get_call("80.1")["flags"]
+    assert skills.route(rude, "80.2", mode="outside") == "block"
+    assert "blocked:nuisance" in skills.calls["80.2"].flags
+    assert skills.route("0491570158", "80.3", mode="outside") == "receptionist_screen"  # nobody else
+    now = at.time.time()
+    monkeypatch.setattr(at.time, "time", lambda: now + 24 * 3600 + 60)
+    assert skills.route(rude, "80.4", mode="outside") == "receptionist_screen"
+
+
+def test_the_household_is_never_refused_for_abuse(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch)
+    app = skills.app
+    app.store.set_numbers("allow", ["0491570100"])
+    abusive_call(skills, "81.1", "0491570100")  # allowlisted, or someone faking that number
+    abusive_call(skills, "81.2", "")  # withheld: all of them would be refused
+    abusive_call(skills, "81.3", "0491570101", voice_person="Alex")
+    abusive_call(skills, "81.4", "0491570102", said=("Fuck you", "Sorry, is Alex there?"))  # once isn't enough
+    abusive_call(skills, "81.5", "0491570103", said=("There's an emergency, he said he'd kill him",) * 3)
+    assert app.guard.nuisance == {}
+    app.cfg["nuisance_hours"] = 0
+    abusive_call(skills, "81.6", "0491570104")
+    assert app.guard.nuisance == {}
+    app.cfg["nuisance_hours"] = 24
+    abusive_call(skills, "81.7", "0491570105")
+    app.store.set_numbers("allow", ["0491570105"])  # let back in from the dashboard
+    assert skills.route("0491570105", "81.8", mode="outside") != "block"
+
+
 def test_a_waiting_voice_setup_ignores_the_switches(tmp_path, monkeypatch):
     skills, _ = skills_for(tmp_path, monkeypatch)
     skills.app.store.set_numbers("allow", ["0491570100"])

@@ -244,6 +244,7 @@ DEFAULTS: dict[str, Any] = {
     "max_concurrent_calls": 3,
     "max_turns": 30,
     "max_strikes": 3,  # injection or abuse attempts before the call is ended
+    "nuisance_hours": 24,  # how long a caller who was abusive that often is refused afterwards (0: never)
     "max_messages_per_call": 2,
     "house_blocked": "\\b(unlock|disarm|arm|alarm code|pin|passcode|garage|gate|front door|back door|door lock|"
                      "security system|camera)s?\\b",
@@ -516,7 +517,7 @@ def config_problems(cfg: Config) -> list[str]:
         if cfg.get(key) not in allowed:
             problems.append(f"{key} must be one of {', '.join(allowed)}")
     for key in ("max_call_seconds", "no_speech_timeout", "max_turns", "max_strikes", "max_calls_per_hour",
-                "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
+                "nuisance_hours", "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
                 "silence_end_ms", "min_speech_ms", "max_utterance_ms", "echo_tail_ms", "barge_min_ms",
                 "stt_early_ms", "turn_extend_ms", "voice_answer_start_within", "voice_challenge_rounds",
                 "approval_timeout", "voice_daily_max_fails",
@@ -742,7 +743,7 @@ class CallInfo:
     recorded: bool = False  # the dialplan records this call (decided as it comes in)
     after_hours: bool = False  # an outside, not allowlisted call inside the after-hours window: messages only
     message_for: str = ""  # who the last message on this call was for (shown in the dashboard)
-    blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "rate", "busy" or ""
+    blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "nuisance", "rate", "busy" or ""
     strikes: int = 0
     emergencies: set[str] = field(default_factory=set)  # AVA calls: what raised the emergency event so far
     flags: list[str] = field(default_factory=list)
@@ -2419,6 +2420,8 @@ class Guard:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.recent: dict[str, collections.deque[float]] = {}
+        # shortcut: a restart forgets these; keep them in the database if abusive callers ever outlast one
+        self.nuisance: dict[str, float] = {}  # number -> until when it is refused for abuse
         self.urgent: dict[tuple[str, bool], list[float]] = {}  # (number, known) -> when it caused an urgent alert
         self.alerts = (0.0, 0)  # when this day of ordinary message alerts began, and how many there were
         self.active = 0
@@ -2427,7 +2430,7 @@ class Guard:
         self.house_blocked = re.compile(cfg.house_blocked, re.I) if cfg.get("house_blocked") else None
 
     def admit(self, info: CallInfo, extra_block: set[str] | None = None) -> str:
-        """At the start of a call: '' to let the AI talk, or why not ('blocklist', 'rate')."""
+        """At the start of a call: '' to let the AI talk, or why not ('blocklist', 'nuisance', 'rate')."""
         if info.mode == "internal":
             return ""
         number = info.caller or "withheld"
@@ -2436,6 +2439,9 @@ class Guard:
         if info.note.startswith("transfer_failed"):  # the same call coming back from a missed transfer
             return ""
         now = time.time()
+        # A number put on the allowlist since then is let in again.
+        if not self.known(info) and self.nuisance.get(info.caller, 0) > now:
+            return "nuisance"
         if len(self.recent) > 1000:
             self.recent = {k: q for k, q in self.recent.items() if q and q[-1] > now - 3600}
         q = self.recent.setdefault(number, collections.deque())
@@ -2564,7 +2570,7 @@ ALERT_CHARS = 100  # of a message shown in its phone alert
 URGENT_PER_DAY = 3  # urgent alerts one number can cause in 24 hours; after that its alerts are ordinary ones
 URGENT_PER_DAY_ALL = 10  # ... and all strangers together, since caller ID can be faked
 # Why a call was refused or cut off: the end of its "blocked:" (AVA calls) or "refused_" flag, in the daily summary.
-REFUSED = {"blocklist": "on the block list", "rate": "too many calls", "busy": "every line was busy",
+REFUSED = {"blocklist": "on the block list", "nuisance": "abusive on an earlier call", "rate": "too many calls", "busy": "every line was busy",
            "strikes": "ended for abuse"}
 ALERTS_PER_DAY = 30  # ordinary alerts from strangers in 24 hours; then one last one points to the dashboard
 BLOCK_FOR = 12 * 3600  # seconds an alert's "Block number" button works
@@ -3291,6 +3297,8 @@ class CallSession:
                     info.strikes += 1
                     if info.strikes >= int(cfg.max_strikes):
                         info.flags.append("refused_strikes")
+                        if "abuse" in info.flags:
+                            self.app.refuse_nuisance(info)
                         await self.say(cfg.strikes_goodbye, barge=False)
                         info.action = "hangup"
                         return
@@ -5517,6 +5525,18 @@ class App:
                     LOG.exception("summary of refused calls failed")
             await asyncio.sleep(25)
 
+    def refuse_nuisance(self, info: CallInfo) -> None:
+        """Refuse this caller for a while after an abusive call. As for the "Block number" button, never a number that
+        may be the household's: caller ID can be faked, and that would lock them out."""
+        hours = float(self.cfg.nuisance_hours)
+        if not hours or self.guard.known(info) or info.voice_person or not self.can_block(info.caller):
+            return
+        now = time.time()
+        self.guard.nuisance = {n: t for n, t in self.guard.nuisance.items() if t > now}
+        self.guard.nuisance[info.caller] = now + hours * 3600
+        info.flags.append("nuisance")
+        LOG.info("[%s] %s is refused for %g hours after abuse", info.uuid[:8], mask_number(info.caller), hours)
+
     def can_block(self, number: str) -> bool:
         """Whether a phone alert may block this number. Caller ID can be faked, so never a withheld or short
         (internal) number, one in the directory or on the allowlist, one a household member was verified from, or one
@@ -6390,6 +6410,8 @@ class Skills:
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
+        if sum(self.app.guard.check_input(info, text)[0] == "abuse" for text in raw) >= int(self.cfg.max_strikes) > 0:
+            self.app.refuse_nuisance(info)
         # Said after the last tool call, or on a call without one: one event for them all.
         info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
         emergency = self._emergencies(info, raw)[:1]
