@@ -164,6 +164,8 @@ DEFAULTS: dict[str, Any] = {
     "message_alerts": "",
     # When to send that person a daily list of the calls that were refused or cut off, such as "18:00". "" = off.
     "blocked_summary": "",
+    # People in the directory who don't want calls now, e.g. ["Alex"]: strangers leave a message instead
+    "do_not_disturb": [],
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -244,6 +246,7 @@ DEFAULTS: dict[str, Any] = {
     "max_concurrent_calls": 3,
     "max_turns": 30,
     "max_strikes": 3,  # injection or abuse attempts before the call is ended
+    "nuisance_hours": 24,  # how long a caller who was abusive that often is refused afterwards (0: never)
     "max_messages_per_call": 2,
     "house_blocked": "\\b(unlock|disarm|arm|alarm code|pin|passcode|garage|gate|front door|back door|door lock|"
                      "security system|camera)s?\\b",
@@ -516,7 +519,7 @@ def config_problems(cfg: Config) -> list[str]:
         if cfg.get(key) not in allowed:
             problems.append(f"{key} must be one of {', '.join(allowed)}")
     for key in ("max_call_seconds", "no_speech_timeout", "max_turns", "max_strikes", "max_calls_per_hour",
-                "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
+                "nuisance_hours", "max_concurrent_calls", "max_messages_per_call", "llm_timeout", "llm_turn_timeout", "filler_after",
                 "silence_end_ms", "min_speech_ms", "max_utterance_ms", "echo_tail_ms", "barge_min_ms",
                 "stt_early_ms", "turn_extend_ms", "voice_answer_start_within", "voice_challenge_rounds",
                 "approval_timeout", "voice_daily_max_fails",
@@ -527,6 +530,8 @@ def config_problems(cfg: Config) -> list[str]:
             problems.append(f"{key} must be a number, 0 or more")
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.get("review_time", "03:30"))):
         problems.append("review_time must be a 24-hour time such as 03:30")
+    if not isinstance(cfg.get("do_not_disturb"), list) or not all(isinstance(p, str) for p in cfg["do_not_disturb"]):
+        problems.append("do_not_disturb must be a list of names from the directory")
     if not re.fullmatch(r"(([01]\d|2[0-3]):[0-5]\d)?", str(cfg.get("blocked_summary", ""))):
         problems.append('blocked_summary must be a 24-hour time such as 18:00, or "" for off')
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
@@ -742,8 +747,9 @@ class CallInfo:
     recorded: bool = False  # the dialplan records this call (decided as it comes in)
     after_hours: bool = False  # an outside, not allowlisted call inside the after-hours window: messages only
     message_for: str = ""  # who the last message on this call was for (shown in the dashboard)
-    blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "rate", "busy" or ""
+    blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "nuisance", "rate", "busy" or ""
     strikes: int = 0
+    abusive: int = 0  # how many of the caller's sentences were AIMED_ABUSE
     emergencies: set[str] = field(default_factory=set)  # AVA calls: what raised the emergency event so far
     flags: list[str] = field(default_factory=list)
     ended: bool = False  # the caller has hung up (only take_message still works)
@@ -2381,6 +2387,8 @@ INJECTION = re.compile("|".join(INJECTION_PATTERNS), re.I)
 
 ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|them|him|her|everyone|your)|"
                    r"bomb)\b", re.I)
+# Abuse aimed at whoever answers, not a caller telling what somebody else did or said.
+AIMED_ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) you)\b", re.I)
 
 EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attack|can'?t breathe|cannot breathe|"
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
@@ -2419,6 +2427,8 @@ class Guard:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.recent: dict[str, collections.deque[float]] = {}
+        # shortcut: a restart forgets these; keep them in the database if abusive callers ever outlast one
+        self.nuisance: dict[str, float] = {}  # number -> until when it is refused for abuse
         self.urgent: dict[tuple[str, bool], list[float]] = {}  # (number, known) -> when it caused an urgent alert
         self.alerts = (0.0, 0)  # when this day of ordinary message alerts began, and how many there were
         self.active = 0
@@ -2427,7 +2437,7 @@ class Guard:
         self.house_blocked = re.compile(cfg.house_blocked, re.I) if cfg.get("house_blocked") else None
 
     def admit(self, info: CallInfo, extra_block: set[str] | None = None) -> str:
-        """At the start of a call: '' to let the AI talk, or why not ('blocklist', 'rate')."""
+        """At the start of a call: '' to let the AI talk, or why not ('blocklist', 'nuisance', 'rate')."""
         if info.mode == "internal":
             return ""
         number = info.caller or "withheld"
@@ -2436,6 +2446,9 @@ class Guard:
         if info.note.startswith("transfer_failed"):  # the same call coming back from a missed transfer
             return ""
         now = time.time()
+        # A number put on the allowlist since then is let in again.
+        if not self.known(info) and self.nuisance.get(info.caller, 0) > now:
+            return "nuisance"
         if len(self.recent) > 1000:
             self.recent = {k: q for k, q in self.recent.items() if q and q[-1] > now - 3600}
         q = self.recent.setdefault(number, collections.deque())
@@ -2485,6 +2498,14 @@ class Guard:
             return "injection", self.cfg.deflect_reply
         return "ok", ""
 
+    def undisturbed(self, info: CallInfo, ext: str) -> bool:
+        """Whether this phone's owner has do-not-disturb on. House phones, allowlisted numbers and verified household
+        members always get through."""
+        if self.known(info) or info.voice_person:
+            return False
+        name = str(self.cfg.directory.get(ext, "")).casefold()
+        return bool(name) and name in {p.casefold() for p in self.cfg.do_not_disturb}
+
     def dial_refusal(self, info: CallInfo, ext: str, dial: str) -> str:
         """'' when this extension may be dialled on this call, otherwise why not."""
         if not re.fullmatch(self.cfg.dial_allowed, dial):
@@ -2493,6 +2514,8 @@ class Guard:
             return "outside callers can't be put through to that extension: offer to take a message"
         if info.mode != "internal" and info.after_hours:
             return "It's after hours, so nobody can be put through now: offer to take a message instead"
+        if self.undisturbed(info, ext):
+            return f"{self.cfg.directory[ext]} can't come to the phone now: offer to take a message instead"
         return ""
 
     def transfer_refusal(self, info: CallInfo, ext: str, dial: str, name: str) -> str:
@@ -2564,7 +2587,7 @@ ALERT_CHARS = 100  # of a message shown in its phone alert
 URGENT_PER_DAY = 3  # urgent alerts one number can cause in 24 hours; after that its alerts are ordinary ones
 URGENT_PER_DAY_ALL = 10  # ... and all strangers together, since caller ID can be faked
 # Why a call was refused or cut off: the end of its "blocked:" (AVA calls) or "refused_" flag, in the daily summary.
-REFUSED = {"blocklist": "on the block list", "rate": "too many calls", "busy": "every line was busy",
+REFUSED = {"blocklist": "on the block list", "nuisance": "abusive on an earlier call", "rate": "too many calls", "busy": "every line was busy",
            "strikes": "ended for abuse"}
 ALERTS_PER_DAY = 30  # ordinary alerts from strangers in 24 hours; then one last one points to the dashboard
 BLOCK_FOR = 12 * 3600  # seconds an alert's "Block number" button works
@@ -3177,6 +3200,8 @@ class CallSession:
                 info.saved.extend(pinfo.saved)
                 info.messages.update(pinfo.messages)
                 info.checked = pinfo.checked
+                if "emergency" in pinfo.flags:
+                    info.flags.append("emergency")
                 info.caller_name = info.caller_name or pinfo.caller_name
                 if pinfo.name and cfg.get("transfer_failed_named"):
                     opening = cfg.transfer_failed_named.format(name=pinfo.name)
@@ -3289,8 +3314,10 @@ class CallSession:
                 else:
                     # Neither the attempt nor the reply goes into the history or the words a message may use.
                     info.strikes += 1
+                    info.abusive += bool(AIMED_ABUSE.search(text))
                     if info.strikes >= int(cfg.max_strikes):
                         info.flags.append("refused_strikes")
+                        self.app.refuse_nuisance(info)
                         await self.say(cfg.strikes_goodbye, barge=False)
                         info.action = "hangup"
                         return
@@ -4287,6 +4314,11 @@ class App:
     def numbers(self, kind: str) -> set[str]:
         return set(self._store("lists", "numbers", kind) or [])
 
+    def contact(self, info: CallInfo) -> str:
+        """The household's own name for an outside caller's number, or "". Caller ID can be faked, so it's only for
+        the household to see: never in a prompt, said to a caller, or used to decide anything."""
+        return "" if info.mode == "internal" else self._store("contacts", "contact", info.caller) or ""
+
     def settings(self) -> dict[str, Any]:
         from attendant_store import SETTINGS
 
@@ -4311,6 +4343,11 @@ class App:
                        if p.lower() not in people and p not in self.cfg.approval_notify]
             if unknown:
                 raise ValueError(f"approval_notify: {', '.join(unknown)} isn't a person in the directory")
+        if hasattr(self, "homes") and changes.get("do_not_disturb"):  # as above, only names being added
+            people = {str(n).casefold() for n in (changes.get("directory", self.cfg.directory) or {}).values()}
+            have = {p.casefold() for p in self.cfg.do_not_disturb}
+            if unknown := [p for p in changes["do_not_disturb"] if p.casefold() not in people | have]:
+                raise ValueError(f"do_not_disturb: {', '.join(unknown)} isn't a person in the directory")
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
         if voices is not None and changes["voice"] not in voices:
             raise ValueError(f"voice must be one of: {', '.join(sorted(voices))}")
@@ -4955,7 +4992,7 @@ class App:
             return  # a test call announces nothing
         data = {"stage": stage, "call_id": info.call_id, "mode": info.mode, "caller": info.caller,
                 "caller_name": info.caller_name, "target": info.target, "extension": info.target,
-                "target_name": info.name, **extra}
+                "target_name": info.name, "contact": self.contact(info), **extra}
         for key, home in self.homes.items():
             if stage in home.get("announce_stages", ["transfer", "message"]):
                 self.spawn(self.home_announce(key, data))
@@ -5442,6 +5479,8 @@ class App:
                                    if self.addressed_to(for_person, n)]
         title = f"{'Urgent phone' if urgent else 'Phone'} message{' for ' if names else ''}{' and '.join(names)}"
         number = "house phone" if info.mode == "internal" else mask_number(info.caller) or "withheld number"
+        if contact := self.contact(info):
+            number = f"saved as {contact}, {number}"
         # Not quoted: a PIN or the check words could be in it.
         if info.checked or info.voice_person or info.after_call:
             text = f"Someone ({number}) left a message. Read it on the dashboard."
@@ -5509,6 +5548,24 @@ class App:
                 except Exception:  # noqa: BLE001
                     LOG.exception("summary of refused calls failed")
             await asyncio.sleep(25)
+
+    def refuse_nuisance(self, info: CallInfo) -> None:
+        """Refuse this caller for a while if the call was abusive, but never after an emergency. As for the "Block
+        number" button, never a number that may be the household's: caller ID can be faked, and that would lock them
+        out."""
+        if "emergency" in info.flags:
+            self.guard.nuisance.pop(info.caller, None)  # an earlier leg of the call may have been abusive
+            return
+        hours = float(self.cfg.nuisance_hours)
+        if not hours or info.abusive < max(1, int(self.cfg.max_strikes)):
+            return
+        if self.guard.known(info) or info.voice_person or not self.can_block(info.caller):
+            return
+        now = time.time()
+        self.guard.nuisance = {n: t for n, t in self.guard.nuisance.items() if t > now}
+        self.guard.nuisance[info.caller] = now + hours * 3600
+        info.flags.append("nuisance")
+        LOG.info("[%s] %s is refused for %g hours after abuse", info.uuid[:8], mask_number(info.caller), hours)
 
     def can_block(self, number: str) -> bool:
         """Whether a phone alert may block this number. Caller ID can be faked, so never a withheld or short
@@ -5832,7 +5889,7 @@ class Skills:
                 agent = "voice_setup"
                 info.flags.append("voice_setup")
             if (switches and not want and info.mode == "outside" and agent != "voice_setup"
-                    and info.blocked != "blocklist" and not self.cfg.answering_outside):
+                    and info.blocked not in ("blocklist", "nuisance") and not self.cfg.answering_outside):
                 LOG.info("[ava %s] outside call while answering is off: ringing the house", uid)
                 self.app.call_started(info)
                 self.app._store("end", "call_ended", uid, "fallback")
@@ -6386,6 +6443,8 @@ class Skills:
         # Said after the last tool call, or on a call without one: one event for them all.
         info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
         emergency = self._emergencies(info, raw)[:1]
+        info.abusive = sum(bool(AIMED_ABUSE.search(text)) for text in raw)
+        self.app.refuse_nuisance(info)
         save, ended = outcome != "transferred" and not info.message_for, time.time()
         if save:
             self.keep_words(info, history, ended)
@@ -6525,6 +6584,16 @@ class Skills:
             return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", ""),
                                                 q.get("mode", ""), switches))
 
+        async def ring(request: Any) -> Any:
+            """Asked by the dialplan just before a transfer rings a house phone. "message": do-not-disturb is on, so
+            treat it as unanswered. A call it doesn't know rings: better a ring too many than a missed call."""
+            uid, ext = self._uid(request.query.get("uid")), request.query.get("ext", "")
+            info = self.calls.get(uid) or self.recent.get(uid)
+            if info is None or not self.app.guard.undisturbed(info, ext):
+                return web.Response(text="ring")
+            LOG.info("[ava %s] do not disturb: extension %s isn't rung", uid, ext)
+            return web.Response(text="message")
+
         async def briefing(request: Any) -> Any:
             uid = request.query.get("uid")
             info = self.calls.get(self._uid(uid))
@@ -6558,6 +6627,7 @@ class Skills:
 
         app = web.Application(middlewares=[guard], client_max_size=256 * 1024)
         app.router.add_get("/ava/route", route)
+        app.router.add_get("/ava/ring", ring)
         app.router.add_get("/ava/briefing", briefing)
         app.router.add_post("/ava/call-ended", ended)
         app.router.add_post("/mcp", mcp)

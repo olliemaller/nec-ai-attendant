@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-25
+
+### Added
+
+- **Names for known callers.** `PUT /api/contacts` takes the household's own names for phone numbers. Message alerts then
+  say "Jordan (saved as Nan, ***000)", and the Home Assistant call event has the name as `contact`. The AI never sees or
+  says these names, and they decide nothing, because caller ID can be faked.
+- **Do not disturb, for each person** (`do_not_disturb`, a list of names from the directory): outside callers asking for
+  them are offered a message. House phones, allowlisted numbers and verified household members still get through. With
+  AVA, the dialplan has to ask `GET /ava/ring` before it rings a phone (see docs/API.md).
+- **Search calls by what was said** (`GET /api/calls?said=`).
+- **Abusive callers are refused for a day** (`nuisance_hours`, 24; 0 turns it off): a number that was abusive `max_strikes`
+  times in one call can't ring straight back. Never a house phone, a withheld or allowlisted number, one a household
+  member was verified from, or a call about an emergency. Putting the number on the allowlist lets it in again, and so does a restart.
+
 ## [0.17.0] - 2026-12-24
 
 ### Added

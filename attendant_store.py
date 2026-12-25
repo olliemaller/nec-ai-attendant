@@ -8,6 +8,7 @@ the HTTP API below (see CONTRACT.md), with a bearer token:
     GET  /api/calls/{id}                 GET  /api/calls/{id}/recording
     GET  /api/messages?status=new|done|all        POST /api/messages/{id} {"status": "done"|"new"}
     GET/PUT /api/lists/{allow|block}     GET/PUT /api/settings
+    GET/PUT /api/contacts
     GET  /api/stats?days=30              WS   /api/events
     GET  /api/v1/learning/callers        PUT/DELETE /api/v1/learning/callers/{number}
     GET/POST /api/v1/learning/lessons    PUT/DELETE /api/v1/learning/lessons/{id}
@@ -36,7 +37,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 SCHEMA_VERSION = 1  # PRAGMA user_version: raise it with each new step in Store.__init__ (1 = 0.13.0)
 
 SCHEMA = """
@@ -92,6 +93,11 @@ CREATE TABLE IF NOT EXISTS numbers (
     number   TEXT NOT NULL,
     added_at TEXT NOT NULL,
     PRIMARY KEY (list, number)
+);
+
+CREATE TABLE IF NOT EXISTS contacts (         -- the household's own names for numbers, sent by the dashboard
+    number TEXT PRIMARY KEY,                  -- as contact_key makes it
+    name   TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -200,6 +206,7 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "approval_timeout": ("approval_timeout", int),
     "message_alerts": ("message_alerts", "text0:40"),
     "blocked_summary": ("blocked_summary", "time0"),
+    "do_not_disturb": ("do_not_disturb", "people"),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),
@@ -309,6 +316,10 @@ def _check_kind(key: str, kind: Any, value: Any) -> Any:
         if not isinstance(value, list) or not all(isinstance(v, str) and v in TWO_FACTOR_ACTIONS for v in value):
             raise ValueError(f"{key} must be a list from: {', '.join(TWO_FACTOR_ACTIONS)}")
         return [a for a in TWO_FACTOR_ACTIONS if a in value]
+    if kind == "people":
+        if not isinstance(value, list) or len(value) > 50 or not all(isinstance(p, str) for p in value):
+            raise ValueError(f"{key} must be a list of names")
+        return list(dict.fromkeys(_text(key, p, 40, False) for p in value))
     if kind == "approval":
         if not isinstance(value, dict) or len(value) > 50:
             raise ValueError(f"{key} must map people to notify services such as mobile_app_sams_phone")
@@ -343,6 +354,18 @@ def clean_number(raw: Any) -> str:
     raw = str(raw or "").strip()
     digits = re.sub(r"\D", "", raw)
     return (("+" if raw.startswith("+") else "") + digits[:15]) if digits else ""
+
+
+def contact_key(raw: Any) -> str:
+    """The digits a caller is matched on: +61 4xx and 04xx are the same number."""
+    digits = clean_number(raw).lstrip("+")
+    return "0" + digits[2:] if len(digits) == 11 and digits.startswith("61") else digits
+
+
+def contact_name(raw: Any) -> str:
+    """A saved name on one line, without control characters or braces (it goes into Home Assistant)."""
+    text = "".join(c if c.isprintable() and c not in "{}<>" else " " for c in raw) if isinstance(raw, str) else ""
+    return " ".join(text.split())[:60]
 
 
 def check_settings(changes: dict[str, Any]) -> dict[str, Any]:
@@ -533,6 +556,26 @@ class Store:
             self.db.executemany("INSERT INTO numbers (list, number, added_at) VALUES (?, ?, ?)",
                                 [(kind, n, self.now()) for n in clean])
         return clean
+
+    def contacts(self) -> list[dict[str, str]]:
+        return [{"number": r[0], "name": r[1]}
+                for r in self.db.execute("SELECT number, name FROM contacts ORDER BY number")]
+
+    def set_contacts(self, rows: list[Any]) -> list[dict[str, str]]:
+        clean = {}
+        for row in rows:
+            number = row.get("number") if isinstance(row, dict) else None
+            if isinstance(number, str) and (key := contact_key(number)) and (name := contact_name(row.get("name"))):
+                clean[key] = name
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("DELETE FROM contacts")
+            self.db.executemany("INSERT INTO contacts (number, name) VALUES (?, ?)", clean.items())
+        return self.contacts()
+
+    def contact(self, number: str) -> str:
+        r = self.db.execute("SELECT name FROM contacts WHERE number = ?", (contact_key(number),)).fetchone()
+        return r[0] if r else ""
 
     def verified_from(self, digits: str) -> bool:
         """Whether a household member was verified on a call from the number that ends in these digits."""
@@ -729,12 +772,18 @@ class Store:
             })
         return out
 
-    def list_calls(self, limit: int = 50, before: str | None = None) -> list[dict[str, Any]]:
+    def list_calls(self, limit: int = 50, before: str | None = None, said: str = "") -> list[dict[str, Any]]:
+        """said: words to look for; each call then has "said", whether the caller or the attendant spoke them."""
         limit = max(1, min(int(limit), 500))
-        if before:
-            return self._calls("WHERE c.started_epoch < (SELECT started_epoch FROM calls WHERE id = ?)",
-                               (before,), limit)
-        return self._calls("", (), limit)
+        where = "WHERE c.started_epoch < (SELECT started_epoch FROM calls WHERE id = ?)" if before else ""
+        calls = self._calls(where, (before,) if before else (), limit)
+        if said:
+            ids = {r["call_id"] for r in self.db.execute(
+                "SELECT DISTINCT call_id FROM turns WHERE role IN ('caller', 'attendant')"
+                " AND instr(lower(text), lower(?))", (said,))}
+            for call in calls:
+                call["said"] = call["id"] in ids
+        return calls
 
     def get_call(self, call_id: str) -> dict[str, Any] | None:
         call = self.call_summary(call_id)
@@ -938,7 +987,8 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
             limit = int(request.query.get("limit", 50))
         except ValueError:
             return bad("limit must be a number")
-        return web.json_response(store.list_calls(limit, request.query.get("before") or None))
+        return web.json_response(store.list_calls(limit, request.query.get("before") or None,
+                                                   request.query.get("said", "")[:100]))
 
     async def get_call(request: web.Request) -> web.Response:
         call = store.get_call(request.match_info["id"])
@@ -975,6 +1025,15 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
         if not isinstance(data, list) or len(data) > 5000:
             return bad("body must be a list of phone numbers")
         return web.json_response(store.set_numbers(request.match_info["kind"], data))
+
+    async def get_contacts(_: web.Request) -> web.Response:
+        return web.json_response(store.contacts())
+
+    async def put_contacts(request: web.Request) -> web.Response:
+        data = await body(request)
+        if not isinstance(data, list) or len(data) > 2000:
+            return bad("body must be a list of at most 2000 contacts")
+        return web.json_response(store.set_contacts(data))
 
     async def get_settings(_: web.Request) -> web.Response:
         return web.json_response(settings())
@@ -1331,6 +1390,8 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
     app.router.add_post("/api/messages/{id}", post_message)
     app.router.add_get("/api/lists/{kind:allow|block}", get_list)
     app.router.add_put("/api/lists/{kind:allow|block}", put_list)
+    app.router.add_get("/api/contacts", get_contacts)
+    app.router.add_put("/api/contacts", put_contacts)
     app.router.add_get("/api/settings", get_settings)
     app.router.add_put("/api/settings", put_settings)
     app.router.add_get("/api/stats", get_stats)

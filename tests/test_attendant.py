@@ -1015,6 +1015,19 @@ def store_app(tmp_path, replies, texts):
     return app, seen
 
 
+def test_calls_can_be_searched_by_what_was_said(tmp_path):
+    app, _ = store_app(tmp_path, [], [])
+    for uid in ("1.1", "1.2"):
+        info = at.CallInfo(uid, caller="0491570157", call_id=uid)
+        app.call_started(info)
+        app.log_turn(info, "caller", "It's about the Plumber" if uid == "1.1" else "100% sure")
+        app.log_turn(info, "system", "safeguard: plumber")
+    said = lambda words: {c["id"]: c["said"] for c in app.store.list_calls(said=words)}  # noqa: E731
+    assert said("plumber") == {"1.1": True, "1.2": False}
+    assert said("100%") == {"1.1": False, "1.2": True} and not any(said("safeguard").values())
+    assert "said" not in app.store.list_calls()[0]
+
+
 def test_calls_turns_and_messages_are_logged(tmp_path):
     async def go():
         app, _ = store_app(tmp_path, [
@@ -1354,6 +1367,34 @@ def test_http_api(tmp_path):
             assert store.overrides() == {"record_calls": True, "barge_rms": 1200}
             stats = await (await c.get("/api/stats?days=7", headers=h)).json()
             assert len(stats["per_day"]) == 7 and "avg_first_words_ms" in stats
+
+    asyncio.run(go())
+
+
+def test_contacts_round_trip(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from attendant_store import Store, make_api
+
+    store = Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
+    api = make_api(store, "t0ken", lambda: {}, lambda: {}, lambda c: None)
+
+    async def go():
+        async with TestClient(TestServer(api)) as c:
+            h = {"Authorization": "Bearer t0ken"}
+            assert (await c.put("/api/contacts", json=[])).status == 401
+            r = await c.put("/api/contacts", headers=h, json=[
+                {"number": "+61 491 570 156", "name": " Zo\u00eb\n{{ x }} "}, {"number": "0491570156", "name": "Zo\u00eb"},
+                {"number": "0491 570 157", "name": "  "}, {"number": True, "name": "No"}, {"name": "No"}, "junk",
+                {"number": "0491570158", "name": 5}])
+            assert r.status == 200 and await r.json() == [{"number": "0491570156", "name": "Zo\u00eb"}]
+            assert await (await c.get("/api/contacts", headers=h)).json() == [{"number": "0491570156", "name": "Zo\u00eb"}]
+            assert store.contact("+61491570156") == store.contact("0491570156") == "Zo\u00eb"
+            assert store.contact("0491570157") == store.contact("") == ""
+            for bad in ({"number": "1"}, [{}] * 2001):
+                assert (await c.put("/api/contacts", json=bad, headers=h)).status == 400
+            assert store.contact("0491570156") == "Zo\u00eb"  # a refused list changes nothing
+            assert await (await c.put("/api/contacts", json=[], headers=h)).json() == []
 
     asyncio.run(go())
 

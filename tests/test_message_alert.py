@@ -148,6 +148,26 @@ def test_off_without_phones_or_on_a_test_call_nothing_is_sent(tmp_path, over, in
     assert not ha.sent and not ha.connects
 
 
+def test_a_saved_name_is_shown_beside_the_name_they_gave(tmp_path):
+    app = alert_app(tmp_path)
+    app.store.set_contacts([{"number": "+61 400 000 000", "name": "Nan"}])
+    _, body = one_alert(app, caller())
+    assert body["message"].startswith("Jordan (saved as Nan, ***000): the footy training")
+    # A call with a voice check quotes nothing they said, but the saved name is the household's own.
+    app = alert_app(tmp_path / "b")
+    app.store.set_contacts([{"number": CALLER, "name": "Nan"}])
+    _, body = one_alert(app, caller(checked=True))
+    assert body["message"].startswith("Someone (saved as Nan, ***000) left a message.")
+
+
+def test_a_saved_name_never_reaches_the_ai_and_house_phones_have_none(tmp_path):
+    app = alert_app(tmp_path)
+    app.store.set_contacts([{"number": CALLER, "name": "Nan"}, {"number": "101", "name": "Nan"}])
+    assert "Nan" not in " ".join(app.brain._call_details(caller()))
+    assert app.contact(caller()) == "Nan"
+    assert app.contact(caller(caller="101", mode="internal")) == app.contact(caller(caller="")) == ""
+
+
 def test_a_strangers_words_are_kept_short_and_plain(tmp_path):
     assert at.alert_words("hi\x1b[2J\u202e{{ states('x') }}\nthere") == "hi [2J states('x') there"
     assert at.alert_words("my pin is 4 7, 2 9 thanks") == "my pin is [number] thanks"
