@@ -179,6 +179,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `allowed_peers` | Hosts allowed to start a call or stream audio (AudioSocket and FastAGI), normally `127.0.0.1` and the PBX. Must be set: an empty list refuses everything. |
 | `api_listen`, `api_port`, `api_token_file` | The HTTP API for the dashboard (127.0.0.1:8099). |
 | `skills_port`, `skills_listen`, `skills_token_file`, `skills_peers` | Skills for an AVA voice agent (below). Off while `skills_port` is 0. |
+| `ava_health_url`, `phone_line` | For the dashboard's Health page: where AVA answers `/engine`, `/llm` and `/speech` with 200 while each works, e.g. `"https://192.0.2.10:8443/ava"`, and the phone system's line on the PBX, e.g. `"PJSIP/pbx-trunk"` (needs voice ID on AVA calls set up: `ari_url`, `skills_rtp_host` and `ari_secret_file`). An `https` address needs a certificate this machine trusts (`SSL_CERT_FILE` for your own CA). Default `""`: not checked. |
 | `ari_url`, `ari_user`, `ari_secret_file`, `skills_rtp_host`, `skills_rtp_sources` | Voice ID and keypad PIN on AVA calls, through FreePBX's ARI. |
 
 The API and the Home Assistant events are described in [docs/API.md](docs/API.md).
