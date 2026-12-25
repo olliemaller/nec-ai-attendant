@@ -1162,7 +1162,7 @@ def test_do_not_disturb_takes_a_message_but_lets_the_family_through(tmp_path, mo
             assert [await ask(uid) for uid in ("90.2", "90.3", "90.4", "99.9", "")] == ["ring"] * 5
 
     run(go())
-    assert skills.calls["90.1"].flags.count("do_not_disturb") == 1
+    assert not skills.calls["90.1"].flags  # nothing suspicious about this caller
     guard, stranger = app.guard, skills.calls["90.1"]
     assert "Alex can't come to the phone" in guard.dial_refusal(stranger, "103", "PJSIP/103@nec-sl2100")
     assert guard.dial_refusal(skills.calls["90.2"], "103", "PJSIP/103@nec-sl2100") == ""
@@ -1180,6 +1180,9 @@ def test_do_not_disturb_setting_takes_people_in_the_directory(tmp_path, monkeypa
     app.apply_settings(check_settings({"do_not_disturb": ["Alex", "Sam"]}))  # Alex left the directory since
     app.apply_settings(check_settings({"do_not_disturb": []}))
     assert app.cfg["do_not_disturb"] == []
+    # Somebody who has it on and has left the directory mustn't keep the attendant from starting.
+    app.store.save_settings({"do_not_disturb": ["Alex"], "directory": {"104": "Sam"}})
+    assert skills_for(tmp_path, monkeypatch)[0].app.settings()["do_not_disturb"] == ["Alex"]
     for bad in ("Alex", [1], [""], ["x"] * 51):
         with pytest.raises(ValueError):
             check_settings({"do_not_disturb": bad})
@@ -1200,6 +1203,8 @@ def test_an_abusive_caller_is_refused_for_a_day(tmp_path, monkeypatch):
     assert "nuisance" in app.store.get_call("80.1")["flags"]
     assert skills.route(rude, "80.2", mode="outside") == "block"
     assert "blocked:nuisance" in skills.calls["80.2"].flags
+    app.cfg["answering_outside"] = False  # the house phones don't ring for them either
+    assert skills.route(rude, "80.5", mode="outside", switches=True) == "block"
     assert skills.route("0491570158", "80.3", mode="outside") == "receptionist_screen"  # nobody else
     now = at.time.time()
     monkeypatch.setattr(at.time, "time", lambda: now + 24 * 3600 + 60)
@@ -1214,7 +1219,9 @@ def test_the_household_is_never_refused_for_abuse(tmp_path, monkeypatch):
     abusive_call(skills, "81.2", "")  # withheld: all of them would be refused
     abusive_call(skills, "81.3", "0491570101", voice_person="Alex")
     abusive_call(skills, "81.4", "0491570102", said=("Fuck you", "Sorry, is Alex there?"))  # once isn't enough
-    abusive_call(skills, "81.5", "0491570103", said=("There's an emergency, he said he'd kill him",) * 3)
+    abusive_call(skills, "81.5", "0491570103", said=("Please call the police", "I'll kill you, he said",
+                                                     "He said he'd kill you all", "He'll hurt you too"))
+    abusive_call(skills, "81.9", "0491570106", said=("He's going to kill her", "He'll hurt them", "He'll stab him"))
     assert app.guard.nuisance == {}
     app.cfg["nuisance_hours"] = 0
     abusive_call(skills, "81.6", "0491570104")

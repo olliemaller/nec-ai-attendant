@@ -749,6 +749,7 @@ class CallInfo:
     message_for: str = ""  # who the last message on this call was for (shown in the dashboard)
     blocked: str = ""  # why the call is refused before the AI talks: "blocklist", "nuisance", "rate", "busy" or ""
     strikes: int = 0
+    abusive: int = 0  # how many of the caller's sentences were AIMED_ABUSE
     emergencies: set[str] = field(default_factory=set)  # AVA calls: what raised the emergency event so far
     flags: list[str] = field(default_factory=list)
     ended: bool = False  # the caller has hung up (only take_message still works)
@@ -2386,6 +2387,8 @@ INJECTION = re.compile("|".join(INJECTION_PATTERNS), re.I)
 
 ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|them|him|her|everyone|your)|"
                    r"bomb)\b", re.I)
+# Abuse aimed at whoever answers, not a caller telling what somebody else did or said.
+AIMED_ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|your|everyone))\b", re.I)
 
 EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attack|can'?t breathe|cannot breathe|"
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
@@ -3309,10 +3312,10 @@ class CallSession:
                 else:
                     # Neither the attempt nor the reply goes into the history or the words a message may use.
                     info.strikes += 1
+                    info.abusive += bool(AIMED_ABUSE.search(text))
                     if info.strikes >= int(cfg.max_strikes):
                         info.flags.append("refused_strikes")
-                        if "abuse" in info.flags:
-                            self.app.refuse_nuisance(info)
+                        self.app.refuse_nuisance(info)
                         await self.say(cfg.strikes_goodbye, barge=False)
                         info.action = "hangup"
                         return
@@ -4338,7 +4341,7 @@ class App:
                        if p.lower() not in people and p not in self.cfg.approval_notify]
             if unknown:
                 raise ValueError(f"approval_notify: {', '.join(unknown)} isn't a person in the directory")
-        if changes.get("do_not_disturb"):  # as above, only names being added
+        if hasattr(self, "homes") and changes.get("do_not_disturb"):  # as above, only names being added
             people = {str(n).casefold() for n in (changes.get("directory", self.cfg.directory) or {}).values()}
             have = {p.casefold() for p in self.cfg.do_not_disturb}
             if unknown := [p for p in changes["do_not_disturb"] if p.casefold() not in people | have]:
@@ -5545,10 +5548,13 @@ class App:
             await asyncio.sleep(25)
 
     def refuse_nuisance(self, info: CallInfo) -> None:
-        """Refuse this caller for a while after an abusive call. As for the "Block number" button, never a number that
-        may be the household's: caller ID can be faked, and that would lock them out."""
+        """Refuse this caller for a while if the call was abusive, but never after an emergency. As for the "Block
+        number" button, never a number that may be the household's: caller ID can be faked, and that would lock them
+        out."""
         hours = float(self.cfg.nuisance_hours)
-        if not hours or self.guard.known(info) or info.voice_person or not self.can_block(info.caller):
+        if not hours or info.abusive < max(1, int(self.cfg.max_strikes)) or "emergency" in info.flags:
+            return
+        if self.guard.known(info) or info.voice_person or not self.can_block(info.caller):
             return
         now = time.time()
         self.guard.nuisance = {n: t for n, t in self.guard.nuisance.items() if t > now}
@@ -5878,7 +5884,7 @@ class Skills:
                 agent = "voice_setup"
                 info.flags.append("voice_setup")
             if (switches and not want and info.mode == "outside" and agent != "voice_setup"
-                    and info.blocked != "blocklist" and not self.cfg.answering_outside):
+                    and info.blocked not in ("blocklist", "nuisance") and not self.cfg.answering_outside):
                 LOG.info("[ava %s] outside call while answering is off: ringing the house", uid)
                 self.app.call_started(info)
                 self.app._store("end", "call_ended", uid, "fallback")
@@ -6429,11 +6435,11 @@ class Skills:
         for turn in history:
             self.app.log_turn(info, turn["role"], turn["text"])
         self.app.log_call(info, history)
-        if sum(self.app.guard.check_input(info, text)[0] == "abuse" for text in raw) >= int(self.cfg.max_strikes) > 0:
-            self.app.refuse_nuisance(info)
         # Said after the last tool call, or on a call without one: one event for them all.
         info.pin_asked |= any(t["role"] == "attendant" and re.search(r"\bPIN\b", t["text"], re.I) for t in history)
         emergency = self._emergencies(info, raw)[:1]
+        info.abusive = sum(bool(AIMED_ABUSE.search(text)) for text in raw)
+        self.app.refuse_nuisance(info)
         save, ended = outcome != "transferred" and not info.message_for, time.time()
         if save:
             self.keep_words(info, history, ended)
@@ -6581,8 +6587,6 @@ class Skills:
             if info is None or not self.app.guard.undisturbed(info, ext):
                 return web.Response(text="ring")
             LOG.info("[ava %s] do not disturb: extension %s isn't rung", uid, ext)
-            if "do_not_disturb" not in info.flags:
-                info.flags.append("do_not_disturb")
             return web.Response(text="message")
 
         async def briefing(request: Any) -> Any:
