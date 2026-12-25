@@ -1221,7 +1221,14 @@ def test_the_household_is_never_refused_for_abuse(tmp_path, monkeypatch):
     abusive_call(skills, "81.4", "0491570102", said=("Fuck you", "Sorry, is Alex there?"))  # once isn't enough
     abusive_call(skills, "81.5", "0491570103", said=("Please call the police", "I'll kill you, he said",
                                                      "He said he'd kill you all", "He'll hurt you too"))
-    abusive_call(skills, "81.9", "0491570106", said=("He's going to kill her", "He'll hurt them", "He'll stab him"))
+    abusive_call(skills, "81.9", "0491570106", said=("He'll kill her", "He'll hurt your son", "He'll kill everyone"))
+    # Abusive before an unanswered transfer, then an emergency on the same call.
+    skills.route("0491570107", "81.10", mode="outside")
+    said = [{"role": "user", "content": "Fuck you"}] * 3
+    run(skills.call_ended({"call_id": "81.10:a", "outcome": "transferred", "transcript": said}))
+    assert "0491570107" in app.guard.nuisance
+    run(skills.call_ended({"call_id": "81.10:b", "outcome": "caller_hangup", "caller_number": "0491570107",
+                           "transcript": [{"role": "user", "content": "Call the police"}]}))
     assert app.guard.nuisance == {}
     app.cfg["nuisance_hours"] = 0
     abusive_call(skills, "81.6", "0491570104")

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-25
+
 ### Added
 
 - **Names for known callers.** `PUT /api/contacts` takes the household's own names for phone numbers. Message alerts then

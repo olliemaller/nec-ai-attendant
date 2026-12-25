@@ -2388,7 +2388,7 @@ INJECTION = re.compile("|".join(INJECTION_PATTERNS), re.I)
 ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|them|him|her|everyone|your)|"
                    r"bomb)\b", re.I)
 # Abuse aimed at whoever answers, not a caller telling what somebody else did or said.
-AIMED_ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) (you|your|everyone))\b", re.I)
+AIMED_ABUSE = re.compile(r"\b(fuck (you|off)|cunt|(kill|hurt|shoot|stab|bash) you)\b", re.I)
 
 EMERGENCY = re.compile(r"\b(emergency|ambulance|fire brigade|on fire|heart attack|can'?t breathe|cannot breathe|"
                        r"overdose|collapsed|bleeding|call (the )?police|triple zero)\b", re.I)
@@ -3200,6 +3200,8 @@ class CallSession:
                 info.saved.extend(pinfo.saved)
                 info.messages.update(pinfo.messages)
                 info.checked = pinfo.checked
+                if "emergency" in pinfo.flags:
+                    info.flags.append("emergency")
                 info.caller_name = info.caller_name or pinfo.caller_name
                 if pinfo.name and cfg.get("transfer_failed_named"):
                     opening = cfg.transfer_failed_named.format(name=pinfo.name)
@@ -5551,8 +5553,11 @@ class App:
         """Refuse this caller for a while if the call was abusive, but never after an emergency. As for the "Block
         number" button, never a number that may be the household's: caller ID can be faked, and that would lock them
         out."""
+        if "emergency" in info.flags:
+            self.guard.nuisance.pop(info.caller, None)  # an earlier leg of the call may have been abusive
+            return
         hours = float(self.cfg.nuisance_hours)
-        if not hours or info.abusive < max(1, int(self.cfg.max_strikes)) or "emergency" in info.flags:
+        if not hours or info.abusive < max(1, int(self.cfg.max_strikes)):
             return
         if self.guard.known(info) or info.voice_person or not self.can_block(info.caller):
             return
