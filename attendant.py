@@ -164,6 +164,8 @@ DEFAULTS: dict[str, Any] = {
     "message_alerts": "",
     # When to send that person a daily list of the calls that were refused or cut off, such as "18:00". "" = off.
     "blocked_summary": "",
+    # People in the directory who don't want calls now, e.g. ["Alex"]: strangers leave a message instead
+    "do_not_disturb": [],
     # ---- other homes: house phones here can also ask about, or control, another home's Home Assistant ----
     "home_name": "",  # this home's short name (e.g. "Home"), said in announcements at the other homes
     # Each: {"key": "beach", "name": "the beach house", "ha_url": "http://100.64.0.2", "ha_token_file": "...",
@@ -528,6 +530,8 @@ def config_problems(cfg: Config) -> list[str]:
             problems.append(f"{key} must be a number, 0 or more")
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.get("review_time", "03:30"))):
         problems.append("review_time must be a 24-hour time such as 03:30")
+    if not isinstance(cfg.get("do_not_disturb"), list) or not all(isinstance(p, str) for p in cfg["do_not_disturb"]):
+        problems.append("do_not_disturb must be a list of names from the directory")
     if not re.fullmatch(r"(([01]\d|2[0-3]):[0-5]\d)?", str(cfg.get("blocked_summary", ""))):
         problems.append('blocked_summary must be a 24-hour time such as 18:00, or "" for off')
     if cfg.get("vad_aggressiveness") not in (0, 1, 2, 3):
@@ -2491,6 +2495,14 @@ class Guard:
             return "injection", self.cfg.deflect_reply
         return "ok", ""
 
+    def undisturbed(self, info: CallInfo, ext: str) -> bool:
+        """Whether this phone's owner has do-not-disturb on. House phones, allowlisted numbers and verified household
+        members always get through."""
+        if self.known(info) or info.voice_person:
+            return False
+        name = str(self.cfg.directory.get(ext, "")).casefold()
+        return bool(name) and name in {p.casefold() for p in self.cfg.do_not_disturb}
+
     def dial_refusal(self, info: CallInfo, ext: str, dial: str) -> str:
         """'' when this extension may be dialled on this call, otherwise why not."""
         if not re.fullmatch(self.cfg.dial_allowed, dial):
@@ -2499,6 +2511,8 @@ class Guard:
             return "outside callers can't be put through to that extension: offer to take a message"
         if info.mode != "internal" and info.after_hours:
             return "It's after hours, so nobody can be put through now: offer to take a message instead"
+        if self.undisturbed(info, ext):
+            return f"{self.cfg.directory[ext]} can't come to the phone now: offer to take a message instead"
         return ""
 
     def transfer_refusal(self, info: CallInfo, ext: str, dial: str, name: str) -> str:
@@ -4324,6 +4338,11 @@ class App:
                        if p.lower() not in people and p not in self.cfg.approval_notify]
             if unknown:
                 raise ValueError(f"approval_notify: {', '.join(unknown)} isn't a person in the directory")
+        if changes.get("do_not_disturb"):  # as above, only names being added
+            people = {str(n).casefold() for n in (changes.get("directory", self.cfg.directory) or {}).values()}
+            have = {p.casefold() for p in self.cfg.do_not_disturb}
+            if unknown := [p for p in changes["do_not_disturb"] if p.casefold() not in people | have]:
+                raise ValueError(f"do_not_disturb: {', '.join(unknown)} isn't a person in the directory")
         voices = self.tts.voices() if "voice" in changes and hasattr(self.tts, "voices") else None
         if voices is not None and changes["voice"] not in voices:
             raise ValueError(f"voice must be one of: {', '.join(sorted(voices))}")
@@ -6554,6 +6573,18 @@ class Skills:
             return web.Response(text=self.route(q.get("caller"), q.get("uid"), q.get("agent", ""), q.get("from_uid", ""),
                                                 q.get("mode", ""), switches))
 
+        async def ring(request: Any) -> Any:
+            """Asked by the dialplan just before a transfer rings a house phone. "message": do-not-disturb is on, so
+            treat it as unanswered. A call it doesn't know rings: better a ring too many than a missed call."""
+            uid, ext = self._uid(request.query.get("uid")), request.query.get("ext", "")
+            info = self.calls.get(uid) or self.recent.get(uid)
+            if info is None or not self.app.guard.undisturbed(info, ext):
+                return web.Response(text="ring")
+            LOG.info("[ava %s] do not disturb: extension %s isn't rung", uid, ext)
+            if "do_not_disturb" not in info.flags:
+                info.flags.append("do_not_disturb")
+            return web.Response(text="message")
+
         async def briefing(request: Any) -> Any:
             uid = request.query.get("uid")
             info = self.calls.get(self._uid(uid))
@@ -6587,6 +6618,7 @@ class Skills:
 
         app = web.Application(middlewares=[guard], client_max_size=256 * 1024)
         app.router.add_get("/ava/route", route)
+        app.router.add_get("/ava/ring", ring)
         app.router.add_get("/ava/briefing", briefing)
         app.router.add_post("/ava/call-ended", ended)
         app.router.add_post("/mcp", mcp)

@@ -206,6 +206,7 @@ SETTINGS: dict[str, tuple[str, Any]] = {
     "approval_timeout": ("approval_timeout", int),
     "message_alerts": ("message_alerts", "text0:40"),
     "blocked_summary": ("blocked_summary", "time0"),
+    "do_not_disturb": ("do_not_disturb", "people"),
     # ---- AI and speech ----
     "llm_url": ("llm_url", "url"),
     "llm_model": ("llm_model", "text:80"),
@@ -315,6 +316,10 @@ def _check_kind(key: str, kind: Any, value: Any) -> Any:
         if not isinstance(value, list) or not all(isinstance(v, str) and v in TWO_FACTOR_ACTIONS for v in value):
             raise ValueError(f"{key} must be a list from: {', '.join(TWO_FACTOR_ACTIONS)}")
         return [a for a in TWO_FACTOR_ACTIONS if a in value]
+    if kind == "people":
+        if not isinstance(value, list) or len(value) > 50 or not all(isinstance(p, str) for p in value):
+            raise ValueError(f"{key} must be a list of names")
+        return list(dict.fromkeys(_text(key, p, 40, False) for p in value))
     if kind == "approval":
         if not isinstance(value, dict) or len(value) > 50:
             raise ValueError(f"{key} must map people to notify services such as mobile_app_sams_phone")
@@ -767,12 +772,18 @@ class Store:
             })
         return out
 
-    def list_calls(self, limit: int = 50, before: str | None = None) -> list[dict[str, Any]]:
+    def list_calls(self, limit: int = 50, before: str | None = None, said: str = "") -> list[dict[str, Any]]:
+        """said: words to look for; each call then has "said", whether the caller or the attendant spoke them."""
         limit = max(1, min(int(limit), 500))
-        if before:
-            return self._calls("WHERE c.started_epoch < (SELECT started_epoch FROM calls WHERE id = ?)",
-                               (before,), limit)
-        return self._calls("", (), limit)
+        where = "WHERE c.started_epoch < (SELECT started_epoch FROM calls WHERE id = ?)" if before else ""
+        calls = self._calls(where, (before,) if before else (), limit)
+        if said:
+            ids = {r["call_id"] for r in self.db.execute(
+                "SELECT DISTINCT call_id FROM turns WHERE role IN ('caller', 'attendant')"
+                " AND instr(lower(text), lower(?))", (said,))}
+            for call in calls:
+                call["said"] = call["id"] in ids
+        return calls
 
     def get_call(self, call_id: str) -> dict[str, Any] | None:
         call = self.call_summary(call_id)
@@ -976,7 +987,8 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
             limit = int(request.query.get("limit", 50))
         except ValueError:
             return bad("limit must be a number")
-        return web.json_response(store.list_calls(limit, request.query.get("before") or None))
+        return web.json_response(store.list_calls(limit, request.query.get("before") or None,
+                                                   request.query.get("said", "")[:100]))
 
     async def get_call(request: web.Request) -> web.Response:
         call = store.get_call(request.match_info["id"])

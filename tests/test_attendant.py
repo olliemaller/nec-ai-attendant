@@ -1015,6 +1015,19 @@ def store_app(tmp_path, replies, texts):
     return app, seen
 
 
+def test_calls_can_be_searched_by_what_was_said(tmp_path):
+    app, _ = store_app(tmp_path, [], [])
+    for uid in ("1.1", "1.2"):
+        info = at.CallInfo(uid, caller="0491570157", call_id=uid)
+        app.call_started(info)
+        app.log_turn(info, "caller", "It's about the Plumber" if uid == "1.1" else "100% sure")
+        app.log_turn(info, "system", "safeguard: plumber")
+    said = lambda words: {c["id"]: c["said"] for c in app.store.list_calls(said=words)}  # noqa: E731
+    assert said("plumber") == {"1.1": True, "1.2": False}
+    assert said("100%") == {"1.1": False, "1.2": True} and not any(said("safeguard").values())
+    assert "said" not in app.store.list_calls()[0]
+
+
 def test_calls_turns_and_messages_are_logged(tmp_path):
     async def go():
         app, _ = store_app(tmp_path, [

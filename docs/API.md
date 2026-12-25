@@ -8,7 +8,8 @@ All JSON. Times ISO 8601 with offset.
 - GET  /api/status -> {"version","uptime_s","answering_outside":bool,"active_calls":int,
         "models":{"stt","tts","llm"},"last_call_at"}. active_calls counts AudioSocket calls and live AVA
         calls (0.13.0+; an AVA call whose end-of-call webhook never came stops counting after an hour).
-- GET  /api/calls?limit=50&before=<id> -> [{"id","started_at","ended_at","caller","caller_name",
+- GET  /api/calls?limit=50&before=<id>&said=<words> (said, since 0.18.0: adds "said":bool to each call, whether
+        the words were spoken in it) -> [{"id","started_at","ended_at","caller","caller_name",
         "mode":"outside|internal","outcome":"transfer|message|hangup|caller_hung_up|fallback"|null,
         "target","target_name","extension","status":"live|done","allowlisted":bool,"flags":[str],
         "duration_s","first_words_ms_avg","recording":bool,
@@ -138,6 +139,9 @@ All JSON. Times ISO 8601 with offset.
         voice_answer_start_within (0 to 5 s, 0 = off), approval_notify ({person in the directory: "mobile_app_..."},
         a leading "notify." is dropped), approval_required (bool), approval_timeout (15 to 120 s);
         message_alerts (text, a person in approval_notify or "" = off, the default; see "Message alerts");
+        do_not_disturb ([names from the directory], since 0.18.0): people outside callers can't be put through to; house
+        phones, allowlisted numbers and verified household members still are. The dialplan must ask
+        GET /ava/ring?uid=<call id>&ext=<extension> -> "ring"|"message" before it rings a phone for AVA.
         blocked_summary ("HH:MM", or "" = off, the default): the time of the daily summary of refused calls, sent
         to the person in message_alerts, so it needs one.
         A PUT that changes

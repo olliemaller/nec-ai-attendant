@@ -1139,6 +1139,52 @@ def test_the_answering_and_recording_switches_reach_the_dialplan(tmp_path, monke
     assert skills.route("0491570158", "70.91", mode="outside") == "receptionist_screen"  # an older dialplan
 
 
+def test_do_not_disturb_takes_a_message_but_lets_the_family_through(tmp_path, monkeypatch):
+    skills, _ = skills_for(tmp_path, monkeypatch, do_not_disturb=["alex"])
+    app = skills.app
+    app.store.set_numbers("allow", ["0491570100"])
+    skills.route("0491570157", "90.1", mode="outside")
+    skills.route("0491570100", "90.2", mode="outside")
+    skills.route("104", "90.3", mode="internal")
+    skills.route("0491570158", "90.4", mode="outside")
+    skills.calls["90.4"].voice_person = "Sam"
+
+    async def go():
+        async with TestClient(TestServer(skills.web_app())) as client:
+            async def ask(uid, ext="103"):
+                r = await client.get("/ava/ring", params={"uid": uid, "ext": ext},
+                                     headers={"Authorization": f"Bearer {TOKEN}"})
+                return await r.text()
+
+            assert (await client.get("/ava/ring", params={"uid": "90.1", "ext": "103"})).status == 401
+            assert await ask("90.1") == await ask("90.1:abc") == "message"
+            assert await ask("90.1", "104") == await ask("90.1", "101") == await ask("90.1", "") == "ring"
+            assert [await ask(uid) for uid in ("90.2", "90.3", "90.4", "99.9", "")] == ["ring"] * 5
+
+    run(go())
+    assert skills.calls["90.1"].flags.count("do_not_disturb") == 1
+    guard, stranger = app.guard, skills.calls["90.1"]
+    assert "Alex can't come to the phone" in guard.dial_refusal(stranger, "103", "PJSIP/103@nec-sl2100")
+    assert guard.dial_refusal(skills.calls["90.2"], "103", "PJSIP/103@nec-sl2100") == ""
+
+
+def test_do_not_disturb_setting_takes_people_in_the_directory(tmp_path, monkeypatch):
+    from attendant_store import check_settings
+
+    app = skills_for(tmp_path, monkeypatch)[0].app
+    app.apply_settings(check_settings({"do_not_disturb": ["Alex", "Alex"]}))
+    assert app.settings()["do_not_disturb"] == ["Alex"]
+    with pytest.raises(ValueError, match="Robin"):
+        app.apply_settings(check_settings({"do_not_disturb": ["Alex", "Robin"]}))
+    app.apply_settings(check_settings({"directory": {"104": "Sam"}}))
+    app.apply_settings(check_settings({"do_not_disturb": ["Alex", "Sam"]}))  # Alex left the directory since
+    app.apply_settings(check_settings({"do_not_disturb": []}))
+    assert app.cfg["do_not_disturb"] == []
+    for bad in ("Alex", [1], [""], ["x"] * 51):
+        with pytest.raises(ValueError):
+            check_settings({"do_not_disturb": bad})
+
+
 def abusive_call(skills, uid, caller, said=("Fuck you",) * 3, **over):
     skills.route(caller, uid, mode="outside")
     for key, value in over.items():
