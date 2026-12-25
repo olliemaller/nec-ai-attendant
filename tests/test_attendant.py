@@ -1358,6 +1358,34 @@ def test_http_api(tmp_path):
     asyncio.run(go())
 
 
+def test_contacts_round_trip(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from attendant_store import Store, make_api
+
+    store = Store(str(tmp_path / "a.db"), str(tmp_path / "rec"))
+    api = make_api(store, "t0ken", lambda: {}, lambda: {}, lambda c: None)
+
+    async def go():
+        async with TestClient(TestServer(api)) as c:
+            h = {"Authorization": "Bearer t0ken"}
+            assert (await c.put("/api/contacts", json=[])).status == 401
+            r = await c.put("/api/contacts", headers=h, json=[
+                {"number": "+61 491 570 156", "name": " Zo\u00eb\n{{ x }} "}, {"number": "0491570156", "name": "Zo\u00eb"},
+                {"number": "0491 570 157", "name": "  "}, {"number": True, "name": "No"}, {"name": "No"}, "junk",
+                {"number": "0491570158", "name": 5}])
+            assert r.status == 200 and await r.json() == [{"number": "0491570156", "name": "Zo\u00eb"}]
+            assert await (await c.get("/api/contacts", headers=h)).json() == [{"number": "0491570156", "name": "Zo\u00eb"}]
+            assert store.contact("+61491570156") == store.contact("0491570156") == "Zo\u00eb"
+            assert store.contact("0491570157") == store.contact("") == ""
+            for bad in ({"number": "1"}, [{}] * 2001):
+                assert (await c.put("/api/contacts", json=bad, headers=h)).status == 400
+            assert store.contact("0491570156") == "Zo\u00eb"  # a refused list changes nothing
+            assert await (await c.put("/api/contacts", json=[], headers=h)).json() == []
+
+    asyncio.run(go())
+
+
 def test_after_hours_settings_round_trip():
     from attendant_store import check_settings
 

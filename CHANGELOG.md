@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Names for known callers.** `PUT /api/contacts` takes the household's own names for phone numbers. Message alerts then
+  say "Jordan (saved as Nan, ***000)", and the Home Assistant call event has the name as `contact`. The AI never sees or
+  says these names, and they decide nothing, because caller ID can be faked.
+
 ## [0.17.0] - 2026-12-24
 
 ### Added

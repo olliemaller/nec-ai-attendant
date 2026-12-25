@@ -24,6 +24,9 @@ All JSON. Times ISO 8601 with offset.
         A household member can also set "done" by phone ("mark that as heard"); fetch the list again to see it.
 - GET/PUT /api/lists/{allow|block} -> ["0491570123", ...]  (PUT: strings or whole numbers only; anything
         else in the list is ignored; returns the cleaned, sorted list)
+- GET/PUT /api/contacts -> [{"number":"0491570123","name":"Nan"}, ...]  (since 0.18.0; the household's own names for
+        numbers. PUT replaces them all, at most 2000; a row without a number or a name is ignored. Shown in message
+        alerts and sent as "contact" with the Home Assistant call event. The AI never gets them: caller ID can be faked)
 - GET  /api/settings -> {"answering_outside","voice","barge_rms","barge_echo_factor",
         "max_call_seconds","record_calls","after_hours_enabled":bool,"after_hours_start":"HH:MM",
         "after_hours_end":"HH:MM","after_hours_weekend_start":"HH:MM"|"" (as on weekdays),
@@ -182,7 +185,7 @@ at start.
 ## Home Assistant events (fired by the engine via HA REST, unchanged names)
 event_type `nec_ai_attendant_call` (configurable: ha_event_type), data {"stage":
 "answered|transfer|message|emergency|ended", "call_id","caller","caller_name","mode","target"
-(the extension),"extension","target_name"; message adds "for_person","callback_number","message";
+(the extension),"extension","target_name","contact" (the saved name, "" for none); message adds "for_person","callback_number","message";
 emergency adds "said"; ended adds "outcome"}. No "transfer" is fired after the caller has hung up.
 On an AVA call, "emergency" is fired at the next tool call after the words. If no tool call showed them,
 even after an earlier one, one event comes from AVA's end-of-call report, before "ended", with

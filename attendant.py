@@ -4287,6 +4287,11 @@ class App:
     def numbers(self, kind: str) -> set[str]:
         return set(self._store("lists", "numbers", kind) or [])
 
+    def contact(self, info: CallInfo) -> str:
+        """The household's own name for an outside caller's number, or "". Caller ID can be faked, so it's only for
+        the household to see: never in a prompt, said to a caller, or used to decide anything."""
+        return "" if info.mode == "internal" else self._store("contacts", "contact", info.caller) or ""
+
     def settings(self) -> dict[str, Any]:
         from attendant_store import SETTINGS
 
@@ -4955,7 +4960,7 @@ class App:
             return  # a test call announces nothing
         data = {"stage": stage, "call_id": info.call_id, "mode": info.mode, "caller": info.caller,
                 "caller_name": info.caller_name, "target": info.target, "extension": info.target,
-                "target_name": info.name, **extra}
+                "target_name": info.name, "contact": self.contact(info), **extra}
         for key, home in self.homes.items():
             if stage in home.get("announce_stages", ["transfer", "message"]):
                 self.spawn(self.home_announce(key, data))
@@ -5442,6 +5447,8 @@ class App:
                                    if self.addressed_to(for_person, n)]
         title = f"{'Urgent phone' if urgent else 'Phone'} message{' for ' if names else ''}{' and '.join(names)}"
         number = "house phone" if info.mode == "internal" else mask_number(info.caller) or "withheld number"
+        if contact := self.contact(info):
+            number = f"saved as {contact}, {number}"
         # Not quoted: a PIN or the check words could be in it.
         if info.checked or info.voice_person or info.after_call:
             text = f"Someone ({number}) left a message. Read it on the dashboard."
