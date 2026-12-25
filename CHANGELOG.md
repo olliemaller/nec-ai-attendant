@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-25
+
+### Added
+
+- `GET /api/v1/health` checks the parts a call depends on: the phone system's line, AVA, speech, the language model
+  and Home Assistant. Each has how long it took and, when it isn't answering, since when. They are also checked every
+  minute. Set `ava_health_url` and `phone_line` to include AVA and the line.
+
 ## [0.18.0] - 2026-12-25
 
 ### Added

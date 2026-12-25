@@ -57,6 +57,8 @@
     "192.0.2.60",
     "192.0.2.28"
   ],
+  "ava_health_url": "",
+  "phone_line": "",
   "ari_url": "",
   "ari_user": "attendant",
   "ari_secret_file": "/etc/nec-ai-attendant.ari-secret",

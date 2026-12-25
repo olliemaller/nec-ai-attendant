@@ -265,6 +265,10 @@ DEFAULTS: dict[str, Any] = {
     "skills_port": 0,  # e.g. 8097
     "skills_token_file": "/etc/nec-ai-attendant.skills-token",
     "skills_peers": ["192.0.2.60", "192.0.2.28"],  # AVA and the PBX: nobody else may use the skills port
+    # For the health page: where AVA answers /engine, /llm and /speech with 200 while each works, e.g.
+    # "https://192.0.2.10:8443/ava", and the phone system's line on the PBX, e.g. "PJSIP/pbx-trunk". "" = not checked.
+    "ava_health_url": "",
+    "phone_line": "",
     # Voice ID and keypad PIN on AVA calls: this box listens to the call through FreePBX's ARI (snoop channels
     # into externalMedia RTP here, keypad digits from ARI events). Off while ari_url or skills_rtp_host is empty.
     "ari_url": "",  # e.g. http://192.0.2.28:8088/ari
@@ -548,6 +552,10 @@ def config_problems(cfg: Config) -> list[str]:
         problems.append('message_alerts must be the name of a person with a phone in approval_notify, or "" for off')
     elif problem := message_alerts_problem(cfg["message_alerts"], targets):
         problems.append(problem)
+    if not re.fullmatch(r"(https?://\S+)?", str(cfg.get("ava_health_url", ""))):
+        problems.append('ava_health_url must be an address such as https://192.0.2.10:8443/ava, or "" for off')
+    if not re.fullmatch(r"(\w+/[\w.-]+)?", str(cfg.get("phone_line", ""))):
+        problems.append('phone_line must be a line on the PBX such as PJSIP/pbx-trunk, or "" for off')
     problems += other_home_problems(cfg.get("other_homes"))
     return problems
 
@@ -4156,6 +4164,8 @@ class App:
         self.brain = Brain(self)
         self.guard = Guard(cfg)
         self.started = time.time()
+        self.down_since: dict[str, float] = {}  # part of the call path -> when a check first found it down
+        self.health_http: Any = None
         self.fixed: list[str] = []  # phrases pre-spoken at start (fixed_phrases)
         self.testing: CallInfo | None = None  # the test call from the dashboard in progress, if any
         self.test_history: list[dict[str, Any]] = []
@@ -4401,6 +4411,57 @@ class App:
             "updater": self.updater_dir() is not None,
             "skills": self.skills_status(),
         }
+
+    async def health(self) -> list[dict[str, Any]]:
+        """What a call needs besides this service, checked now: {key, ok, ms, since} each. Parts not set up are left out."""
+        import httpx
+
+        if self.health_http is None:  # kept: making one loads every certificate
+            self.health_http = httpx.AsyncClient(timeout=HEALTH_TIMEOUT)
+
+        async def web(url: str, **headers: str) -> bool:
+            return (await self.health_http.get(url, headers=headers)).status_code == 200
+
+        async def line(tap: Any, name: str) -> bool:
+            return (await tap._req("GET", f"/endpoints/{name}") or {}).get("state") == "online"
+
+        checks: dict[str, Any] = {}
+        tap = self.skills.tap if self.skills is not None else None
+        if tap is not None and self.cfg.get("phone_line"):
+            checks["line"] = line(tap, self.cfg.phone_line)
+        if base := str(self.cfg.get("ava_health_url") or "").rstrip("/"):
+            checks |= {key: web(f"{base}/{path}") for key, path in
+                       (("ava", "engine"), ("speech", "speech"), ("llm", "llm"))}
+        if self.ha_token:
+            checks["home_assistant"] = web(f"{self.cfg.ha_url.rstrip('/')}/api/", Authorization=f"Bearer {self.ha_token}")
+
+        async def check(key: str, asked: Any) -> dict[str, Any]:
+            start, why = time.monotonic(), "wrong answer"
+            try:
+                async with asyncio.timeout(HEALTH_TIMEOUT):
+                    ok = await asked
+            except Exception as exc:  # noqa: BLE001  whatever went wrong, it isn't answering
+                ok, why = False, type(exc).__name__
+            if ok:
+                if self.down_since.pop(key, None):
+                    LOG.info("health: %s answers again", key)
+            elif key not in self.down_since:
+                self.down_since[key] = time.time()
+                LOG.warning("health: %s isn't answering (%s)", key, why)
+            return {"key": key, "ok": ok, "ms": round((time.monotonic() - start) * 1000) if ok else None,
+                    "since": None if ok else dt.datetime.fromtimestamp(
+                        self.down_since[key], ZoneInfo(self.cfg.timezone)).isoformat(timespec="seconds")}
+
+        return list(await asyncio.gather(*(check(k, c) for k, c in checks.items())))
+
+    async def watch_health(self) -> None:
+        """Checks every minute, so the health page can say since when a part is down."""
+        while True:
+            try:
+                await self.health()
+            except Exception as exc:  # noqa: BLE001  the next check may work
+                LOG.warning("health: check failed (%s)", type(exc).__name__)
+            await asyncio.sleep(60)
 
     def busy(self) -> int:
         """Live calls of both kinds: answered here (AudioSocket) and AVA's (routed, end-of-call webhook not yet in).
@@ -5753,6 +5814,7 @@ SKILL_NAMES = ("take_message", "read_messages", "house_control", "look_up", "ann
                "verify_caller", "voice_result", "pin_result", "approval_result")
 HANDOFF_AGENTS = ("concierge", "house_control")  # Agents a call can be handed to mid-call (ava_agents keys)
 HANDOFF_WITHIN = 1800  # seconds: a handover must come from a call that started this recently
+HEALTH_TIMEOUT = 4  # seconds for each part on the health page; the dashboard gives up on the whole answer after 5
 AVA_CALL_STALE_S = 3600  # an AVA call this old whose end-of-call webhook never came no longer counts as live
 VOICE_RESULT_TOOL = {"type": "function", "function": {
     "name": "voice_result",
@@ -6983,6 +7045,7 @@ async def serve(cfg: Config) -> None:
     app.spawn(purge())
     app.spawn(app.nightly_review())
     app.spawn(app.blocked_summaries())
+    app.spawn(app.watch_health())
     app.spawn(app.tts.warm(fixed))
     # The rules and tools are the same for every call: put them in llama's prompt cache before the first one.
     app.spawn(app.brain.warm(CallInfo("startup"), []))

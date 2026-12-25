@@ -37,7 +37,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("attendant.store")
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 SCHEMA_VERSION = 1  # PRAGMA user_version: raise it with each new step in Store.__init__ (1 = 0.13.0)
 
 SCHEMA = """
@@ -982,6 +982,11 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
     async def get_status(_: web.Request) -> web.Response:
         return web.json_response(status())
 
+    async def get_health(_: web.Request) -> web.Response:
+        if engine is None or not hasattr(engine, "health"):
+            return bad("not available", 404)
+        return web.json_response({"parts": await engine.health()})
+
     async def get_calls(request: web.Request) -> web.Response:
         try:
             limit = int(request.query.get("limit", 50))
@@ -1383,6 +1388,7 @@ def make_api(store: Store, token: str, status: Callable[[], dict[str, Any]],
     app.router.add_delete("/api/v1/learning/lessons/{id}", delete_lesson)
     app.router.add_post("/api/v1/learning/review", post_review)
     app.router.add_get("/api/status", get_status)
+    app.router.add_get("/api/v1/health", get_health)
     app.router.add_get("/api/calls", get_calls)
     app.router.add_get("/api/calls/{id}", get_call)
     app.router.add_get("/api/calls/{id}/recording", get_recording)

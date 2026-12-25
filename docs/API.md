@@ -152,6 +152,8 @@ All JSON. Times ISO 8601 with offset.
 - GET  /api/status also has "restart_needed": [setting names that wait for a restart] and "updater": bool.
         "skills": null when Skills for AVA are off, else {"port", "ava_calls_open", "voice_and_pin":
         "off" | "connected" | "disconnected"}.
+- GET  /api/v1/health -> {"parts": [{"key", "ok", "ms", "since"}]} (0.19.0+). key: "line", "ava", "speech", "llm",
+        "home_assistant"; parts that aren't set up are left out. ms is null when not ok, since is null when ok.
 - GET  /api/v1/homes -> [{key, name, ha_url, ..., "token_set": bool}] (tokens are never returned).
 - PUT  /api/v1/homes/{key}/token {"token": "..."} | {"token": null} -> the list above; stored in the engine's
         data folder, mode 600. 404 for an unknown key.
