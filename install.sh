@@ -36,8 +36,8 @@ chmod 644 "$ENVF"
 
 echo "== Voice models (downloaded now, at install: the running attendant never downloads anything) =="
 K=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
-[ -s voices/kokoro-v1.0.onnx ] || curl -fsSL -o voices/kokoro-v1.0.onnx "$K/kokoro-v1.0.onnx"
-[ -s voices/voices-v1.0.bin ] || curl -fsSL -o voices/voices-v1.0.bin "$K/voices-v1.0.bin"
+[ -s voices/kokoro-v1.0.onnx ] || { curl -fsSL -o voices/kokoro-v1.0.onnx.part "$K/kokoro-v1.0.onnx"; mv voices/kokoro-v1.0.onnx.part voices/kokoro-v1.0.onnx; }
+[ -s voices/voices-v1.0.bin ] || { curl -fsSL -o voices/voices-v1.0.bin.part "$K/voices-v1.0.bin"; mv voices/voices-v1.0.bin.part voices/voices-v1.0.bin; }
 V=voices/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
 VSUM=98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5
 if [ ! -s "$V" ] || ! echo "$VSUM  $V" | sha256sum -c --quiet 2>/dev/null; then

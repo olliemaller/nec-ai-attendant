@@ -234,7 +234,7 @@ AVA: the tool that needs approval returns {"speak": "I've sent a request to your
 `approval_result` (or the same tool again) waits up to 15 s and returns the result, or {"status": "still
 waiting for their phone"} to be called again.
 
-## Message alerts (next release)
+## Message alerts (0.15.0 and later)
 message_alerts names the person whose phone gets the messages for nobody with one of their own; "" is off. PUT
 /api/settings refuses a name without an entry in approval_notify (as it is after that same PUT) with 400
 `{"error": "message_alerts: Kim has no phone in approval_notify; add it there first, or use \"\" for off"}`, and the
