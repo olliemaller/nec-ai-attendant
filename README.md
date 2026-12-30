@@ -344,5 +344,4 @@ credit Oliver Maller.
 
 ## Contributing
 
-By sending a change, you confirm it is yours to give, you keep your copyright, and you let Oliver Maller use and license
-it under any terms, including the business licence. Changes to `speech/` are under the GPL 3.0 or later.
+Contributions need the terms in [CONTRIBUTING.md](CONTRIBUTING.md).

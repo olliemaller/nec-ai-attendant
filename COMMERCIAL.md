@@ -1,56 +1,68 @@
-# Business licence
+# Business use
 
-This software is free for home and other non-commercial use under the
-[PolyForm Noncommercial License 1.0.0](LICENSE.md). Any other use needs a paid
-business licence from Oliver Maller.
+**nec-ai-attendant** (the **Software**) is Copyright (c) 2026 Oliver Maller. All rights not expressly granted are reserved.
 
-## Do I need one?
+The Software is offered to the public only under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) (the **Public
+Licence**). Any use it doesn't permit needs a written licence signed by Oliver Maller (a **Business
+Licence**). This page is a summary. If it differs from the Public Licence or from a signed Business Licence, those decide.
 
-| You are | Licence |
+## 1. When you need a Business Licence
+
+| Use | Licence |
 |---|---|
-| Using it at home, for yourself or your family | Free |
-| Learning, testing or building a hobby project for yourself, not for a business | Free |
-| A charity, school, public research, health or safety organisation, or government | Free |
-| A business using it to answer its phones | Business licence |
-| An installer or IT company setting it up for paying customers | Business licence |
-| Selling it, hosting it, or putting it in a product or service | Business licence |
+| At home, for yourself or your family | Public Licence, free |
+| Learning, testing or a hobby project for yourself, with no commercial purpose expected | Public Licence, free |
+| By a charity, school, public research, public health or safety organisation, environmental organisation or government | Public Licence, free |
+| Using it to answer or handle a business's calls | **Business Licence** |
+| Trialling or evaluating it for a business | **Business Licence** (ask: a trial may be free) |
+| Installing, configuring or supporting it for paying customers | **Business Licence** |
+| Selling, renting or hosting it, or including it in a product or service | **Business Licence** |
 
-Not sure? Ask first. LICENSE.md decides if this table and the licence ever differ.
+## 2. No licence without a signed agreement
 
-## What a business licence covers
+- Asking for a quote, receiving a reply, or paying without a signed agreement doesn't give you a Business Licence.
+- Silence or delay in objecting to a use is not permission for it and waives no right.
+- A Business Licence covers only the business, sites and uses it names.
 
-- Use of the software in your business, on the terms we agree in writing
-- The right to change it for your own use
-- Setup help and support, if you want them, quoted separately
+## 3. Use outside a licence
 
-Installers and anyone reselling or hosting it need this written into their agreement.
+Commercial use without a Business Licence is outside the Public Licence and may infringe copyright. The Public Licence
+says when its rights end and how a first breach can be put right. Oliver Maller reserves every right and remedy the law
+gives, including to have the use stopped and to claim damages or an account of profits.
 
-## Credit
+## 4. Ownership and credit
 
-Every copy you pass on, changed or not, free or paid, keeps the `Required Notice`
-lines from LICENSE.md. If your version has an About or Help page, please also show:
+- The Software is licensed, not sold. No licence transfers ownership of it.
+- Everyone who gets any part of the Software from you must also get the `Required Notice` lines in
+  [LICENSE.md](LICENSE.md), whether or not you changed it. Removing them breaches the Public Licence.
+- If your version has an About, Help or credits page, please also show: "Based on nec-ai-attendant by Oliver Maller".
 
-> Based on nec-ai-attendant by Oliver Maller
+## 5. Names
 
-## Price
+No licence here gives any right to use Oliver Maller's name, or the project's name or logo, to suggest that he made,
+approved or supports your product. You may use them to give the credit above and to say truthfully what your product is
+based on.
 
-Priced by the number of sites and how you use it. Contact me for a quote.
+## 6. The speech program
 
-## Contact
+The program in [`speech/`](speech) is a separate work under the [GPL 3.0 or later](speech/LICENSE). Anyone, businesses
+included, may use it under those terms. Nothing on this page adds to or limits them, and a Business Licence isn't needed
+for it.
 
-Use the contact section at <https://maller.com.au/#contact>. Say who you are, how many
-sites you have, and what you want to do with it.
+## 7. No warranty
 
-## The speech program
+As far as the law allows, the Software comes as is, without any warranty or condition, and without liability, as the
+Public Licence says. **It is not an emergency service and must not be relied on to make, answer or pass on emergency
+calls.** Nothing here excludes, restricts or modifies any right that by law can't be excluded, including under the
+Australian Consumer Law.
 
-The program in [`speech/`](speech) that turns text into sound is separate and under the
-[GPL 3.0 or later](speech/LICENSE). Anyone, businesses included, may use it free under
-those terms. A business licence isn't needed for it and doesn't change its terms.
+## 8. Earlier versions
 
-## Earlier versions
+Version 0.19.0 and earlier were released under the MIT licence and stay under it. This page applies to later versions.
 
-Version 0.19.0 and earlier (dashboard 0.16.0 and earlier) were released under the MIT
-licence and stay under it. This page applies to later versions.
+## 9. Getting a Business Licence
 
-There is no warranty unless a signed agreement says otherwise. NEC and SL2100 belong to
-their owners. This project is not made or endorsed by NEC.
+Use the contact section at <https://maller.com.au/#contact>. Say who you are, how many sites you have and what you want
+to do. Prices depend on the number of sites and the use, and are given in a written quote.
+
+NEC and SL2100 belong to their owners. This project is not made or endorsed by NEC.
