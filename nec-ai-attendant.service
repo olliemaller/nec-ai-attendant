@@ -1,7 +1,7 @@
 [Unit]
 Description=NEC AI phone attendant (AudioSocket + FastAGI)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target nec-ai-attendant-speech.service
+Wants=network-online.target nec-ai-attendant-speech.service
 
 [Service]
 User=nec-ai-attendant

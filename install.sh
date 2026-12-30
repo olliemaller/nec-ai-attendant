@@ -15,15 +15,20 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq python3-venv curl espeak-ng >/dev/null
 
-mkdir -p "$APP/voices" "$DATA"
+mkdir -p "$APP/voices" "$APP/speech" "$DATA"
 install -m 644 "$SRC/attendant.py" "$SRC/attendant_store.py" "$SRC/voiceid.py" "$SRC/updater.py" \
   "$SRC/requirements.txt" "$APP/"
+install -m 644 "$SRC/speech/speech_server.py" "$SRC/speech/requirements.txt" "$SRC/speech/LICENSE" "$APP/speech/"
 [ -f "$CONF" ] || install -m 640 "$SRC/config.example.json" "$CONF"
 
 cd "$APP"
 [ -x venv/bin/python ] || python3 -m venv venv
 venv/bin/pip install -q --upgrade pip
 venv/bin/pip install -q -r requirements.txt
+# The speech program is separate (GPL): its own packages, its own service.
+[ -x speech-venv/bin/python ] || python3 -m venv speech-venv
+speech-venv/bin/pip install -q --upgrade pip
+speech-venv/bin/pip install -q -r speech/requirements.txt
 if command -v nvidia-smi >/dev/null 2>&1; then
   venv/bin/pip install -q nvidia-cublas-cu12 'nvidia-cudnn-cu12==9.*'
 fi
@@ -55,7 +60,7 @@ W=$(venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1])).get(
 runuser -u nec-ai-attendant -- env HF_HOME="$DATA/hf" HF_HUB_OFFLINE=0 HF_HUB_DISABLE_TELEMETRY=1 \
   venv/bin/python -c 'import sys; from faster_whisper.utils import download_model; print(download_model(sys.argv[1]))' "$W"
 
-install -m 644 "$SRC/nec-ai-attendant.service" /etc/systemd/system/
+install -m 644 "$SRC/nec-ai-attendant.service" "$SRC/nec-ai-attendant-speech.service" /etc/systemd/system/
 
 echo "== Updater (installs releases when the dashboard asks; runs as root, checks checksums, rolls back) =="
 install -d -m 2770 -o root -g nec-ai-attendant /var/lib/nec-ai-attendant-updater
@@ -64,6 +69,8 @@ install -m 644 "$SRC/systemd/nec-ai-attendant-updater.service" "$SRC/systemd/nec
   /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now nec-ai-attendant-updater.path
+systemctl enable nec-ai-attendant-speech
+systemctl restart nec-ai-attendant-speech
 if [ "${INSTALL_NO_START:-0}" = 1 ]; then
   echo "Installed. Not started (INSTALL_NO_START=1): start it with systemctl enable --now nec-ai-attendant"
   exit 0

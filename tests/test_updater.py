@@ -208,6 +208,23 @@ def test_the_engine_settings_check_runs_as_the_service_user(env, monkeypatch, tm
     assert seen == ["nec-ai-attendant"]
 
 
+@pytest.mark.parametrize("name", ["speech/speech_server.py", "nec-ai-attendant-speech.service"])
+def test_a_changed_speech_program_needs_install_sh(env, monkeypatch, name):
+    installed = env["units"] / name if name.endswith(".service") else env["app"] / name
+    installed.parent.mkdir(exist_ok=True)
+    installed.write_text("same\n")
+    monkeypatch.setattr(up, "healthy", lambda name, version, wait_s=0: True)
+    for text, code in (("changed\n", 1), ("same\n", 0)):
+        urls = release("0.3.0", {**new_files("0.3.0"), name: text})
+        monkeypatch.setattr(up, "fetch", lambda url, limit=0, urls=urls: urls[url])
+        (env["state"] / "request.json").write_text(json.dumps({"component": "engine", "version": "0.3.0"}))
+        assert up.main() == code
+        if code:
+            assert "install.sh" in json.loads((env["state"] / "status.json").read_text())["message"]
+            assert (env["app"] / "attendant.py").read_text() == "old attendant.py\n"
+            assert not list(env["backups"].iterdir())
+
+
 def test_roll_back_puts_back_the_exact_packages_that_were_installed(env, monkeypatch):
     (env["app"] / "venv" / "bin").mkdir(parents=True)
     (env["app"] / "venv" / "bin" / "pip").write_text("")
