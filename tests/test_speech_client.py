@@ -7,6 +7,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import numpy as np
 import pytest
 
 import attendant as at
+from test_attendant import agi, make_app
 
 
 @pytest.fixture
@@ -76,6 +78,34 @@ def test_no_speech_program_is_an_error_in_the_log_not_a_crash(tmp_path, caplog):
     cfg["speech_socket"] = str(tmp_path / "none")
     tts = at.Tts(cfg, wait_s=0)
     assert tts.voices() is None and "can't speak" in caplog.text
+
+
+def test_voices_are_known_once_the_speech_program_is_back(speech):
+    cfg, _ = speech
+    path, cfg["speech_socket"] = cfg["speech_socket"], "/tmp/none.sock"
+    tts = at.Tts(cfg, wait_s=0)
+    tts.http = httpx.Client(transport=httpx.HTTPTransport(uds=path), base_url="http://speech")
+    assert tts.voices() == {"af_heart", "bf_emma"}
+
+
+@pytest.mark.parametrize("mode", ["outside", "internal"])
+def test_a_call_rings_the_house_when_there_is_no_voice(mode):
+    app, _ = make_app([], [])
+    app.tts.ready = lambda: up
+
+    async def go():
+        servers = await app.start("127.0.0.1", 0, 0)
+        port = servers[1].sockets[0].getsockname()[1]
+        try:
+            return await agi(port, "start", str(uuid.uuid4()), "103", "0", "", mode)
+        finally:
+            for s in servers:
+                s.close()
+
+    up = False
+    assert "ATT_READY" not in asyncio.run(go()) and not app.calls
+    up = True
+    assert asyncio.run(go())["ATT_READY"] == "1"
 
 
 def test_check_config_refuses_without_the_speech_program(tmp_path, monkeypatch):

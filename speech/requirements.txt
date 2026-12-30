@@ -1,4 +1,4 @@
-# Locked, with hashes: the root updater installs exactly these files and nothing a later upload could swap in.
+# Locked, with hashes: install.sh installs exactly these files and nothing a later upload could swap in.
 # Pinned to the versions the installed attendant runs (Python 3.12, Linux x86_64). To change one, edit
 # requirements.in (or add a constraint) and run:
 #   uv pip compile requirements.in -c <constraints> --python-version 3.12 --python-platform x86_64-manylinux_2_28

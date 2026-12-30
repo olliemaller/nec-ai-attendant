@@ -70,18 +70,19 @@ install -m 644 "$SRC/systemd/nec-ai-attendant-updater.service" "$SRC/systemd/nec
 systemctl daemon-reload
 systemctl enable --now nec-ai-attendant-updater.path
 systemctl enable nec-ai-attendant-speech
-systemctl restart nec-ai-attendant-speech
 if [ "${INSTALL_NO_START:-0}" = 1 ]; then
+  systemctl restart nec-ai-attendant-speech
   echo "Installed. Not started (INSTALL_NO_START=1): start it with systemctl enable --now nec-ai-attendant"
   exit 0
 fi
-systemctl stop nec-ai-attendant 2>/dev/null || true
+systemctl stop nec-ai-attendant 2>/dev/null || true  # stops the speech program too
+systemctl restart nec-ai-attendant-speech
 
 echo "== Self-test (a simulated call on localhost) =="
 set -a; . "$ENVF"; set +a
 cd "$DATA"
 runuser -u nec-ai-attendant -- env HF_HOME="$DATA/hf" LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
-  "$APP/venv/bin/python" "$APP/attendant.py" --config "$CONF" --selftest || echo "SELF-TEST FAILED: check llm_url in $CONF"
+  "$APP/venv/bin/python" "$APP/attendant.py" --config "$CONF" --selftest || echo "SELF-TEST FAILED: check llm_url in $CONF and journalctl -u nec-ai-attendant-speech"
 
 systemctl enable --now nec-ai-attendant
 sleep 5

@@ -996,17 +996,24 @@ class Tts:
                                  timeout=30)
         self.info: dict[str, Any] = {}
         deadline = time.time() + wait_s  # both start together, and the voice takes a few seconds to load
-        while not self.info:
-            try:
-                self.info = self.http.get("/info").raise_for_status().json()
-            except httpx.HTTPError as exc:
-                if time.time() > deadline:  # carry on: AVA's calls and the API don't need it, and it may come back
-                    LOG.error("the speech program isn't answering on %s (%s): the attendant can't speak until it is",
-                              cfg.speech_socket, exc)
-                    return
-                time.sleep(0.5)
+        while not self.ready():
+            if time.time() > deadline:  # carry on: AVA's calls and the API don't need it, and it may come back
+                LOG.error("the speech program isn't answering on %s: the attendant can't speak until it is, so calls "
+                          "ring the house phones", cfg.speech_socket)
+                return
+            time.sleep(0.5)
         LOG.info("Kokoro voice %s (%s, %s pronunciation) from the speech program", cfg.kokoro_voice, cfg.kokoro_lang,
                  self.info["pronunciation"])
+
+    def ready(self) -> bool:
+        """Whether the speech program answers now (it does while it is speaking too)."""
+        import httpx
+
+        try:
+            self.info = self.http.get("/info", timeout=2).raise_for_status().json()
+            return True
+        except (httpx.HTTPError, ValueError):
+            return False
 
     def _run(self, text: str, speed: float | None = None) -> bytes:
         reply = self.http.post("/speak", json={
@@ -1029,7 +1036,7 @@ class Tts:
 
     def voices(self) -> set[str] | None:
         """The Kokoro voices on this box, or None when the speech program hasn't answered yet."""
-        return set(self.info["voices"]) if self.info else None
+        return set(self.info["voices"]) if self.info or self.ready() else None
 
     async def warm(self, texts: list[str]) -> None:
         """Pre-speak the fixed phrases so they play instantly and never compete with the LLM."""
@@ -5707,6 +5714,12 @@ class App:
                     call_id = uid  # older dialplans don't pass ${UNIQUEID}
                 allowlisted = args[2] == "1" or (bool(caller) and caller in self.numbers("allow"))
                 info = CallInfo(uid, caller=caller, allowlisted=allowlisted, note=note, mode=mode, call_id=call_id)
+                if hasattr(self.tts, "ready") and not await asyncio.to_thread(self.tts.ready):
+                    # No voice: better the dialplan rings the house phones than a caller hears nothing.
+                    LOG.error("[%s] the speech program isn't answering: falling back", uid[:8])
+                    self.call_started(info)
+                    self._store("end", "call_ended", call_id, "fallback")
+                    return
                 if mode == "internal" and not note and self.voice is not None:
                     info.enrol = self.voice.take_enrolment(caller)
                     info.enrol_code = not info.enrol and self.voice.waiting()

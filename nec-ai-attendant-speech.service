@@ -1,5 +1,7 @@
 [Unit]
 Description=Kokoro text to speech for the NEC AI attendant (local socket only)
+# Restarted with the attendant, so one restart applies every setting.
+PartOf=nec-ai-attendant.service
 
 [Service]
 User=nec-ai-attendant

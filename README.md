@@ -136,8 +136,8 @@ sudo nano /etc/nec-ai-attendant.json
 sudo systemctl restart nec-ai-attendant
 ```
 
-`install.sh` creates the `nec-ai-attendant` user, a virtual environment in `/opt/nec-ai-attendant`,
-downloads the Whisper and voice models once, installs the systemd unit and runs a self-test with a
+`install.sh` creates the `nec-ai-attendant` user, two virtual environments in `/opt/nec-ai-attendant`
+(the attendant's and the speech program's), downloads the Whisper and voice models once, installs their two services and runs a self-test with a
 simulated call. Then add the dialplan from
 [`asterisk/extensions_custom.conf.example`](asterisk/extensions_custom.conf.example), changing the
 addresses to your own.
