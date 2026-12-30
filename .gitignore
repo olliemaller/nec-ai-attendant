@@ -2,3 +2,13 @@ __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
+
+# Secrets: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+*.p12
+secrets.yaml
