@@ -5,7 +5,7 @@ yours, and you let the project use it, including in the paid business version. T
 
 nec-ai-attendant is offered under a non-commercial licence and also under paid business licences, so every
 contribution needs the terms below. In them, **you** are the person sending a contribution, and a **Contribution** is any
-code, text or other material you send for inclusion in the project.
+code, text or other material you send for inclusion in the project. A bug report or idea alone isn't one.
 
 By opening a pull request, or sending a Contribution any other way, and stating "I agree to CONTRIBUTING.md" in it, you
 agree that:
