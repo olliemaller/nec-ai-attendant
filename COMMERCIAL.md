@@ -9,7 +9,7 @@ business licence from Oliver Maller.
 | You are | Licence |
 |---|---|
 | Using it at home, for yourself or your family | Free |
-| Learning, testing or building a hobby project | Free |
+| Learning, testing or building a hobby project for yourself, not for a business | Free |
 | A charity, school, public research, health or safety organisation, or government | Free |
 | A business using it to answer its phones | Business licence |
 | An installer or IT company setting it up for paying customers | Business licence |
