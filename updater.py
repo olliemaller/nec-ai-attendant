@@ -354,6 +354,12 @@ def install(run: Run, name: str, version: str) -> None:
         if not all((src / f).exists() for f in comp["files"] if f != "updater.py"):
             raise Failed("the release is missing files the install needs")
         if name == "engine":
+            # shortcut: the speech program changes rarely, so install.sh updates it; do it here if that gets tiresome.
+            for new in [src / "nec-ai-attendant-speech.service", *(src / "speech").glob("*")]:
+                old = UNITS / new.name if new.suffix == ".service" else comp["dir"] / "speech" / new.name
+                if new.is_file() and (not old.is_file() or old.read_bytes() != new.read_bytes()):
+                    raise Failed(f"{version} also changes the speech program: install it with its install.sh. "
+                                 "Nothing was changed.")
             wait_for_quiet(run)
         run.step("Backing up the current version")
         saved = backup(run, name, comp)

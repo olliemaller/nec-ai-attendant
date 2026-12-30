@@ -1,0 +1,31 @@
+[Unit]
+Description=Kokoro text to speech for the NEC AI attendant (local socket only)
+# Restarted with the attendant, so one restart applies every setting.
+PartOf=nec-ai-attendant.service
+
+[Service]
+User=nec-ai-attendant
+Group=nec-ai-attendant
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/opt/nec-ai-attendant/speech
+ExecStart=/opt/nec-ai-attendant/speech-venv/bin/python /opt/nec-ai-attendant/speech/speech_server.py --config /etc/nec-ai-attendant.json
+RuntimeDirectory=nec-ai-attendant-speech
+RuntimeDirectoryMode=0700
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

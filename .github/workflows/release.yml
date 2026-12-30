@@ -44,7 +44,8 @@ jobs:
         run: |
           git archive --prefix=nec-ai-attendant/ -o nec-ai-attendant.tar.gz HEAD \
             attendant.py attendant_store.py voiceid.py updater.py requirements.txt config.example.json \
-            nec-ai-attendant.service systemd install.sh asterisk docs README.md LICENSE CHANGELOG.md
+            nec-ai-attendant.service nec-ai-attendant-speech.service systemd install.sh asterisk docs \
+            speech/speech_server.py speech/requirements.txt speech/LICENSE README.md LICENSE.md COMMERCIAL.md CONTRIBUTING.md CHANGELOG.md
           sha256sum nec-ai-attendant.tar.gz > SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: steps.v.outputs.todo == 'true'

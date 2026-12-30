@@ -1828,7 +1828,7 @@ def test_offline_check_lists_the_local_models(tmp_path, monkeypatch):
         path = str(tmp_path)
 
     class T:
-        engine, g2p = "kokoro", None
+        info = {"files": {"kokoro_model": str(model), "kokoro_voices": str(voices)}}
 
     ok, files = at.offline_check(cfg, S(), T())
     assert ok and files == {"whisper": str(tmp_path), "kokoro_model": str(model), "kokoro_voices": str(voices),

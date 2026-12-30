@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-30
+
+### Changed
+
+- **New licence.** Free for home and other non-commercial use under the PolyForm Noncommercial License 1.0.0; businesses
+  need a business licence (COMMERCIAL.md). Version 0.19.0 and earlier stay under MIT.
+- **Speech runs in its own program**, `nec-ai-attendant-speech`, under the GPL because the pronunciation tools it loads
+  are. It answers only on a local socket and has no network access. The voice sounds the same.
+- **Update from 0.19.0 or earlier with `install.sh`**, not from the dashboard: the older updater can't add the speech
+  program, so it stops and keeps the version you have.
+
+### Removed
+
+- The Piper voice (`tts_engine`, `piper_model`). Kokoro is the only voice.
+
 ## [0.19.0] - 2026-12-25
 
 ### Added

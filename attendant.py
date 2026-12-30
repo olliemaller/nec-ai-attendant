@@ -12,7 +12,7 @@ FastAGI before and after it:
 Calls, turns and messages go to SQLite (attendant_store.py), served to the dashboard over the HTTP API.
 
 The service listens (webrtcvad + faster-whisper), answers with the local LLM
-(OpenAI-compatible chat completions with tool calls) and speaks with Piper.
+(OpenAI-compatible chat completions with tool calls) and speaks with Kokoro.
 Transfers and the end of the call go back to the dialplan through the result call.
 """
 from __future__ import annotations
@@ -45,7 +45,7 @@ import numpy as np
 from attendant_store import has_digits
 
 # Everything runs locally: no model library may download or phone home while calls are answered. These must be
-# set before faster-whisper, huggingface_hub, kokoro, misaki or spaCy are imported (they all import lazily below).
+# set before faster-whisper or huggingface_hub are imported (they import lazily below).
 # The only network use outside the LAN is the dashboard's "Check for updates" button (attendant_store.Updates).
 OFFLINE_ENV = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
                "DO_NOT_TRACK": "1"}
@@ -83,7 +83,9 @@ DEFAULTS: dict[str, Any] = {
     "whisper_model": "large-v3-turbo",
     "whisper_device": "auto",
     "whisper_compute": "int8",
-    "tts_engine": "kokoro",
+    # Kokoro runs in the separate speech program (speech/), which reads kokoro_model, kokoro_voices, kokoro_lang,
+    # kokoro_g2p and tts_threads from this same file. The rest is sent with each sentence.
+    "speech_socket": "/run/nec-ai-attendant-speech/speech.sock",
     "kokoro_model": "/opt/nec-ai-attendant/voices/kokoro-v1.0.onnx",
     "kokoro_voices": "/opt/nec-ai-attendant/voices/voices-v1.0.bin",
     "kokoro_voice": "af_heart",
@@ -95,7 +97,6 @@ DEFAULTS: dict[str, Any] = {
     "tts_cache_size": 64,
     "tts_gap_ms": 160,
     "tts_peak": 0.7,
-    "piper_model": "/opt/nec-ai-attendant/voices/en_GB-cori-medium.onnx",
     "household": "the household",
     "greeting": "Hi there, you've reached {household}. How can I help you today?",
     "greeting_person": "Hi {name}! What can I do for you?",
@@ -983,75 +984,43 @@ def phone_shape(x: np.ndarray, rate: int, peak: float, gap_ms: int) -> bytes:
 
 
 class Tts:
-    """Kokoro (natural, default) or Piper (fallback) text to speech, shaped for the phone line."""
+    """Kokoro text to speech from the separate speech program (speech/), shaped for the phone line."""
 
-    def __init__(self, cfg: Config) -> None:
+    def __init__(self, cfg: Config, wait_s: float = 60) -> None:
+        import httpx
+
         self.cfg = cfg
         self.lock = asyncio.Lock()
         self.cache: collections.OrderedDict[str, bytes] = collections.OrderedDict()
-        self.engine = cfg.tts_engine
-        if self.engine == "kokoro":
-            try:
-                import onnxruntime as ort
-                from kokoro_onnx import Kokoro
-
-                # A few threads and no busy-spinning, so speaking never starves llama on the same CPUs.
-                opts = ort.SessionOptions()
-                opts.intra_op_num_threads = int(cfg.tts_threads)
-                opts.inter_op_num_threads = 1
-                opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
-                opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
-                session = ort.InferenceSession(cfg.kokoro_model, opts, providers=["CPUExecutionProvider"])
-                self.kokoro = Kokoro.from_session(session, cfg.kokoro_voices)
-                self.rate = 24000
-                self.g2p = None
-                if cfg.kokoro_g2p == "misaki":
-                    try:  # Kokoro's own pronunciation engine: much more natural than plain eSpeak
-                        import spacy.util
-
-                        # misaki downloads its spaCy model when it's missing: never while running.
-                        if not spacy.util.is_package("en_core_web_sm"):
-                            raise RuntimeError("the spaCy model en_core_web_sm isn't installed (it is never "
-                                               "downloaded while running; see requirements.txt)")
-                        from misaki import en, espeak
-
-                        british = cfg.kokoro_lang == "en-gb"
-                        self.g2p = en.G2P(trf=False, british=british, fallback=espeak.EspeakFallback(british=british))
-                    except Exception as exc:  # noqa: BLE001 - eSpeak pronunciation still works
-                        LOG.warning("misaki unavailable (%s): using eSpeak pronunciation", exc)
-                LOG.info("Kokoro voice %s (%s, %s pronunciation) on CPU", cfg.kokoro_voice, cfg.kokoro_lang,
-                         "misaki" if self.g2p else "eSpeak")
+        self.http = httpx.Client(transport=httpx.HTTPTransport(uds=str(cfg.speech_socket)), base_url="http://speech",
+                                 timeout=30)
+        self.info: dict[str, Any] = {}
+        deadline = time.time() + wait_s  # both start together, and the voice takes a few seconds to load
+        while not self.ready():
+            if time.time() > deadline:  # carry on: AVA's calls and the API don't need it, and it may come back
+                LOG.error("the speech program isn't answering on %s: the attendant can't speak until it is, so calls "
+                          "ring the house phones", cfg.speech_socket)
                 return
-            except Exception as exc:  # noqa: BLE001 - fall back to Piper rather than fail the service
-                LOG.warning("Kokoro unavailable (%s): using Piper", exc)
-                self.engine = "piper"
-        from piper import PiperVoice
+            time.sleep(0.5)
+        LOG.info("Kokoro voice %s (%s, %s pronunciation) from the speech program", cfg.kokoro_voice, cfg.kokoro_lang,
+                 self.info["pronunciation"])
 
-        self.voice = PiperVoice.load(cfg.piper_model)
-        self.rate = int(self.voice.config.sample_rate)
-        LOG.info("Piper voice %s at %d Hz", Path(cfg.piper_model).name, self.rate)
+    def ready(self) -> bool:
+        """Whether the speech program answers now (it does while it is speaking too)."""
+        import httpx
 
-    def _raw(self, text: str, speed: float | None = None) -> np.ndarray:
-        speed = float(self.cfg.tts_speed) if speed is None else speed
-        if self.engine == "kokoro":
-            if self.g2p is not None:
-                for word, phonemes in self.cfg.pronunciations.items():
-                    text = re.sub(rf"\b{re.escape(word)}\b", f"[{word}](/{phonemes}/)", text, flags=re.I)
-                phonemes, _ = self.g2p(text)
-                samples, self.rate = self.kokoro.create(
-                    phonemes, voice=self.cfg.kokoro_voice, speed=speed, is_phonemes=True)
-            else:
-                samples, self.rate = self.kokoro.create(
-                    text, voice=self.cfg.kokoro_voice, speed=speed, lang=self.cfg.kokoro_lang)
-            return np.asarray(samples, dtype=np.float32)
-        if hasattr(self.voice, "synthesize_stream_raw"):  # piper-tts 1.2
-            raw = b"".join(self.voice.synthesize_stream_raw(text))
-        else:  # piper-tts 1.3+ (piper1-gpl)
-            raw = b"".join(chunk.audio_int16_bytes for chunk in self.voice.synthesize(text))
-        return np.frombuffer(raw, dtype="<i2").astype(np.float32)
+        try:
+            self.info = self.http.get("/info", timeout=2).raise_for_status().json()
+            return True
+        except (httpx.HTTPError, ValueError):
+            return False
 
-    def _run(self, text: str, speed: float | None = None) -> bytes:  # shortcut: Piper ignores speed
-        return phone_shape(self._raw(text, speed), self.rate, float(self.cfg.tts_peak), int(self.cfg.tts_gap_ms))
+    def _run(self, text: str, speed: float | None = None) -> bytes:
+        reply = self.http.post("/speak", json={
+            "text": text, "voice": self.cfg.kokoro_voice, "speed": float(self.cfg.tts_speed) if speed is None else speed,
+            "pronunciations": self.cfg.pronunciations}).raise_for_status()
+        return phone_shape(np.frombuffer(reply.content, dtype="<f4"), int(reply.headers["X-Sample-Rate"]),
+                           float(self.cfg.tts_peak), int(self.cfg.tts_gap_ms))
 
     async def synth(self, text: str, speed: float | None = None) -> bytes:
         cache, key = self.cache, text if speed is None else f"{speed}|{text}"
@@ -1066,13 +1035,8 @@ class Tts:
         return pcm
 
     def voices(self) -> set[str] | None:
-        """The Kokoro voices on this box, or None when that can't be told (Piper)."""
-        if self.engine != "kokoro":
-            return None
-        try:
-            return set(self.kokoro.get_voices())
-        except Exception:  # noqa: BLE001 - older kokoro-onnx
-            return None
+        """The Kokoro voices on this box, or None when the speech program hasn't answered yet."""
+        return set(self.info["voices"]) if self.info or self.ready() else None
 
     async def warm(self, texts: list[str]) -> None:
         """Pre-speak the fixed phrases so they play instantly and never compete with the LLM."""
@@ -1262,22 +1226,11 @@ def offline_check(cfg: Config, stt: Any, tts: Any) -> tuple[bool, dict[str, str]
     files: dict[str, str] = {}
     if stt is not None and getattr(stt, "path", ""):
         files["whisper"] = str(stt.path)
-    engine = getattr(tts, "engine", None)
-    if engine == "kokoro":
-        files["kokoro_model"], files["kokoro_voices"] = str(cfg.kokoro_model), str(cfg.kokoro_voices)
-        if getattr(tts, "g2p", None) is not None:
-            try:
-                import spacy.util
-
-                files["spacy"] = str(spacy.util.get_package_path("en_core_web_sm"))
-            except Exception:  # noqa: BLE001
-                files["spacy"] = "(unknown)"
-    elif engine == "piper":
-        files["piper"] = str(cfg.piper_model)
+    files.update((getattr(tts, "info", None) or {}).get("files", {}))
     if cfg.get("voice_id") and cfg.get("db_file"):
         files["voice_id"] = str(cfg.voice_model)
     env_ok = all(os.environ.get(k) == v for k, v in OFFLINE_ENV.items())
-    files_ok = all(Path(f).exists() for f in files.values() if f != "(unknown)")
+    files_ok = all(Path(f).exists() for f in files.values())
     return env_ok and files_ok, files
 
 
@@ -4404,7 +4357,7 @@ class App:
             "version": VERSION, "uptime_s": round(time.time() - self.started),
             "answering_outside": bool(cfg.answering_outside), "active_calls": self.busy(),
             "models": {"stt": f"faster-whisper {cfg.whisper_model} on {getattr(self.stt, 'device', '?')}",
-                       "tts": f"{getattr(self.tts, 'engine', cfg.tts_engine)} {cfg.kokoro_voice}",
+                       "tts": f"kokoro {cfg.kokoro_voice}",
                        "llm": cfg.llm_model},
             "last_call_at": self._store("status", "last_call_at"),
             "restart_needed": self.restart_needed(),
@@ -5761,6 +5714,12 @@ class App:
                     call_id = uid  # older dialplans don't pass ${UNIQUEID}
                 allowlisted = args[2] == "1" or (bool(caller) and caller in self.numbers("allow"))
                 info = CallInfo(uid, caller=caller, allowlisted=allowlisted, note=note, mode=mode, call_id=call_id)
+                if hasattr(self.tts, "ready") and not await asyncio.to_thread(self.tts.ready):
+                    # No voice: better the dialplan rings the house phones than a caller hears nothing.
+                    LOG.error("[%s] the speech program isn't answering: falling back", uid[:8])
+                    self.call_started(info)
+                    self._store("end", "call_ended", call_id, "fallback")
+                    return
                 if mode == "internal" and not note and self.voice is not None:
                     info.enrol = self.voice.take_enrolment(caller)
                     info.enrol_code = not info.enrol and self.voice.waiting()
@@ -7053,7 +7012,7 @@ async def serve(cfg: Config) -> None:
 
 
 async def selftest(cfg: Config, lines: list[str]) -> int:
-    """Simulate a call end to end on localhost: caller speech is synthesised with Piper."""
+    """Simulate a call end to end on localhost: caller speech is synthesised with Kokoro."""
     t0 = time.time()
     app = App(cfg)
     print(f"models loaded in {time.time() - t0:.1f} s (Whisper on {app.stt.device})")
@@ -7146,6 +7105,10 @@ def main() -> None:
         LOG.error("%s: %s", args.config, exc)
         raise SystemExit(2) from exc
     if args.check_config:
+        # The updater runs this before it swaps versions: one from before 0.20.0 can't install the speech program.
+        if not Path(cfg.speech_socket).exists():
+            LOG.error("the speech program isn't running (%s): run install.sh from this release", cfg.speech_socket)
+            raise SystemExit(2)
         print(f"{args.config}: ok")
         return
     if args.selftest is not None:

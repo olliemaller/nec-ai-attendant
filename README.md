@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/olliemaller/nec-ai-attendant/actions/workflows/ci.yml/badge.svg)](https://github.com/olliemaller/nec-ai-attendant/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/olliemaller/nec-ai-attendant)](https://github.com/olliemaller/nec-ai-attendant/releases)
-[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+[![Licence: PolyForm Noncommercial](https://img.shields.io/badge/licence-PolyForm%20Noncommercial-blue.svg)](LICENSE.md)
 
 A local AI receptionist for a home NEC SL2100 phone system. Outside calls are forwarded to
 Asterisk/FreePBX, which hands the audio to this service. It greets the caller, works out who
@@ -17,7 +17,7 @@ they want, puts them through to the right house phone or takes a message, and fi
 Assistant events so you can announce calls on speakers or get a notification.
 
 Everything runs on your own hardware. Speech-to-text (faster-whisper), the language model
-(any OpenAI-compatible server, such as llama.cpp) and the voice (Kokoro or Piper) are local, and
+(any OpenAI-compatible server, such as llama.cpp) and the voice (Kokoro) are local, and
 the service never contacts the internet while it runs. The only network calls are the
 "Check for updates" button in the dashboard and, if you add a share watchlist (`lookup_stocks`),
 delayed share prices (only the ticker is sent).
@@ -136,8 +136,8 @@ sudo nano /etc/nec-ai-attendant.json
 sudo systemctl restart nec-ai-attendant
 ```
 
-`install.sh` creates the `nec-ai-attendant` user, a virtual environment in `/opt/nec-ai-attendant`,
-downloads the Whisper and voice models once, installs the systemd unit and runs a self-test with a
+`install.sh` creates the `nec-ai-attendant` user, two virtual environments in `/opt/nec-ai-attendant`
+(the attendant's and the speech program's), downloads the Whisper and voice models once, installs their two services and runs a self-test with a
 simulated call. Then add the dialplan from
 [`asterisk/extensions_custom.conf.example`](asterisk/extensions_custom.conf.example), changing the
 addresses to your own.
@@ -159,7 +159,7 @@ Start from [`config.example.json`](config.example.json). The main keys:
 | `household` | How the attendant names the house ("the Example household"). |
 | `directory` | Extension to person or room, for example `"103": "Alex"`. Only these can be dialled. |
 | `llm_url`, `llm_model` | Your OpenAI-compatible server and model name. |
-| `tts_engine`, `kokoro_voice` | `kokoro` (voices such as `af_heart`) or `piper`. |
+| `kokoro_voice` | The Kokoro voice, such as `af_heart`. |
 | `after_hours` | Quiet hours: `{"enabled": true, "start": "22:00", "end": "07:00"}`. Unknown outside callers can then only leave a message. Add `"weekend_start"` and `"weekend_end"` for other times on Saturdays and Sundays (each day has its own evening and its own morning: a Friday night starts at `start` and ends at `weekend_end`; with a `weekend_start` after midnight, such as `00:30`, 00:00 to 00:30 after a Friday night isn't quiet). The same start and end means no quiet hours that day. `"away": true` makes it quiet hours all day, every day, until you turn it off, even with `enabled` off. Callers aren't told you're away: they hear `after_hours_greeting`. |
 | `record_calls`, `retention_days` | Recording on or off, and how long recordings, transcripts and the `.jsonl` copies are kept. While an old recording can't be deleted, its call stays in the log without its transcript. The system log never holds what was said, unless the service runs with `--debug`. |
 | `ha_url`, `ha_token_file`, `ha_event_type` | Home Assistant events (`nec_ai_attendant_call`). |
@@ -310,7 +310,8 @@ new version to answer, and puts the old version back if anything fails.
   the command at the top of `requirements.txt`.
 - The new code's settings check runs as the service user, not root.
 
-By hand: `git pull && sudo ./install.sh`.
+By hand: `git pull && sudo ./install.sh`. Moving from 0.19.0 or earlier to 0.20.0 has to be done this way, because it adds
+the speech program. So does any later release that changes that program: the dashboard's Install says so and changes nothing.
 
 Each release tarball has a GitHub build provenance attestation. To check one you downloaded was
 built by this repo's release workflow:
@@ -326,11 +327,25 @@ gh attestation verify nec-ai-attendant.tar.gz -R olliemaller/nec-ai-attendant
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-test.txt
-python -m pytest -q tests
+python -m pytest -q tests speech
 ```
 
 The tests use fake speech engines and a fake LLM, so they need no models or GPU.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+**Using this at home? It's free. Install it, change it and share it.** Charities, schools and government can use it free
+too. If you pass on a copy or your own version, keep the `Required Notice` lines that credit Oliver Maller.
+
+**Using it for a business?** That needs a paid [business licence](COMMERCIAL.md), which helps pay for the work. Not sure
+which you are, or want to try it first? [Just ask](https://maller.com.au/#contact).
+
+The full terms are the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+
+- The speech program in [`speech/`](speech) is separate and free for everyone, businesses included, under the
+  [GPL 3.0 or later](speech/LICENSE), because the pronunciation tools it loads are GPL.
+- Version 0.19.0 and earlier stay under the MIT licence.
+
+## Contributing
+
+Bug reports, ideas and fixes are welcome. For code, please read the short summary in [CONTRIBUTING.md](CONTRIBUTING.md).
