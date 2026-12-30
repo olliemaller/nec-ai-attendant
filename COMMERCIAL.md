@@ -1,6 +1,6 @@
 # Business use
 
-**nec-ai-attendant** (the **Software**) is Copyright (c) 2026 Oliver Maller. All rights not expressly granted are reserved.
+**nec-ai-attendant** (the **Software**), not including `speech/`, is Copyright (c) 2026 Oliver Maller. All rights not expressly granted are reserved.
 
 The Software is offered to the public only under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) (the **Public
 Licence**). Any use it doesn't permit needs a written licence signed by Oliver Maller (a **Business
@@ -12,10 +12,11 @@ Licence**). This page is a summary. If it differs from the Public Licence or fro
 |---|---|
 | At home, for yourself or your family | Public Licence, free |
 | Learning, testing or a hobby project for yourself, with no commercial purpose expected | Public Licence, free |
-| By a charity, school, public research, public health or safety organisation, environmental organisation or government | Public Licence, free |
+| Any other noncommercial purpose | Public Licence, free |
+| By a charity, educational institution, public research, public health or safety organisation, environmental organisation or government | Public Licence, free |
 | Using it to answer or handle a business's calls | **Business Licence** |
 | Trialling or evaluating it for a business | **Business Licence** (ask: a trial may be free) |
-| Installing, configuring or supporting it for paying customers | **Business Licence** |
+| Copying, installing or changing it for paying customers | **Business Licence** |
 | Selling, renting or hosting it, or including it in a product or service | **Business Licence** |
 
 ## 2. No licence without a signed agreement
@@ -26,15 +27,16 @@ Licence**). This page is a summary. If it differs from the Public Licence or fro
 
 ## 3. Use outside a licence
 
-Commercial use without a Business Licence is outside the Public Licence and may infringe copyright. The Public Licence
+Use that the Public Licence doesn't permit, without a Business Licence, may infringe copyright. The Public Licence
 says when its rights end and how a first breach can be put right. Oliver Maller reserves every right and remedy the law
 gives, including to have the use stopped and to claim damages or an account of profits.
 
 ## 4. Ownership and credit
 
 - The Software is licensed, not sold. No licence transfers ownership of it.
-- Everyone who gets any part of the Software from you must also get the `Required Notice` lines in
-  [LICENSE.md](LICENSE.md), whether or not you changed it. Removing them breaches the Public Licence.
+- Anyone who gets any part of the Software from you must also get the Public Licence or its URL, and the
+  `Required Notice` lines in [LICENSE.md](LICENSE.md), whether or not you changed it. Passing on a copy without them
+  breaches the Public Licence.
 - If your version has an About, Help or credits page, please also show: "Based on nec-ai-attendant by Oliver Maller".
 
 ## 5. Names
