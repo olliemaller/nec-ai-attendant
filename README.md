@@ -334,9 +334,13 @@ The tests use fake speech engines and a fake LLM, so they need no models or GPU.
 
 ## Licence
 
-Free for home and other non-commercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Businesses need
-a [business licence](COMMERCIAL.md). If you pass on a copy or your own version, keep the `Required Notice` lines that
-credit Oliver Maller.
+**Using this at home? It's free. Install it, change it and share it.** Charities, schools and government can use it free
+too. If you pass on a copy or your own version, keep the `Required Notice` lines that credit Oliver Maller.
+
+**Using it for a business?** That needs a paid [business licence](COMMERCIAL.md), which helps pay for the work. Not sure
+which you are, or want to try it first? [Just ask](https://maller.com.au/#contact).
+
+The full terms are the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
 
 - The speech program in [`speech/`](speech) is separate and free for everyone, businesses included, under the
   [GPL 3.0 or later](speech/LICENSE), because the pronunciation tools it loads are GPL.
@@ -344,4 +348,4 @@ credit Oliver Maller.
 
 ## Contributing
 
-Contributions need the terms in [CONTRIBUTING.md](CONTRIBUTING.md).
+Bug reports, ideas and fixes are welcome. For code, please read the short summary in [CONTRIBUTING.md](CONTRIBUTING.md).

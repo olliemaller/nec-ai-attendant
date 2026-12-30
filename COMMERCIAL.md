@@ -1,5 +1,10 @@
 # Business use
 
+**In short:** free at home and for charities, schools and government. Businesses pay, which helps keep the project going.
+Want to try it at work first, or not sure if you need a licence? [Just ask](https://maller.com.au/#contact).
+
+The details:
+
 **nec-ai-attendant** (the **Software**), not including `speech/`, is Copyright (c) 2026 Oliver Maller. All rights not expressly granted are reserved.
 
 The Software is offered to the public only under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) (the **Public

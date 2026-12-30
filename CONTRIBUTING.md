@@ -1,6 +1,9 @@
 # Contributing
 
-Thank you for helping. nec-ai-attendant is offered under a non-commercial licence and also under paid business licences, so every
+**In short:** bug reports, ideas and fixes are welcome, and reports and ideas need no agreement. If you send code, it stays
+yours, and you let the project use it, including in the paid business version. The details:
+
+nec-ai-attendant is offered under a non-commercial licence and also under paid business licences, so every
 contribution needs the terms below. In them, **you** are the person sending a contribution, and a **Contribution** is any
 code, text or other material you send for inclusion in the project.
 
